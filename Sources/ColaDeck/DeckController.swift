@@ -31,6 +31,11 @@ struct DeviceScreen {
         entries = board.slots(current, locked: locked)
     }
 
+    // Only presentation changes on non-executable keys can reuse the input revision.
+    func readOnlyChanges(_ indices: [Int]) -> Bool {
+        !indices.isEmpty && indices.allSatisfy { entries.indices.contains($0) && entries[$0]?.ha?.canTogglePower == false }
+    }
+
     mutating func press(_ keys: Set<Int>, board: Board) -> Bool {
         guard session != .unknown, keys.count == 1, let index = keys.first,
               let page, let dest = board.destination(from: page, index: index, locked: session == .locked)
@@ -47,10 +52,17 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var isConnected = false
     @Published private(set) var stopping = false
     @Published private(set) var pressed = Set<Int>()
+    lazy var editor = EditorModel(store: BoardStore(url: URL.applicationSupportDirectory
+        .appending(path: "ColaDeck/board.json")))
     let home = HomeAssistant()
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
-    private var visibleTiles: [Tile?] = []
+    private struct Face: Hashable {
+        var tile: Tile
+        var state: String? = nil
+    }
+    private var visibleTiles: [Face?] = []
+    private var returnedToElgato = false
     private var worker: DeckWorker?
     private var screen = DeviceScreen()
     private var board = Board(first: [])
@@ -59,7 +71,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var activity: NSObjectProtocol?
     private var generation: UInt64 = 0
     private var revision: UInt64 = 0
-    private var images: [Tile: KeyBitmaps] = [:]
+    private var images: [Face: KeyBitmaps] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         home.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
@@ -69,6 +81,20 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         }
         center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
+
+        let policy = StartupPolicy(defaults: .standard, session: ConsoleSession.current(),
+                                   elgatoRunning: officialAppRunning)
+        switch policy.usb {
+        case .skip: break
+        case .occupied: status = StartupPolicy.elgatoNotice
+        case .connect: if worker == nil { toggle(editor: editor) }
+        }
+        if policy.restoreHA {
+            Task { [weak self] in
+                guard let self, self.home.generation == 0 else { return }
+                await self.home.restore()
+            }
+        }
     }
 
     private var officialAppRunning: Bool {
@@ -80,6 +106,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private func checkOwnership() {
         guard let worker, !stopping, officialAppRunning else { return }
         stopping = true
+        returnedToElgato = true
         status = "Elgato 앱 실행 · USB 반납 중…"
         worker.stop()
     }
@@ -112,7 +139,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
         guard !officialAppRunning else {
-            status = "Elgato 앱을 종료한 뒤 연결하세요."
+            status = StartupPolicy.elgatoNotice
             return
         }
         status = "MK.2 연결 중…"
@@ -138,7 +165,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private func receive(_ event: DeckEvent) {
         if case .ended(let error) = event {
             finish()
-            status = error?.message ?? "USB 반납 완료"
+            status = error?.message ?? (returnedToElgato ? StartupPolicy.elgatoNotice : "USB 반납 완료")
+            returnedToElgato = false
             return
         }
         guard !stopping else { return }
@@ -189,26 +217,28 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func displayTiles() -> [Tile?] {
+    private func displayTiles() -> [Face?] {
         let locked = screen.session == .locked
         if let folder = keys.folder {
             var tiles = folder.tiles(locked: locked)
             for (slot, position) in HAKeys.cells.enumerated() {
                 guard let item = folder.binding.presets[slot], let tile = tiles[position] else { continue }
-                let text = home.label(item.entityID, server: folder.binding.serverID)
+                let text = home.label(item.entityID, server: folder.binding.serverID, preset: true)
                 if !text.isEmpty { tiles[position]?.title = text + " " + tile.title }
             }
-            return tiles
+            return tiles.map { $0.map { Face(tile: $0) } }
         }
         return screen.entries.map { entry in
             guard let entry else { return nil }
             var tile = entry.tile
             if let binding = entry.ha {
                 let state = home.label(binding.entityID, server: binding.serverID)
-                tile.title = state + " " + tile.title
-                tile.colorIndex = state == "켜짐" ? 1 : state == "꺼짐" ? 0 : 3
+                if binding.canTogglePower {
+                    tile.colorIndex = state == "켜짐" ? 1 : state == "꺼짐" ? 0 : 3
+                }
+                return Face(tile: tile, state: String(state.prefix(48)))
             }
-            return tile
+            return Face(tile: tile)
         }
     }
 
@@ -216,20 +246,24 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         guard let worker, generation != 0, !stopping else { return }
         let tiles = displayTiles()
         if onlyIfChanged && tiles == visibleTiles { return }
+        let presentationOnly = onlyIfChanged && keys.folder == nil && visibleTiles.count == tiles.count
+            && screen.readOnlyChanges(tiles.indices.filter { tiles[$0] != visibleTiles[$0] })
         visibleTiles = tiles
-        keys.cancelHold()
-        holdTimer?.cancel()
-        pressed = []
-        revision &+= 1
-        var next: [Tile: KeyBitmaps] = [:]
+        if !presentationOnly {
+            keys.cancelHold()
+            holdTimer?.cancel()
+            pressed = []
+            revision &+= 1
+        }
+        var next: [Face: KeyBitmaps] = [:]
         let keys: [KeyBitmaps?] = tiles.map { tile in
             guard let tile else { return nil }
             if let cached = images[tile] ?? next[tile] {
                 next[tile] = cached
                 return cached
             }
-            guard let up = KeyRenderer.jpeg(tile, pressed: false),
-                  let down = KeyRenderer.jpeg(tile, pressed: true) else { return nil }
+            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state),
+                  let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.state) else { return nil }
             let pair = KeyBitmaps(up: up, down: down)
             next[tile] = pair
             return pair

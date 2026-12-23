@@ -99,9 +99,9 @@ private func isValid(_ binding: HABinding, visible: Bool = true) -> Bool {
     }
     @Test func lockedPermissionLiveSessionAndServerAreChecked() throws {
         let rig = try Rig(), socket = try rig.open()
-        rig.handshake(socket, [entity("fan.desk", "off"), entity("light.desk", "off")])
+        rig.handshake(socket, [entity("fan.desk", "off"), entity("binary_sensor.desk", "off")])
         let foreign = HABinding(serverID: UUID(), entityID: "fan.desk", controlLocked: true)
-        let mismatch = rig.press(foreign), disallowed = rig.press(rig.binding("light.desk"))
+        let mismatch = rig.press(foreign), disallowed = rig.press(rig.binding("binary_sensor.desk"))
         let missing = rig.press(rig.binding("fan.missing"))
         #expect(!mismatch && !disallowed && !missing)
         rig.world.session = .locked
@@ -186,7 +186,7 @@ private func isValid(_ binding: HABinding, visible: Bool = true) -> Bool {
     @Test func bindingValidationIsStrict() throws {
         let rig = try Rig(), long = "fan." + String(repeating: "a", count: 251)
         #expect(rig.binding().presets.count == 6 && isValid(rig.binding(long)))
-        for id in ["", "all", "fan.*", "fan.", "fan.Desk", "fan.dësk", "fan.a.b", "fan.a\n", "light.a", "scene.a", long + "a"] {
+        for id in ["", "all", "fan.*", "fan.", "fan.Desk", "fan.dësk", "fan.a.b", "fan.a\n", "bad/id", long + "a"] {
             #expect(!isValid(rig.binding(id)), "Accepted \(id)")
         }
         #expect(!isValid(rig.binding(locked: true), visible: false))
@@ -317,5 +317,66 @@ extension HALiveTests {
         #expect(!secure.isLocalHTTP)
         #expect(throws: HASecretsError.self) { try legacy("ws://10.0.0.9/api/websocket") }
         #expect(!LiveSocket.matches(URL(string: "http://home.invalid/api/websocket"), endpoint: secure.endpoint))
+    }
+}
+
+// AC-002, AC-006, AC-015: a domain shown in the picker need not be executable.
+extension HALiveTests {
+    @Test func catalogAndPowerTarget() throws {
+        let rig = try Rig(), socket = try rig.open()
+        let power = ["switch.fan", "light.room"]
+        let readOnly = ["lock.door", "binary_sensor.door", "scene.morning", "script.hello",
+                        "camera.front", "sensor.temperature", "climate.all", "switch.all", "switch.bad__name"]
+        rig.handshake(socket, (power + readOnly).map { entity($0, "off") })
+        #expect(rig.home.entities.map(\.id) == (power + readOnly).sorted())
+        for id in readOnly {
+            let binding = rig.binding(id)
+            try binding.validate(visible: true)
+            #expect(!binding.canTogglePower)
+            #expect(!rig.press(binding))
+            #expect(!rig.press(rig.binding(id, locked: true), as: .locked))
+            #expect(rig.home.label(id, server: rig.credentials.id) == "꺼짐")
+        }
+        #expect(socket.calls.isEmpty)
+        rig.world.session = .locked
+        for id in power {
+            let binding = rig.binding(id, locked: true)
+            #expect(!rig.press(rig.binding(id)))
+            #expect(!rig.press(binding, visible: false))
+            #expect(rig.press(binding))
+            #expect(!rig.press(binding))
+            let last = try #require(socket.calls.last)
+            #expect(last["domain"] as? String == String(id.prefix { $0 != "." }))
+            #expect(last["service"] as? String == "turn_on")
+            #expect(last["target"] as? [String: String] == ["entity_id":id])
+            socket.emit(.changed(1, id, entity(id, "on", at: 101)))
+            #expect(rig.home.label(id, server: rig.credentials.id) == "켜짐")
+            socket.emit(.changed(1, id, entity(id, "unavailable", at: 102)))
+            rig.world.time += 1
+            #expect(!rig.press(binding))
+        }
+        #expect(socket.calls.count == 2)
+    }
+
+    @Test func largeCatalogSearchAndLiveValues() throws {
+        let rig = try Rig(), socket = try rig.open()
+        var rows = (0..<5000).map { entity("sensor.value_\($0)", "12") }
+        rows += ["switch.office", "switch.kitchen"].map { HAEntity(id: $0, name: "선풍기", state: "off") }
+        rig.handshake(socket, rows)
+        #expect(rig.home.entities.count == 5002)
+        #expect(rig.home.entities.filter { $0.matches("선풍기".decomposedStringWithCanonicalMapping) }.count == 2)
+        #expect(rig.home.entities.filter { $0.matches("  SWITCH.Office ") }.map(\.id) == ["switch.office"])
+        let id = "sensor.value_3000", revision = rig.home.catalogRevision
+        socket.emit(.changed(1, id, entity(id, "34", at: 200)))
+        #expect(rig.home.label(id, server: rig.credentials.id) == "34")
+        #expect(rig.home.catalogRevision == revision)
+        socket.emit(.changed(1, id, HAEntity(id: id, name: "새 이름", state: "35",
+                    updated: Date(timeIntervalSince1970: 201), unit: "°C")))
+        #expect(rig.home.catalogRevision != revision)
+        #expect(rig.home.entity(id)?.displayState == "35 °C")
+        socket.emit(.changed(1, id, nil))
+        #expect(rig.home.entity(id) == nil)
+        #expect(rig.home.entities.count == 5001)
+        #expect(socket.calls.isEmpty)
     }
 }

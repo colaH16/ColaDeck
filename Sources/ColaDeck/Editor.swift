@@ -123,6 +123,7 @@ struct Editor: View {
 
 private struct EditorHeader: View {
     @State private var showingHA = false
+    @State private var showingStartup = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
@@ -132,8 +133,10 @@ private struct EditorHeader: View {
                 .font(.system(size: 16, weight: .semibold))
             Divider().frame(height: 16)
             Text(device.status)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .foregroundStyle(device.status == StartupPolicy.elgatoNotice ? Color.orange : Color.secondary)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .layoutPriority(1)
                 .help(device.status)
             if let key = device.pressed.min() {
                 Text("\(key + 1)번 눌림").foregroundStyle(.cyan)
@@ -142,6 +145,8 @@ private struct EditorHeader: View {
                 .disabled(device.stopping)
                 .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당된 HA 키를 누르면 실제 기기를 제어합니다.")
             Spacer()
+            Button { showingStartup = true } label: { Label("시작 설정", systemImage: "gearshape") }
+                .sheet(isPresented: $showingStartup) { StartupSettings() }
             Button { showingHA = true } label: { Label("HA 설정", systemImage: "house") }
                 .sheet(isPresented: $showingHA) { HASettings(home: device.home) }
             Picker("보기", selection: $model.activeProfile) {

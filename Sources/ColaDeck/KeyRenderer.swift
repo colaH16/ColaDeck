@@ -13,7 +13,7 @@ enum KeyRenderer {
         NSColor(srgbRed: 0.76, green: 0.48, blue: 1.00, alpha: 1), // purple
     ]
 
-    @MainActor static func jpeg(_ tile: Tile, pressed: Bool) -> Data? {
+    @MainActor static func jpeg(_ tile: Tile, pressed: Bool, state: String? = nil) -> Data? {
         guard let base = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -46,8 +46,14 @@ enum KeyRenderer {
             border.stroke()
         }
 
-        drawSymbol(tile.symbol, tint: tint, in: NSRect(x: 14, y: 27, width: 44, height: 36), cg: cg)
-        drawTitle(tile.title, in: NSRect(x: 5, y: 6, width: 62, height: 18))
+        if let state {
+            drawSymbol(tile.symbol, tint: tint, in: NSRect(x: 22, y: 43, width: 28, height: 24), cg: cg)
+            drawTitle(state, in: NSRect(x: 3, y: 21, width: 66, height: 20), size: state.count > 8 ? 11 : 14)
+            drawTitle(tile.title, in: NSRect(x: 4, y: 3, width: 64, height: 16), size: 11)
+        } else {
+            drawSymbol(tile.symbol, tint: tint, in: NSRect(x: 14, y: 27, width: 44, height: 36), cg: cg)
+            drawTitle(tile.title, in: NSRect(x: 5, y: 6, width: 62, height: 18))
+        }
         context.flushGraphics()
         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])
     }
@@ -80,13 +86,13 @@ enum KeyRenderer {
         cg.restoreGState()
     }
 
-    @MainActor private static func drawTitle(_ title: String, in rect: NSRect) {
+    @MainActor private static func drawTitle(_ title: String, in rect: NSRect, size: CGFloat = 12) {
         let style = NSMutableParagraphStyle()
         style.alignment = .center
         style.lineBreakMode = .byTruncatingTail
         let line = title.components(separatedBy: .newlines).joined(separator: " ")
         NSAttributedString(string: line, attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: size, weight: .semibold),
             .foregroundColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
             .paragraphStyle: style,
         ]).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])

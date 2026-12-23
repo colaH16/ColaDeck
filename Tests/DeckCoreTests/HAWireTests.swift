@@ -140,3 +140,40 @@ final class HAWireTests: XCTestCase {
         }
     }
 }
+
+// AC-006: keep units in both snapshot and live event paths.
+extension HAWireTests {
+    func testDisplayUnit() throws {
+        let row = #"{"entity_id":"sensor.watt","state":"23.4","attributes":{"unit_of_measurement":"W"}}"#
+        let snapshot = try parse(#"{"id":2,"type":"result","success":true,"result":[\#(row)]}"#)
+        let event = try parse(#"{"id":1,"type":"event","event":{"event_type":"state_changed","data":{"entity_id":"sensor.watt","new_state":\#(row)}}}"#)
+        guard case .snapshot(_, let rows) = snapshot, case .changed(_, _, let item) = event else {
+            return XCTFail("Expected valid sensor rows")
+        }
+        XCTAssertEqual(rows.first?.displayState, "23.4 W")
+        XCTAssertEqual(rows.first, item)
+    }
+}
+
+// AC-015: sensitive states must be masked before they enter the entity catalog.
+extension HAWireTests {
+    func testPasswordModesAreRedactedInSnapshotAndEvent() throws {
+        for domain in ["text", "input_text"] {
+            for mode in [#""password""#, "null", "42", #""text""#] {
+                let row = #"{"entity_id":"\#(domain).test","state":"synthetic-value","attributes":{"mode":\#(mode),"unit_of_measurement":"unit","friendly_name":"Entry"}}"#
+                let a = try parse(#"{"id":2,"type":"result","success":true,"result":[\#(row)]}"#)
+                let b = try parse(#"{"id":1,"type":"event","event":{"event_type":"state_changed","data":{"entity_id":"\#(domain).test","new_state":\#(row)}}}"#)
+                guard case .snapshot(_, let rows) = a, case .changed(_, _, let item) = b else {
+                    return XCTFail("Expected valid rows")
+                }
+                XCTAssertEqual(rows.first, item)
+                XCTAssertTrue(item?.matches("entry") == true)
+                XCTAssertEqual(item?.displayState, mode == #""text""# ? "synthetic-value unit" : "••••")
+                if mode != #""text""# {
+                    XCTAssertFalse(String(reflecting: a).contains("synthetic-value"))
+                    XCTAssertNil(item?.unit)
+                }
+            }
+        }
+    }
+}

@@ -13,7 +13,15 @@ final class HomeAssistant: ObservableObject {
         let started: TimeInterval
     }
 
-    @Published private(set) var entities: [HAEntity] = []
+    // Keep an ID-ordered catalog for the picker. A state report usually
+    // touches one slot only, even in a home with thousands of sensors.
+    private(set) var entities: [HAEntity] = []
+    private(set) var catalogRevision: UInt64 = 0
+    private var offsets: [String: Int] = [:]
+    private var displayUpdate: Task<Void, Never>?
+
+    func entity(_ id: String) -> HAEntity? { ready ? index.rows[id] : nil }
+
     @Published private(set) var serverID: UUID?
     @Published private(set) var ready = false
     @Published private(set) var status = "연결 안 됨"
@@ -92,6 +100,9 @@ final class HomeAssistant: ObservableObject {
         nextID = 0
         index = HAIndex()
         ready = false
+        displayUpdate?.cancel()
+        displayUpdate = nil
+        offsets.removeAll()
         entities = []
         onDisplayChange?()
     }
@@ -147,13 +158,31 @@ final class HomeAssistant: ObservableObject {
         send(["id": id, "type": "get_states"])
     }
 
-    private static func relevant(_ id: String) -> Bool {
-        ["climate.", "fan.", "scene.", "script."].contains { id.hasPrefix($0) }
+    private func rebuildCatalog() {
+        catalogRevision &+= 1
+        entities = index.rows.values.sorted { $0.id < $1.id }
+        offsets = Dictionary(uniqueKeysWithValues: entities.enumerated().map { ($1.id, $0) })
+        status = "연결됨 · 대상 \(entities.count)개"
     }
 
-    private func refresh() {
-        entities = index.rows.values.sorted { $0.id < $1.id }
-        onDisplayChange?()
+    private func updateCatalog(_ id: String) {
+        if let position = offsets[id], let row = index.rows[id] {
+            let old = entities[position]
+            entities[position] = row
+            if old.name != row.name { catalogRevision &+= 1 }
+            if old.name == row.name && old.state == row.state && old.unit == row.unit { return }
+        } else {
+            rebuildCatalog()
+        }
+        // The command path reads index immediately. Coalesce only the UI/USB work.
+        guard displayUpdate == nil else { return }
+        displayUpdate = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self else { return }
+            self.displayUpdate = nil
+            self.objectWillChange.send()
+            self.onDisplayChange?()
+        }
     }
 
     private func receive(_ message: HAIncoming) {
@@ -172,7 +201,7 @@ final class HomeAssistant: ObservableObject {
             guard ok else { disconnect(); status = "상태 구독 거부"; return }
             sync()
         case .snapshot(let id, let rows) where phase == .snapshot(id):
-            index.finishSnapshot(rows.filter { Self.relevant($0.id) })
+            index.finishSnapshot(rows)
             pending = pending.filter { key, value in
                 guard let row = index.rows[key] else { return false }
                 return !value.action.confirmed(by: row)
@@ -181,9 +210,9 @@ final class HomeAssistant: ObservableObject {
             retryDelay = 1
             deadline = now() + 15
             ready = true
-            status = "연결됨 · 대상 \(index.rows.count)개"
-            refresh()
-        case .changed(1, let id, let entity) where Self.relevant(id):
+            rebuildCatalog()
+            onDisplayChange?()
+        case .changed(1, let id, let entity):
             guard index.update(id, entity: entity) else {
                 if ready && entity != nil && index.rows[id] == nil { sync() }
                 return
@@ -192,7 +221,7 @@ final class HomeAssistant: ObservableObject {
                 pending[id] = nil
                 notice = "기기 상태 확인됨"
             }
-            refresh()
+            updateCatalog(id)
         case .result(let id, let success) where pending.values.contains(where: { $0.request == id }):
             guard let pair = pending.first(where: { $0.value.request == id }) else { return }
             if !success {
@@ -253,12 +282,13 @@ final class HomeAssistant: ObservableObject {
         return true
     }
 
-    func label(_ id: String, server: UUID) -> String {
+    func label(_ id: String, server: UUID, preset: Bool = false) -> String {
         guard ready, server == serverID, let entity = index.rows[id] else { return "미연결" }
         if pending[id] != nil { return "대기" }
-        if id.hasPrefix("scene.") || id.hasPrefix("script.") {
+        if preset {
             return entity.state == "unavailable" ? "불가" : ""
         }
+        guard entity.canTogglePower else { return entity.displayState }
         guard let action = HAInvocation(entity: entity) else { return "불명" }
         return action.expectedOn == true ? "꺼짐" : "켜짐"
     }

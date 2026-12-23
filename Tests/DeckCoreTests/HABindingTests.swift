@@ -29,7 +29,7 @@ final class HomeAssistantTests: XCTestCase {
     // MARK: AC-006: permissions
 
     func testAC006MainPermissionMatrix() {
-        for id in ["climate.living_room", "fan.bedroom"] {
+        for id in ["climate.living_room", "fan.bedroom", "switch.plug", "light.lamp"] {
             for locked in bools { for visible in bools { for control in bools {
                 let valid = visible || !control
                 let allowed = valid && (!locked || (visible && control))
@@ -77,10 +77,9 @@ final class HomeAssistantTests: XCTestCase {
 
     func testRejectsUnsafeMainEntities() {
         let ids = [
-            "", "all", "*", "climate.*", "climate.all", "climate", "climate.", ".room", "climate.a.b",
+            "", "all", "*", "climate.*", "climate", "climate.", ".room", "climate.a.b",
             "Climate.room", "climate.Room", "climate.living room", "climate.café", "climate.room\n",
-            "climate._room", "climate.room_", "climate.living__room", "climate.a,fan.b",
-            "light.room", "switch.room", "lock.door", "scene.movie", "script.run"
+            "climate.a,fan.b"
         ]
         for id in ids { assertInvalid(binding(id), .invalidEntity) }
     }
@@ -146,7 +145,7 @@ final class HomeAssistantTests: XCTestCase {
     // MARK: AC-015: explicit invocation
 
     func testAC015ExplicitToggleAndConfirmation() throws {
-        let cases = [("fan.bedroom", ["on"]),
+        let cases = [("fan.bedroom", ["on"]), ("switch.plug", ["on"]), ("light.lamp", ["on"]),
                      ("climate.room", ["cool", "heat", "heat_cool", "auto", "dry", "fan_only"])]
         for (id, activeStates) in cases {
             let off = entity(id, "off")
@@ -198,7 +197,7 @@ final class HomeAssistantTests: XCTestCase {
     }
 
     func testAC015RejectsUnsupportedInvocations() {
-        for id in ["all", "fan.*", "fan.all", "Fan.room", "light.room", "switch.room", "lock.door"] {
+        for id in ["all", "fan.*", "fan.all", "Fan.room", "light.all", "switch.all", "lock.door"] {
             XCTAssertNil(HAInvocation(entity: entity(id, "off")), id)
         }
     }

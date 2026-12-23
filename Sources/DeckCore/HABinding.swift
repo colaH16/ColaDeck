@@ -1,12 +1,27 @@
 import Foundation
 
 /// Strict parser: lowercase ASCII snake `domain.object`, 1...255 bytes.
+/// Every executable path must pass through this parser.
 private enum HAEntityID {
     static func domain(of id: String) -> String? {
         guard (1...255).contains(id.utf8.count) else { return nil }
         let parts = id.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 2, parts.allSatisfy(isSnake), parts[1] != "all" else { return nil }
         return String(parts[0])
+    }
+
+    static func canTogglePower(_ id: String) -> Bool {
+        switch domain(of: id) {
+        case "fan", "climate", "switch", "light": return true
+        default: return false
+        }
+    }
+
+    static func canRunAsPreset(_ id: String) -> Bool {
+        switch domain(of: id) {
+        case "scene", "script": return true
+        default: return false
+        }
     }
 
     private static func isSnake(_ part: Substring) -> Bool {
@@ -27,7 +42,46 @@ private enum HAEntityID {
     }
 }
 
+public extension HAEntity {
+    /// Whether the ID alone permits power control; the current state is not considered.
+    var canTogglePower: Bool { HAEntityID.canTogglePower(id) }
+
+    /// Whether the ID alone permits use as a climate preset; the current state is not considered.
+    var canRunAsPreset: Bool { HAEntityID.canRunAsPreset(id) }
+
+    /// Case-insensitive search over name and ID. A blank query matches everything.
+    func matches(_ query: String) -> Bool {
+        // NFC keeps decomposed Hangul input comparable with composed names.
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+        guard !needle.isEmpty else { return true }
+        return name.precomposedStringWithCanonicalMapping.range(of: needle, options: .caseInsensitive) != nil
+            || id.range(of: needle, options: .caseInsensitive) != nil
+    }
+
+    /// Single-line state text for display only; never use it for control decisions.
+    var displayState: String {
+        let value = Self.singleLine(state)
+        switch value {
+        case "on": return "켜짐"
+        case "off": return "꺼짐"
+        case "", "unknown": return "알 수 없음"
+        case "unavailable": return "사용할 수 없음"
+        default:
+            let suffix = Self.singleLine(unit ?? "")
+            return suffix.isEmpty ? value : "\(value) \(suffix)"
+        }
+    }
+
+    private static func singleLine(_ text: String) -> String {
+        text.components(separatedBy: CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}
+
 public enum HABindingError: Error, Equatable, Sendable {
+    /// Malformed ID, or locked control requested for a read-only entity.
     case invalidEntity
     case invalidPresetCount
     case lockedControlRequiresVisibility
@@ -60,6 +114,9 @@ public struct HABinding: Codable, Equatable, Sendable {
     /// Always six slots; `nil` is an empty slot.
     public var presets: [HAPreset?]
 
+    /// `false` means the binding is read-only.
+    public var canTogglePower: Bool { HAEntityID.canTogglePower(entityID) }
+
     public init(serverID: UUID, entityID: String, controlLocked: Bool = false) {
         self.serverID = serverID
         self.entityID = entityID
@@ -67,19 +124,19 @@ public struct HABinding: Codable, Equatable, Sendable {
         self.presets = Array(repeating: nil, count: Self.presetCount)
     }
 
+    /// Accepts any Home Assistant entity; those that cannot toggle power are read-only.
     /// `visible` is the binding's visibility while locked.
     public func validate(visible: Bool) throws {
-        guard let domain = HAEntityID.domain(of: entityID), domain == "climate" || domain == "fan" else {
-            throw HABindingError.invalidEntity
-        }
+        guard isEntityID(entityID) else { throw HABindingError.invalidEntity }
         guard presets.count == Self.presetCount else { throw HABindingError.invalidPresetCount }
+        guard canTogglePower || !controlLocked else { throw HABindingError.invalidEntity }
         guard visible || !controlLocked else { throw HABindingError.lockedControlRequiresVisibility }
 
+        let isClimate = HAEntityID.domain(of: entityID) == "climate"
         for (slot, entry) in presets.enumerated() {
             guard let preset = entry else { continue }
-            guard domain == "climate" else { throw HABindingError.presetsRequireClimate }
-            guard let presetDomain = HAEntityID.domain(of: preset.entityID),
-                  presetDomain == "scene" || presetDomain == "script" else {
+            guard isClimate else { throw HABindingError.presetsRequireClimate }
+            guard HAEntityID.canRunAsPreset(preset.entityID) else {
                 throw HABindingError.invalidPresetEntity(slot: slot)
             }
             guard preset.title.utf8.count <= Tile.maxTitleBytes, preset.title.count <= 16,
@@ -95,9 +152,9 @@ public struct HABinding: Codable, Equatable, Sendable {
 
     /// Returns the only entity this action may control, or `nil` if denied.
     /// Visibility and locked-control flags gate access only while locked;
-    /// a malformed configuration is denied in either state.
+    /// a read-only or malformed configuration is denied in either state.
     public func target(preset: Int?, locked: Bool, visible: Bool) -> String? {
-        guard (try? validate(visible: visible)) != nil else { return nil }
+        guard canTogglePower, (try? validate(visible: visible)) != nil else { return nil }
         guard !locked || (visible && controlLocked) else { return nil }
         guard let slot = preset else { return entityID }
         guard presets.indices.contains(slot), let entry = presets[slot] else { return nil }
@@ -116,7 +173,7 @@ public struct HAInvocation: Equatable, Sendable {
     public init?(entity: HAEntity) {
         guard let domain = HAEntityID.domain(of: entity.id) else { return nil }
         switch domain {
-        case "climate", "fan":
+        case "climate", "fan", "switch", "light":
             guard let isOn = Self.isOn(domain: domain, state: entity.state) else { return nil }
             service = isOn ? "turn_off" : "turn_on"
             expectedOn = !isOn
@@ -144,9 +201,9 @@ public struct HAInvocation: Equatable, Sendable {
 
     private static func isOn(domain: String, state: String) -> Bool? {
         switch (domain, state) {
-        case ("fan", "off"), ("climate", "off"):
+        case ("fan", "off"), ("climate", "off"), ("switch", "off"), ("light", "off"):
             return false
-        case ("fan", "on"),
+        case ("fan", "on"), ("switch", "on"), ("light", "on"),
              ("climate", "cool"), ("climate", "heat"), ("climate", "heat_cool"),
              ("climate", "auto"), ("climate", "dry"), ("climate", "fan_only"):
             return true

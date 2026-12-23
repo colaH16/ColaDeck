@@ -4,13 +4,15 @@ public struct HAEntity: Equatable, Sendable {
     public let id: String
     public let name: String
     public let state: String
+    public let unit: String?
     public let modes: [String]
     public let updated: Date?
 
-    public init(id: String, name: String, state: String, modes: [String] = [], updated: Date? = nil) {
+    public init(id: String, name: String, state: String, modes: [String] = [], updated: Date? = nil, unit: String? = nil) {
         self.id = id
         self.name = name
         self.state = state
+        self.unit = unit
         self.modes = modes
         self.updated = updated
     }
@@ -50,6 +52,8 @@ private enum Key: String, CodingKey {
     case entityID = "entity_id"
     case newState = "new_state"
     case friendlyName = "friendly_name"
+    case mode
+    case unit = "unit_of_measurement"
     case hvacModes = "hvac_modes"
     case lastUpdated = "last_updated"
 }
@@ -116,11 +120,17 @@ private struct Row: Decodable {
         let attributes = try? row.nestedContainer(keyedBy: Key.self, forKey: .attributes)
         let friendly = (try? attributes?.decode(String.self, forKey: .friendlyName)) ?? ""
         let isBlank = friendly.allSatisfy { $0.isWhitespace }
+        // Do not retain protected text in either snapshots or live events.
+        // A text input without a recognized plain-text mode is private by default.
+        let mode = try? attributes?.decode(String.self, forKey: .mode).lowercased()
+        let textInput = id.hasPrefix("text.") || id.hasPrefix("input_text.")
+        let hide = mode == "password" || (textInput && mode != "text")
         let modes = (try? attributes?.decode([Lossy<String>?].self, forKey: .hvacModes)) ?? []
+        let unit = try? attributes?.decode(String.self, forKey: .unit)
         let updated = try? row.decode(String.self, forKey: .lastUpdated)
-        entity = HAEntity(id: id, name: isBlank ? id : friendly, state: state,
-                          modes: modes.compactMap { $0?.value },
-                          updated: updated.flatMap(parseTimestamp))
+        entity = HAEntity(id: id, name: isBlank ? id : friendly, state: hide ? "••••" : state,
+                          modes: hide ? [] : modes.compactMap { $0?.value },
+                          updated: updated.flatMap(parseTimestamp), unit: hide ? nil : unit)
     }
 }
 
@@ -130,7 +140,7 @@ private struct Lossy<Value: Decodable>: Decodable {
     init(from decoder: any Decoder) throws { value = try? Value(from: decoder) }
 }
 
-private func isEntityID(_ id: String) -> Bool {
+func isEntityID(_ id: String) -> Bool {
     let parts = id.utf8.split(separator: 46, omittingEmptySubsequences: false)
     return id.utf8.count <= 255 && parts.count == 2 && parts.allSatisfy { part in
         !part.isEmpty && part.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }

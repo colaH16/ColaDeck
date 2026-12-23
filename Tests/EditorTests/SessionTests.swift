@@ -40,11 +40,32 @@ final class SessionTests: XCTestCase {
     func testJPEGWithoutOpeningAWindow() throws {
         let tile = Tile(title: "예시", symbol: "star.fill", colorIndex: 2)
         let normal = try XCTUnwrap(KeyRenderer.jpeg(tile, pressed: false))
+        let status = try XCTUnwrap(KeyRenderer.jpeg(tile, pressed: false, state: "23.5 °C"))
+        XCTAssertNotEqual(status, normal)
         let pressed = try XCTUnwrap(KeyRenderer.jpeg(tile, pressed: true))
         XCTAssertNotEqual(normal, pressed)
         XCTAssertEqual(Array(normal.prefix(2)), [0xff, 0xd8])
         let image = try XCTUnwrap(NSBitmapImageRep(data: normal))
         XCTAssertEqual(image.pixelsWide, 72)
         XCTAssertEqual(image.pixelsHigh, 72)
+    }
+}
+
+// AC-003, AC-006: sensor updates alone must not reset input on another key.
+extension SessionTests {
+    func testSensorOnlyChangesAreNotLayoutChanges() throws {
+        var board = Board(first: [])
+        for (i, id) in ["sensor.room", "switch.fan", "climate.home"].enumerated() {
+            var item = Entry(tile: Tile(title: "상태", symbol: "star", colorIndex: 0), visible: true)
+            item.ha = HABinding(serverID: UUID(), entityID: id)
+            try board.set(item, at: i, on: board.normalStart)
+        }
+        var screen = DeviceScreen()
+        screen.transition(to: .unlocked, board: board)
+        XCTAssertTrue(screen.readOnlyChanges([0]))
+        XCTAssertFalse(screen.readOnlyChanges([1]))
+        XCTAssertFalse(screen.readOnlyChanges([0, 2]))
+        XCTAssertFalse(screen.readOnlyChanges([3]))
+        XCTAssertFalse(screen.readOnlyChanges([]))
     }
 }

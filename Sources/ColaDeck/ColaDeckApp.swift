@@ -5,10 +5,7 @@ import SwiftUI
 @main
 struct ColaDeckApp: App {
     @NSApplicationDelegateAdaptor(DeckController.self) private var device
-    @StateObject private var editor = EditorModel(
-        store: BoardStore(url: URL.applicationSupportDirectory
-            .appending(path: "ColaDeck/board.json"))
-    )
+    private var editor: EditorModel { device.editor }
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {

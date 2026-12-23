@@ -70,3 +70,23 @@ extension HAKeysTests {
         }
     }
 }
+
+// AC-002, AC-006: a normal script or scene binding is never a preset trigger.
+extension HAKeysTests {
+    @Test func readOnlyPhysicalInput() throws {
+        for id in ["lock.front", "scene.cool", "script.hello", "sensor.cpu", "switch.all", "climate._test"] {
+            var keys = HAKeys()
+            var binding = HABinding(serverID: UUID(), entityID: id)
+            let face = HAKeys.Folder(binding: binding, visible: true)
+            try binding.validate(visible: true)
+            for locked in [true, false] {
+                let action = keys.input(down: [0], held: [0], entries: entries(face),
+                                        locked: locked, generation: 1, now: 1)
+                #expect(action == .none)
+                #expect(keys.hold == nil)
+            }
+            binding.controlLocked = true
+            #expect(throws: HABindingError.self) { try binding.validate(visible: true) }
+        }
+    }
+}

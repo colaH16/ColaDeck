@@ -172,3 +172,29 @@ extension EditorTests {
         }
     }
 }
+
+// AC-004, AC-006: a normal switch and a state-only key survive board reload.
+extension EditorTests {
+    @Test func mixedCatalogBoard() throws {
+        try usingStore { model, store, _ in
+            let server = UUID()
+            for (slot, id) in ["switch.office", "sensor.office", "light.lamp", "script.hello"].enumerated() {
+                model.select(slot)
+                model.draft.title = "테스트"
+                model.draft.ha = HABinding(serverID: server, entityID: id)
+                model.draft.visible = slot != 3
+                model.saveDraft()
+            }
+            let restored = EditorModel(store: store)
+            let rows = restored.layout.slots(restored.page, locked: true)
+            #expect(rows[0]?.ha?.entityID == "switch.office")
+            #expect(rows[1]?.ha?.entityID == "sensor.office")
+            #expect(rows[2]?.ha?.entityID == "light.lamp")
+            #expect(rows[3] == nil)
+            #expect(restored.slots[3]?.ha?.entityID == "script.hello")
+            for row in rows.compactMap({ $0?.ha }) {
+                #expect(row.target(preset: nil, locked: true, visible: true) == nil)
+            }
+        }
+    }
+}
