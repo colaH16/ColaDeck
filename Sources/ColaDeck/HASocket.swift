@@ -27,6 +27,13 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
+        if endpoint.scheme == "ws" {
+            // Direct numeric LAN endpoints must not use a configured HTTP proxy.
+            config.connectionProxyDictionary = [
+                "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
+                "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0
+            ]
+        }
         session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         task = session.webSocketTask(with: endpoint)
         task.maximumMessageSize = HAIncoming.maxFrameBytes
@@ -35,8 +42,15 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     // Foundation reports the HTTPS upgrade request on macOS. Allow exactly
     // the original endpoint or that same request with the transport scheme.
     nonisolated static func matches(_ current: URL?, endpoint: URL) -> Bool {
-        guard let current, endpoint.scheme == "wss" else { return false }
-        return current == endpoint || current.absoluteString == "https:" + endpoint.absoluteString.dropFirst(4)
+        guard let current, let scheme = endpoint.scheme else { return false }
+        let transport: String
+        switch scheme {
+        case "wss": transport = "https"
+        case "ws": transport = "http"
+        default: return false
+        }
+        return current.absoluteString == endpoint.absoluteString ||
+            current.absoluteString == transport + endpoint.absoluteString.dropFirst(scheme.count)
     }
 
     func start(_ callback: @escaping @MainActor @Sendable (HAIncoming?) -> Void) {

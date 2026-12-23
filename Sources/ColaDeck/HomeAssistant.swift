@@ -19,6 +19,7 @@ final class HomeAssistant: ObservableObject {
     @Published private(set) var status = "연결 안 됨"
     @Published private(set) var notice = ""
     var onDisplayChange: (() -> Void)?
+    var usingLocalHTTP: Bool { credentials?.isLocalHTTP == true }
     private var credentials: HACredentials?
     private let vault = HAVault()
     private let makeSocket: (URL) -> any HASocket

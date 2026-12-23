@@ -269,3 +269,53 @@ extension HALiveTests {
         #expect(rig.press(rig.binding(locked: true)))
     }
 }
+
+// AC-006, AC-015, AC-017: opt-in is specific to a numeric RFC 1918 endpoint.
+extension HALiveTests {
+    @Test func localRequiresExplicitPermissionAndCanonicalAddress() throws {
+        for host in ["10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.1.20"] {
+            let address = "http://\(host):8123/"
+            #expect(HACredentials.canAllowLocalHTTP(address))
+            #expect(throws: HASecretsError.self) { try HACredentials(address: address, token: "mock") }
+            let local = try HACredentials(address: address, token: "mock", allowLocalHTTP: true)
+            #expect(local.isLocalHTTP)
+            #expect(local.endpoint.absoluteString == "ws://\(host):8123/api/websocket")
+            #expect(LiveSocket.matches(URL(string: address + "api/websocket"), endpoint: local.endpoint))
+            #expect(!LiveSocket.matches(URL(string: "http://10.1.2.3:8123/api/websocket"), endpoint: local.endpoint))
+            let saved = try JSONEncoder().encode(local)
+            let restored = try JSONDecoder().decode(HACredentials.self, from: saved)
+            #expect(restored.id == local.id && restored.isLocalHTTP)
+            #expect(restored.endpoint == local.endpoint)
+        }
+        for host in ["172.15.255.255", "172.32.0.1", "192.169.1.1", "127.0.0.1", "169.254.1.1",
+                     "100.64.0.1", "8.8.8.8", "10.0.0.256", "10.0.0.01", "010.0.1.1", "10.1",
+                     "0x0a000001", "167772161", "home.local", "10.1.2.3.example.com", "[::ffff:10.1.2.3]",
+                     "10.1.2.3@host", "10.1.2.3:0", "10.1.2.3:65536", "10.1.2.3#foo", "10.1.2.3/x"] {
+            let address = "http://" + host
+            #expect(!HACredentials.canAllowLocalHTTP(address))
+            #expect(throws: HASecretsError.self) {
+                try HACredentials(address: address, token: "mock", allowLocalHTTP: true)
+            }
+        }
+    }
+
+    @Test func legacyKeychainOnlyRestoresSecureEndpoint() throws {
+        func legacy(_ endpoint: String) throws -> HACredentials {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "endpoint": endpoint, "id": UUID().uuidString, "token": "mock"
+            ])
+            return try JSONDecoder().decode(HACredentials.self, from: data)
+        }
+        for address in ["ws://example.org/api/websocket", "ws://8.8.8.8/api/websocket",
+                        "wss://home.invalid/api/websocket", "ws://10.0.0.9/api/websocket?query"] {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "endpoint": address, "id": UUID().uuidString, "token": "mock", "allowLocalHTTP": true
+            ])
+            #expect(throws: HASecretsError.self) { try JSONDecoder().decode(HACredentials.self, from: data) }
+        }
+        let secure = try legacy("wss://home.invalid/api/websocket")
+        #expect(!secure.isLocalHTTP)
+        #expect(throws: HASecretsError.self) { try legacy("ws://10.0.0.9/api/websocket") }
+        #expect(!LiveSocket.matches(URL(string: "http://home.invalid/api/websocket"), endpoint: secure.endpoint))
+    }
+}
