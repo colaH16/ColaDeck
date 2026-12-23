@@ -22,9 +22,15 @@ private final class EventLog: @unchecked Sendable {
     private var events = [DeckEvent]()
 
     func append(_ event: DeckEvent) { lock.withLock { events.append(event) } }
+    var times: [TimeInterval] {
+        lock.withLock { events }.compactMap {
+            guard case let .input(_, _, _, _, time) = $0 else { return nil }
+            return time
+        }
+    }
     var inputs: [Input] {
         lock.withLock { events }.compactMap {
-            guard case let .input(generation, revision, down, highlighted) = $0 else { return nil }
+            guard case let .input(generation, revision, down, highlighted, _) = $0 else { return nil }
             return Input(generation: generation, revision: revision, down: down, highlighted: highlighted)
         }
     }
@@ -43,15 +49,16 @@ private final class FakeTransport: DeckTransport {
     var writeError: ([UInt8]) -> Error? = { _ in nil }
     var afterWrite: (Write) -> Void = { _ in }
     var closeResult = true
-    private var reports = [[UInt8]]()
+    private var reports = [HIDReport]()
     private(set) var writes = [Write]()
     private(set) var closeCount = 0
 
-    func press(_ keys: Set<Int>) {
-        reports.append([1, 0, 15, 0] + (0..<15).map { keys.contains($0) ? 1 : 0 })
+    func press(_ keys: Set<Int>, at time: TimeInterval = HIDReport.now) {
+        let bytes: [UInt8] = [1, 0, 15, 0] + (0..<15).map { keys.contains($0) ? 1 : 0 }
+        reports.append(HIDReport(bytes: bytes, time: time))
     }
     func open() throws { if let openError { throw openError } }
-    func read() throws -> [UInt8]? {
+    func read() throws -> HIDReport? {
         if let readError { throw readError }
         return reports.isEmpty ? nil : reports.removeFirst()
     }
@@ -198,5 +205,46 @@ final class DeckWorkerTests: XCTestCase {
         XCTAssertEqual(log.inputs.filter { !$0.down.isEmpty }, [
             Input(generation: 1, revision: 2, down: [0], highlighted: [0])
         ])
+    }
+}
+
+// AC-003, AC-006: delivery order alone cannot establish a gesture's duration.
+extension DeckWorkerTests {
+    func testInputDuringRepaintIsSuppressedUntilRelease() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        var queued = false
+        device.afterWrite = { [unowned device] write in
+            if !write.feature && !queued {
+                queued = true
+                device.press([0])
+            }
+        }
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            if step == 2 { device.press([0]) }
+            if step == 3 { device.press([]) }
+            if step == 4 { device.press([0]) }
+        })
+        XCTAssertEqual(log.inputs.filter { !$0.down.isEmpty }.count, 1)
+        XCTAssertEqual(log.inputs.last?.down, [0])
+    }
+
+    func testBatchPreservesOriginalReportTimes() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        var times = [TimeInterval]()
+        XCTAssertNil(run(worker, device) { step in
+            if step == 1 {
+                times.append(HIDReport.now)
+                device.press([0], at: times[0])
+                Thread.sleep(forTimeInterval: 0.66)
+                times.append(HIDReport.now)
+                device.press([], at: times[1])
+            }
+        })
+        XCTAssertEqual(log.times, times)
+        XCTAssertGreaterThanOrEqual(times[1] - times[0], HAKeys.threshold)
     }
 }

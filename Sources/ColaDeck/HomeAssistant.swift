@@ -1,0 +1,297 @@
+import Foundation
+import Combine
+import DeckCore
+
+@MainActor
+final class HomeAssistant: ObservableObject {
+    private enum Phase: Equatable {
+        case offline, challenge, auth, subscribe, snapshot(Int), online, retry
+    }
+    private struct Pending {
+        let request: Int
+        let action: HAInvocation
+        let started: TimeInterval
+    }
+
+    @Published private(set) var entities: [HAEntity] = []
+    @Published private(set) var serverID: UUID?
+    @Published private(set) var ready = false
+    @Published private(set) var status = "연결 안 됨"
+    @Published private(set) var notice = ""
+    var onDisplayChange: (() -> Void)?
+    private var credentials: HACredentials?
+    private let vault = HAVault()
+    private let makeSocket: (URL) -> any HASocket
+    private let console: () -> ConsoleSession
+    private let now: () -> TimeInterval
+    private let automaticTimer: Bool
+    private var timer: Task<Void, Never>?
+    private var socket: (any HASocket)?
+    private var phase: Phase = .offline
+    private var index = HAIndex()
+    private var nextID = 0
+    private(set) var generation: UInt64 = 0
+    private var deadline: TimeInterval = 0
+    private var retryDelay: TimeInterval = 1
+    private var ping: Int?
+    private var pending: [String: Pending] = [:]
+    private var cooldown: [String: TimeInterval] = [:]
+    private var vaultBusy = false
+
+    init(makeSocket: @escaping (URL) -> any HASocket = { LiveSocket(endpoint: $0) },
+         console: @escaping () -> ConsoleSession = ConsoleSession.current,
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         automaticTimer: Bool = true) {
+        self.makeSocket = makeSocket
+        self.console = console
+        self.now = now
+        self.automaticTimer = automaticTimer
+    }
+
+    func connect(_ value: HACredentials) {
+        disconnect()
+        credentials = value
+        serverID = value.id
+        retryDelay = 1
+        start()
+        if automaticTimer {
+            timer = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled, let self else { return }
+                    self.tick()
+                }
+            }
+        }
+    }
+
+    private func start() {
+        guard let credentials else { return }
+        generation &+= 1
+        let current = generation
+        let transport = makeSocket(credentials.endpoint)
+        socket = transport
+        status = "인증 대기 중"
+        phase = .challenge
+        deadline = now() + 12
+        transport.start { [weak self] message in
+            guard let self, self.generation == current else { return }
+            guard let message else { self.retry(); return }
+            self.receive(message)
+        }
+    }
+
+    private func invalidate() {
+        generation &+= 1
+        socket?.cancel()
+        socket = nil
+        ping = nil
+        pending.removeAll()
+        cooldown.removeAll()
+        nextID = 0
+        index = HAIndex()
+        ready = false
+        entities = []
+        onDisplayChange?()
+    }
+
+    func disconnect() {
+        credentials = nil
+        serverID = nil
+        timer?.cancel()
+        timer = nil
+        phase = .offline
+        status = "연결 안 됨"
+        notice = ""
+        invalidate()
+    }
+
+    private func retry() {
+        invalidate()
+        guard credentials != nil else { return }
+        phase = .retry
+        status = "연결 끊김 · 재연결 대기"
+        deadline = now() + retryDelay
+        retryDelay = min(60, retryDelay * 2)
+    }
+
+    func systemWillSleep() {
+        if credentials != nil { retry() }
+    }
+
+    func systemDidWake() {
+        if phase == .retry { start() }
+    }
+
+    private func send(_ payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else { retry(); return }
+        socket?.send(text)
+    }
+
+    private func allocate() -> Int {
+        nextID += 1
+        return nextID
+    }
+
+    private func sync() {
+        let id = allocate()
+        ping = nil
+        index.beginSnapshot()
+        ready = false
+        status = "상태 확인 중"
+        phase = .snapshot(id)
+        deadline = now() + 12
+        onDisplayChange?()
+        send(["id": id, "type": "get_states"])
+    }
+
+    private static func relevant(_ id: String) -> Bool {
+        ["climate.", "fan.", "scene.", "script."].contains { id.hasPrefix($0) }
+    }
+
+    private func refresh() {
+        entities = index.rows.values.sorted { $0.id < $1.id }
+        onDisplayChange?()
+    }
+
+    private func receive(_ message: HAIncoming) {
+        switch message {
+        case .challenge where phase == .challenge:
+            guard let credentials else { return }
+            phase = .auth
+            send(["type": "auth", "access_token": credentials.token])
+        case .authorized where phase == .auth:
+            phase = .subscribe
+            send(["id": allocate(), "type": "subscribe_events", "event_type": "state_changed"])
+        case .denied:
+            disconnect()
+            status = "인증 거부 · 토큰을 확인하세요"
+        case .result(1, let ok) where phase == .subscribe:
+            guard ok else { disconnect(); status = "상태 구독 거부"; return }
+            sync()
+        case .snapshot(let id, let rows) where phase == .snapshot(id):
+            index.finishSnapshot(rows.filter { Self.relevant($0.id) })
+            pending = pending.filter { key, value in
+                guard let row = index.rows[key] else { return false }
+                return !value.action.confirmed(by: row)
+            }
+            phase = .online
+            retryDelay = 1
+            deadline = now() + 15
+            ready = true
+            status = "연결됨 · 대상 \(index.rows.count)개"
+            refresh()
+        case .changed(1, let id, let entity) where Self.relevant(id):
+            guard index.update(id, entity: entity) else {
+                if ready && entity != nil && index.rows[id] == nil { sync() }
+                return
+            }
+            if let active = pending[id], let entity, active.action.confirmed(by: entity) {
+                pending[id] = nil
+                notice = "기기 상태 확인됨"
+            }
+            refresh()
+        case .result(let id, let success) where pending.values.contains(where: { $0.request == id }):
+            guard let pair = pending.first(where: { $0.value.request == id }) else { return }
+            if !success {
+                pending[pair.key] = nil
+                notice = "요청 실패 · 상태 재확인"
+                if ready { sync() }
+            } else if pair.value.action.expectedOn == nil {
+                pending[pair.key] = nil
+                notice = "프리셋 호출 접수 · 가전 상태는 별도 확인"
+                onDisplayChange?()
+            }
+        case .pong(let id) where ping == id:
+            ping = nil
+            deadline = now() + 15
+        case .result(let id, _) where phase == .snapshot(id):
+            disconnect()
+            status = "상태 조회 실패"
+        default: break
+        }
+    }
+
+    func tick() {
+        let t = now()
+        if ready && pending.values.contains(where: { t - $0.started >= 8 }) {
+            pending = pending.filter { t - $0.value.started < 8 }
+            notice = "응답 시간 초과 · 상태 재확인"
+            sync()
+            return
+        }
+        guard t >= deadline else { return }
+        switch phase {
+        case .offline: return
+        case .retry: start()
+        case .online where ping == nil:
+            let id = allocate()
+            ping = id
+            deadline = t + 10
+            send(["id": id, "type": "ping"])
+        default: retry()
+        }
+    }
+
+    @discardableResult
+    func invoke(_ binding: HABinding, visible: Bool, preset: Int?, session: ConsoleSession) -> Bool {
+        guard ready, socket != nil, binding.serverID == serverID,
+              session != .unknown, let target = binding.target(preset: preset,
+                  locked: session == .locked, visible: visible),
+              pending[target] == nil, let entity = index.rows[target],
+              let action = HAInvocation(entity: entity),
+              now() >= (cooldown[target] ?? 0), console() == session else { return false }
+        let id = allocate()
+        pending[target] = Pending(request: id, action: action, started: now())
+        cooldown[target] = now() + 0.75
+        send(["id": id, "type": "call_service", "domain": action.domain,
+              "service": action.service, "target": ["entity_id": target]])
+        notice = "요청 중"
+        onDisplayChange?()
+        return true
+    }
+
+    func label(_ id: String, server: UUID) -> String {
+        guard ready, server == serverID, let entity = index.rows[id] else { return "미연결" }
+        if pending[id] != nil { return "대기" }
+        if id.hasPrefix("scene.") || id.hasPrefix("script.") {
+            return entity.state == "unavailable" ? "불가" : ""
+        }
+        guard let action = HAInvocation(entity: entity) else { return "불명" }
+        return action.expectedOn == true ? "꺼짐" : "켜짐"
+    }
+
+    // Explicit, unlocked settings actions only. Automatic reconnect uses memory.
+    func restore() async {
+        guard !vaultBusy, console() == .unlocked else { return }
+        vaultBusy = true
+        defer { vaultBusy = false }
+        let original = generation
+        do {
+            let saved = try await vault.read()
+            if original == generation && console() == .unlocked { connect(saved) }
+        } catch { notice = "저장된 연결을 읽을 수 없습니다." }
+    }
+
+    func save() async {
+        guard !vaultBusy, ready, let credentials, console() == .unlocked else { return }
+        vaultBusy = true
+        defer { vaultBusy = false }
+        do {
+            try await vault.save(credentials)
+            notice = "연결을 키체인에 저장했습니다."
+        } catch { notice = "키체인 저장 실패" }
+    }
+
+    func forget() async {
+        guard !vaultBusy, console() == .unlocked else { return }
+        vaultBusy = true
+        defer { vaultBusy = false }
+        disconnect()
+        do {
+            try await vault.remove()
+            notice = "저장된 연결을 삭제했습니다."
+        } catch { notice = "키체인 삭제 실패" }
+    }
+}

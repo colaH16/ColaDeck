@@ -21,6 +21,7 @@ public struct Entry: Codable, Equatable, Sendable {
     public var visible: Bool
     /// Managed by `Board`; values supplied through edits are ignored.
     public var child: UUID?
+    public var ha: HABinding?
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -195,6 +196,10 @@ public struct Board: Codable, Equatable, Sendable {
             for index in panel.slots.indices {
                 guard var entry = panel.slots[index] else { continue }
                 entry.tile = try entry.tile.validated()
+                if let binding = entry.ha {
+                    guard entry.kind == .regular else { throw BoardError.invalidStructure }
+                    try binding.validate(visible: entry.visible)
+                }
                 if entry.kind == .folder {
                     guard let child = entry.child else { throw BoardError.invalidStructure }
                     entry.visible = try visit(child, depth: depth + 1)

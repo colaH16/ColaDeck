@@ -17,11 +17,12 @@ struct CDHID {
     bool opened, scheduled, failed, removed;
     int head, count;
     int lengths[kSlots];
+    uint64_t timestamps[kSlots];
     uint8_t fifo[kSlots][kMaxReport];
 };
 
 static void onInput(void *ctx, IOReturn result, void *sender, IOHIDReportType type,
-                    uint32_t reportID, uint8_t *report, CFIndex length) {
+                    uint32_t reportID, uint8_t *report, CFIndex length, uint64_t ticks) {
     (void)sender;
     CDHID *d = ctx;
     if (d->failed) return;
@@ -31,6 +32,7 @@ static void onInput(void *ctx, IOReturn result, void *sender, IOHIDReportType ty
         d->count == kSlots) { d->failed = true; return; }
     int slot = (d->head + d->count) % kSlots;
     memcpy(d->fifo[slot], report, (size_t)length);
+    d->timestamps[slot] = ticks;
     d->lengths[slot] = (int)length;
     d->count++;
 }
@@ -88,7 +90,7 @@ static int openDevice(CDHID *d) {
     if (r == kIOReturnNoDevice || r == kIOReturnNotAttached) return 1;
     if (r != kIOReturnSuccess) return 4;
     d->opened = true;
-    IOHIDDeviceRegisterInputReportCallback(d->device, d->input, d->inputSize, onInput, d);
+    IOHIDDeviceRegisterInputReportWithTimeStampCallback(d->device, d->input, d->inputSize, onInput, d);
     IOHIDDeviceRegisterRemovalCallback(d->device, onRemoval, d);
     IOHIDDeviceScheduleWithRunLoop(d->device, d->loop, kCFRunLoopDefaultMode);
     d->scheduled = true;
@@ -103,11 +105,12 @@ CDHID *cd_open(int *status) {
     return d;
 }
 
-int cd_read(CDHID *d, uint8_t *bytes, int capacity) {
-    if (!d || d->failed || !bytes || capacity <= 0) return -1;
+int cd_read(CDHID *d, uint8_t *bytes, int capacity, uint64_t *ticks) {
+    if (!d || d->failed || !bytes || !ticks || capacity <= 0) return -1;
     if (d->count == 0) return 0;
     int length = d->lengths[d->head];
     if (length > capacity) return -1;
+    *ticks = d->timestamps[d->head];
     memcpy(bytes, d->fifo[d->head], (size_t)length);
     d->head = (d->head + 1) % kSlots;
     d->count--;
@@ -137,7 +140,7 @@ bool cd_close(CDHID *d) {
     if (!d || !CFEqual(d->loop, CFRunLoopGetCurrent())) return false;
     bool ok = true;
     if (d->scheduled) { // same context pointer is needed to unregister
-        IOHIDDeviceRegisterInputReportCallback(d->device, d->input, d->inputSize, NULL, d);
+        IOHIDDeviceRegisterInputReportWithTimeStampCallback(d->device, d->input, d->inputSize, NULL, d);
         IOHIDDeviceRegisterRemovalCallback(d->device, NULL, d);
         IOHIDDeviceUnscheduleFromRunLoop(d->device, d->loop, kCFRunLoopDefaultMode);
     }

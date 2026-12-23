@@ -150,3 +150,25 @@ struct EditorTests {
         }
     }
 }
+
+// AC-004, AC-006, AC-015: persist bindings independently of credentials.
+extension EditorTests {
+    @Test func bindingRoundTripAndDisablingVisibilityRevokesControl() throws {
+        try usingStore { model, store, url in
+            var ac = HABinding(serverID: UUID(), entityID: "climate.room", controlLocked: true)
+            ac.presets[0] = HAPreset(entityID: "scene.cool", title: "냉방", visible: true, controlLocked: true)
+            model.draft.visible = true
+            model.draft.ha = ac
+            model.saveDraft()
+            let restored = EditorModel(store: store)
+            #expect(restored.draft.ha == ac)
+            restored.draft.visible = false
+            restored.saveDraft()
+            let hidden = EditorModel(store: store)
+            #expect(hidden.draft.ha?.controlLocked == false)
+            #expect(hidden.draft.ha?.presets[0]?.controlLocked == false)
+            let json = try String(contentsOf: url, encoding: .utf8)
+            #expect(!json.contains("token") && !json.contains("endpoint"))
+        }
+    }
+}

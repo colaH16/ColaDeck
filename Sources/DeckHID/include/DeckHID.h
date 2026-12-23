@@ -9,9 +9,10 @@ typedef struct CDHID CDHID;
 
 // status: 0 ok, 1 no device, 2 multiple, 3 access/open denied, 4 other.
 CDHID *cd_open(int *status);
+// ticks receives the original IOHID Mach absolute timestamp on success.
 // Report length (including ID byte), 0 if empty, -1 on removal/error/overflow
 // or if capacity is too small. Removal/error/overflow is permanent: reopen.
-int cd_read(CDHID *d, uint8_t *bytes, int capacity);
+int cd_read(CDHID *d, uint8_t *bytes, int capacity, uint64_t *ticks);
 // Allowed: feature 32 bytes [3,6,key,0...] or [3,2,0...] or [3,5,0...];
 // output 1024 bytes [2,7,key,last,lenLo,lenHi,pageLo,pageHi,data...].
 bool cd_write(CDHID *d, bool feature, const uint8_t *bytes, int length);

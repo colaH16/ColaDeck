@@ -18,9 +18,23 @@ enum USBError: Error, Equatable {
     }
 }
 
+struct HIDReport {
+    let bytes: [UInt8]
+    let time: TimeInterval
+
+    private static let secondsPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return Double(info.numer) / Double(info.denom) / 1e9
+    }()
+
+    static func seconds(_ ticks: UInt64) -> TimeInterval { Double(ticks) * secondsPerTick }
+    static var now: TimeInterval { seconds(mach_absolute_time()) }
+}
+
 protocol DeckTransport: AnyObject {
     func open() throws
-    func read() throws -> [UInt8]?
+    func read() throws -> HIDReport?
     func write(_ bytes: [UInt8], feature: Bool) throws
     func close() -> Bool
 }
@@ -43,11 +57,12 @@ final class USBTransport: DeckTransport {
         handle = device
     }
 
-    func read() throws -> [UInt8]? {
+    func read() throws -> HIDReport? {
         guard let handle else { throw USBError.disconnected }
-        let n = cd_read(handle, &buffer, 1024)
+        var ticks: UInt64 = 0
+        let n = cd_read(handle, &buffer, 1024, &ticks)
         guard n >= 0 else { throw USBError.disconnected }
-        return n == 0 ? nil : Array(buffer.prefix(Int(n)))
+        return n == 0 ? nil : HIDReport(bytes: Array(buffer.prefix(Int(n))), time: HIDReport.seconds(ticks))
     }
 
     func write(_ bytes: [UInt8], feature: Bool) throws {

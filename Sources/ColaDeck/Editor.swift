@@ -107,7 +107,7 @@ struct Editor: View {
                 DeckPreview(model: model)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
-                InspectorView(model: model)
+                InspectorView(home: device.home, model: model)
                     .frame(width: 288)
                     .frame(maxHeight: .infinity)
             }
@@ -122,6 +122,7 @@ struct Editor: View {
 // MARK: - Header
 
 private struct EditorHeader: View {
+    @State private var showingHA = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
@@ -139,8 +140,10 @@ private struct EditorHeader: View {
             }
             Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: model) }
                 .disabled(device.stopping)
-                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 외부 서비스는 실행하지 않습니다.")
+                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당된 HA 키를 누르면 실제 기기를 제어합니다.")
             Spacer()
+            Button { showingHA = true } label: { Label("HA 설정", systemImage: "house") }
+                .sheet(isPresented: $showingHA) { HASettings(home: device.home) }
             Picker("보기", selection: $model.activeProfile) {
                 Text("배치 편집").tag(Profile.normal)
                 Text("잠금 미리보기").tag(Profile.locked)
@@ -434,6 +437,7 @@ private struct KeyFace: View {
 // MARK: - Inspector
 
 private struct InspectorView: View {
+    @ObservedObject var home: HomeAssistant
     @ObservedObject var model: EditorModel
 
     var body: some View {
@@ -442,6 +446,7 @@ private struct InspectorView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     InspectorSummary(model: model)
                     keyType
+                    if model.draft.kind == .regular && !model.preview { HAEditor(model: model, home: home) }
                     titleSection
                     iconSection
                     accentSection

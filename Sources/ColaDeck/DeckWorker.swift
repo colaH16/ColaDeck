@@ -14,7 +14,7 @@ struct DeckFrame: Sendable {
 
 enum DeckEvent: Sendable {
     case session(ConsoleSession, UInt64)
-    case input(UInt64, UInt64, Set<Int>, Set<Int>)
+    case input(UInt64, UInt64, Set<Int>, Set<Int>, TimeInterval)
     case ended(USBError?)
 }
 
@@ -78,6 +78,7 @@ final class DeckWorker: @unchecked Sendable {
         var revision: UInt64?
         var gate = KeyGate()
         var painted = [Data?](repeating: nil, count: 15)
+        var paintedAt: TimeInterval = 0
         var lastProbe: TimeInterval = -1
 
         func console() -> ConsoleSession {
@@ -87,9 +88,9 @@ final class DeckWorker: @unchecked Sendable {
         func tick() throws {
             defer { pump() }
             let request = lock.withLock { pending }
-            var reports = [Set<Int>]()
+            var reports = [(Set<Int>, TimeInterval)]()
             while let report = try device.read() {
-                if let keys = MK2Codec.keys(report) { reports.append(keys) }
+                if let keys = MK2Codec.keys(report.bytes) { reports.append((keys, report.time)) }
             }
             let now = ProcessInfo.processInfo.systemUptime
             let frameChanged = observed != .unknown && request.frame?.generation == generation &&
@@ -110,21 +111,27 @@ final class DeckWorker: @unchecked Sendable {
 
             guard current != .unknown, let frame = request.frame, frame.generation == generation,
                   frame.keys.count == 15 else {
-                for keys in reports { _ = gate.accept(keys, visible: []) }
+                for (keys, _) in reports { _ = gate.accept(keys, visible: []) }
                 gate.transition()
                 return
             }
             let visible = Set(frame.keys.indices.filter { frame.keys[$0] != nil })
-            if revision != frame.revision {
+            let replacing = revision != frame.revision
+            if replacing {
                 // Reports queued before the new layout was painted belong to the old page.
-                for keys in reports { _ = gate.accept(keys, visible: []) }
+                for (keys, _) in reports { _ = gate.accept(keys, visible: []) }
                 reports.removeAll()
                 gate.transition()
-                revision = frame.revision
             }
-            for keys in reports {
+            for (keys, time) in reports {
+                // An old report delivered after the paint still belongs to the previous layout.
+                guard time > paintedAt, time <= HIDReport.now else {
+                    _ = gate.accept(keys, visible: [])
+                    gate.transition()
+                    continue
+                }
                 let down = gate.accept(keys, visible: visible)
-                notify(.input(generation, frame.revision, down, gate.highlighted.intersection(visible)))
+                notify(.input(generation, frame.revision, down, gate.highlighted.intersection(visible), time))
             }
 
             for index in 0..<15 {
@@ -149,6 +156,10 @@ final class DeckWorker: @unchecked Sendable {
                     try device.write(packet, feature: image == nil)
                 }
                 painted[index] = image
+            }
+            if replacing {
+                paintedAt = HIDReport.now
+                revision = frame.revision
             }
         }
 

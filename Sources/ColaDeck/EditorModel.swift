@@ -10,6 +10,7 @@ struct TileDraft: Equatable, Sendable {
 
     var kind: KeyKind = .regular
     var visible = false
+    var ha: HABinding?
 
     static let blank = TileDraft(title: "", symbol: "star.fill", colorIndex: 0)
 
@@ -24,6 +25,7 @@ struct TileDraft: Equatable, Sendable {
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
         kind = entry.kind
         visible = entry.visible
+        ha = entry.ha
     }
 
     var trimmedTitle: String {
@@ -119,6 +121,12 @@ final class EditorModel: ObservableObject {
         get { preview ? storedDraft(at: selection) : drafts[key(selection)] ?? storedDraft(at: selection) }
         set {
             guard !readOnly else { return }
+            var newValue = newValue
+            if !newValue.visible { newValue.ha?.controlLocked = false }
+            if var binding = newValue.ha, !binding.controlLocked {
+                for index in binding.presets.indices { binding.presets[index]?.controlLocked = false }
+                newValue.ha = binding
+            }
             if newValue == storedDraft(at: selection) {
                 drafts[key(selection)] = nil
             } else {
@@ -218,6 +226,7 @@ final class EditorModel: ObservableObject {
         guard !readOnly, kind != .back, selectedEntry?.kind != .back else { return }
         var updated = draft
         updated.kind = kind
+        updated.ha = nil
         updated.visible = false
         switch kind {
         case .regular: break
@@ -243,7 +252,9 @@ final class EditorModel: ObservableObject {
         )
         let target = page
         let saved = commit { next in
-            try next.set(Entry(tile: newTile, kind: current.kind, visible: current.visible), at: index, on: target)
+            var entry = Entry(tile: newTile, kind: current.kind, visible: current.visible)
+            entry.ha = current.ha
+            try next.set(entry, at: index, on: target)
         }
         guard saved else { return }
         drafts[key(index)] = nil
@@ -342,6 +353,9 @@ final class EditorModel: ObservableObject {
         var next = layout
         do {
             try change(&next)
+        } catch is HABindingError {
+            status = EditorStatus(kind: .failure, text: "HA 기기, 프리셋 이름과 잠금 권한을 확인하세요.")
+            return false
         } catch {
             status = EditorStatus(kind: .failure, text: "변경할 수 없습니다. 폴더는 안쪽 키를 먼저 비워 주세요.")
             return false
