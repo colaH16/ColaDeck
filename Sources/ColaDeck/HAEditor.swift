@@ -5,7 +5,6 @@ import SwiftUI
 struct HAEditor: View {
     @ObservedObject var model: EditorModel
     @ObservedObject var home: HomeAssistant
-    @State private var expanded = false
     @State private var request: Request?
 
     /// Captured at render time, so late callbacks cannot edit another key, device or connection.
@@ -28,10 +27,19 @@ struct HAEditor: View {
     var body: some View {
         let scope = self.scope
         VStack(alignment: .leading, spacing: 10) {
-            Text("Home Assistant").font(.headline)
-            openButton(model.draft.ha == nil ? "기기 선택" : current.map { name($0.entityID) } ?? "다시 선택 필요",
-                       label: "기기", Request(scope: scope, preset: nil))
-            if let ha = current {
+            if !model.editingPresets {
+                Text("Home Assistant").font(.headline)
+                openButton(model.draft.ha == nil ? "기기 선택" : current.map { name($0.entityID) } ?? "다시 선택 필요",
+                           label: "기기", Request(scope: scope, preset: nil))
+            }
+            if model.editingPresets {
+                Text("프리셋 할당").font(.headline)
+                note("장면·스크립트는 다른 기기도 조작할 수 있습니다.", .orange)
+                ForEach(0..<6, id: \.self) { index in
+                    if index > 0 { Divider() }
+                    presetRow(scope, index)
+                }
+            } else if let ha = current {
                 stateRow(ha.entityID)
                 if haDomain(ha.entityID) == "switch" { note(haSwitchWarning, .orange) }
                 if ha.canTogglePower {
@@ -44,11 +52,8 @@ struct HAEditor: View {
                     note("상태만 표시합니다. 이 키를 눌러도 기기는 작동하지 않습니다.")
                 }
                 if ha.canTogglePower && haDomain(ha.entityID) == "climate" {
-                    DisclosureGroup("길게 누르기 · 프리셋 6개", isExpanded: $expanded) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            note("장면·스크립트는 다른 기기도 조작할 수 있습니다.", .orange)
-                            ForEach(0..<6, id: \.self) { presetRow(scope, $0) }
-                        }.padding(.top, 6)
+                    Button { model.beginPresets() } label: {
+                        Label("길게 누르기 편집", systemImage: "square.grid.3x3")
                     }
                 }
             } else if model.draft.ha != nil {
@@ -148,7 +153,7 @@ struct HAEditor: View {
         return title.isEmpty ? "이름 없음" : title
     }
     private func preset(_ index: Int) -> HAPreset? {
-        guard let list = current?.presets, list.indices.contains(index) else { return nil }
+        guard let list = model.draft.ha?.presets, list.indices.contains(index) else { return nil }
         return list[index]
     }
     private func canControl(_ index: Int) -> Bool {
@@ -197,7 +202,7 @@ struct HAEditor: View {
         }
     }
     private func edit(_ scope: Scope, _ change: (inout HABinding) -> Void) {
-        guard scope == self.scope, var ha = current else { return }
+        guard scope == self.scope, var ha = model.draft.ha else { return }
         change(&ha)
         ha = normalized(ha, visible: model.draft.visible)
         if ha != model.draft.ha { model.draft.ha = ha }

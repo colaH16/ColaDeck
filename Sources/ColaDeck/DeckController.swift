@@ -55,6 +55,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     lazy var editor = EditorModel(store: BoardStore(url: URL.applicationSupportDirectory
         .appending(path: "ColaDeck/board.json")))
     let home = HomeAssistant()
+    let discord = DiscordClient()
+    private let launcher = ServiceLauncher()
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
     private struct Face: Hashable {
@@ -71,9 +73,15 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var activity: NSObjectProtocol?
     private var generation: UInt64 = 0
     private var revision: UInt64 = 0
+    private var deferredRevision = false
     private var images: [Face: KeyBitmaps] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        launcher.notice = { [weak self] message in self?.status = message }
+        discord.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
+        if UserDefaults.standard.bool(forKey: "restoreDiscordOnLaunch") {
+            discord.restore()
+        }
         home.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
         let center = NSWorkspace.shared.notificationCenter
         applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
@@ -105,6 +113,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func checkOwnership() {
         guard let worker, !stopping, officialAppRunning else { return }
+        launcher.cancel()
+        discord.cancelInput()
         stopping = true
         returnedToElgato = true
         status = "Elgato 앱 실행 · USB 반납 중…"
@@ -114,14 +124,39 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     @objc private func sleeping() {
         worker?.suspend(true)
         keys = HAKeys()
+        launcher.cancel()
+        discord.sleep(true)
         home.systemWillSleep()
     }
     @objc private func waking() {
         worker?.suspend(false)
+        discord.sleep(false)
         home.systemDidWake()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard discord.needsShutdown else { return .terminateNow }
+        discord.disconnect()
+        Task { @MainActor in
+            let deadline = ContinuousClock.now + .seconds(5)
+            while discord.active && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            if discord.active || discord.warning {
+                let alert = NSAlert()
+                alert.messageText = "Discord 마이크 상태를 확인하지 못했습니다"
+                alert.informativeText = "마이크가 열려 있을 수 있습니다. Discord에서 직접 음소거를 확인하세요."
+                alert.addButton(withTitle: "종료")
+                alert.runModal()
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        launcher.cancel()
+        discord.disconnect()
         home.disconnect()
         worker?.shutdown()
         finish()
@@ -129,6 +164,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     func toggle(editor: EditorModel) {
         if let worker {
+            launcher.cancel()
+            discord.cancelInput()
             stopping = true
             status = "반납 중…"
             worker.stop()
@@ -147,6 +184,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         board = editor.layout
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
             guard let self else { return }
+            self.discord.cancelInput()
             self.keys = HAKeys()
             self.board = layout
             self.screen.refresh(layout)
@@ -173,6 +211,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         switch event {
         case .session(let state, let id):
             keys = HAKeys()
+            launcher.cancel()
+            discord.cancelInput()
             generation = id
             screen.transition(to: state, board: board)
             render()
@@ -181,7 +221,15 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             pressed = held
             guard HIDReport.now - time < 0.5 else {
                 keys.cancelHold()
+                launcher.cancel()
+                discord.cancelInput()
                 return
+            }
+            if keys.folder == nil && keys.hold == nil {
+                if !discord.hasPress, down.count == 1, down == held, let index = down.first,
+                   screen.entries.indices.contains(index), let entry = screen.entries[index],
+                   launcher.consume(entry, screen: screen.session) { return }
+                discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time)
             }
             if keys.folder == nil && keys.hold == nil && screen.press(down, board: board) {
                 render()
@@ -221,7 +269,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         let locked = screen.session == .locked
         if let folder = keys.folder {
             var tiles = folder.tiles(locked: locked)
-            for (slot, position) in HAKeys.cells.enumerated() {
+            for (slot, position) in folder.binding.presetCells.enumerated() {
                 guard let item = folder.binding.presets[slot], let tile = tiles[position] else { continue }
                 let text = home.label(item.entityID, server: folder.binding.serverID, preset: true)
                 if !text.isEmpty { tiles[position]?.title = text + " " + tile.title }
@@ -231,6 +279,10 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         return screen.entries.map { entry in
             guard let entry else { return nil }
             var tile = entry.tile
+            if let binding = entry.discord {
+                let face = discord.face(tile, binding: binding, locked: locked)
+                return Face(tile: face.0, state: face.1)
+            }
             if let binding = entry.ha {
                 let state = home.label(binding.entityID, server: binding.serverID)
                 if binding.canTogglePower {
@@ -245,11 +297,18 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private func render(onlyIfChanged: Bool = false) {
         guard let worker, generation != 0, !stopping else { return }
         let tiles = displayTiles()
-        if onlyIfChanged && tiles == visibleTiles { return }
-        let presentationOnly = onlyIfChanged && keys.folder == nil && visibleTiles.count == tiles.count
-            && screen.readOnlyChanges(tiles.indices.filter { tiles[$0] != visibleTiles[$0] })
+        let flush = deferredRevision && !discord.hasPress
+        if onlyIfChanged && !flush && tiles == visibleTiles { return }
+        // Avoid dropping a physical release while a temporary action owns the key.
+        // Once released, require a fully painted frame before accepting another down.
+        let samePage = onlyIfChanged && keys.folder == nil && visibleTiles.count == tiles.count
+        let presentationOnly = samePage && !flush &&
+            (discord.hasPress || screen.readOnlyChanges(tiles.indices.filter { tiles[$0] != visibleTiles[$0] }))
+        deferredRevision = presentationOnly && discord.hasPress
         visibleTiles = tiles
         if !presentationOnly {
+            if !onlyIfChanged { launcher.cancel() }
+            discord.cancelInput()
             keys.cancelHold()
             holdTimer?.cancel()
             pressed = []
@@ -284,9 +343,12 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func finish() {
+        launcher.cancel()
+        discord.cancelInput()
         holdTimer?.cancel()
         keys = HAKeys()
         visibleTiles = []
+        deferredRevision = false
         observation = nil
         worker = nil
         generation = 0

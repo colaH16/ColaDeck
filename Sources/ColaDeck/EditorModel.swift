@@ -11,6 +11,8 @@ struct TileDraft: Equatable, Sendable {
     var kind: KeyKind = .regular
     var visible = false
     var ha: HABinding?
+    var discord: DiscordBinding?
+    var launchOBS = false
 
     static let blank = TileDraft(title: "", symbol: "star.fill", colorIndex: 0)
 
@@ -26,6 +28,8 @@ struct TileDraft: Equatable, Sendable {
         kind = entry.kind
         visible = entry.visible
         ha = entry.ha
+        discord = entry.discord
+        launchOBS = entry.launchOBS == true
     }
 
     var trimmedTitle: String {
@@ -79,6 +83,7 @@ final class EditorModel: ObservableObject {
     @Published private(set) var selection: Int = 0
     @Published private(set) var status: EditorStatus
     @Published private(set) var isProtected: Bool
+    @Published private(set) var editingPresets = false
 
     /// Unsaved input is kept per slot, so changing the selection never discards it.
     @Published private var drafts: [SlotKey: TileDraft] = [:]
@@ -122,10 +127,19 @@ final class EditorModel: ObservableObject {
         set {
             guard !readOnly else { return }
             var newValue = newValue
-            if !newValue.visible { newValue.ha?.controlLocked = false }
+            if !newValue.visible {
+                newValue.ha?.controlLocked = false
+                newValue.discord?.muteWhileLocked = false
+            }
             if var binding = newValue.ha, !binding.controlLocked {
                 for index in binding.presets.indices { binding.presets[index]?.controlLocked = false }
                 newValue.ha = binding
+            }
+            if editingPresets {
+                if newValue.ha?.entityID != draft.ha?.entityID || newValue.ha?.serverID != draft.ha?.serverID {
+                    endPresets()
+                }
+                rotateDragNonce()
             }
             if newValue == storedDraft(at: selection) {
                 drafts[key(selection)] = nil
@@ -149,7 +163,7 @@ final class EditorModel: ObservableObject {
     var isSelectionOccupied: Bool { tile(at: selection) != nil }
     var isDirty: Bool { hasDraft(at: selection) }
     var canSave: Bool { !readOnly && isDirty && draft.isValid }
-    var canClear: Bool { !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
+    var canClear: Bool { !editingPresets && !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
 
     var occupiedCount: Int {
         slots.filter { $0 != nil }.count
@@ -165,10 +179,40 @@ final class EditorModel: ObservableObject {
         !preview && drafts[key(index)] != nil
     }
 
+    // Preset mode edits the same parent draft. The device sees only a committed board.
+    func beginPresets() {
+        guard !readOnly, let ha = draft.ha, ha.entityID.hasPrefix("climate.") else { return }
+        rotateDragNonce()
+        editingPresets = true
+    }
+
+    func endPresets() {
+        rotateDragNonce()
+        editingPresets = false
+    }
+
+    var presetTiles: [Tile?] {
+        guard editingPresets, let ha = draft.ha else { return Array(repeating: nil, count: 15) }
+        return HAKeys.Folder(binding: ha, visible: draft.visible).tiles(locked: false)
+    }
+
+    func presetPayload(_ index: Int) -> String {
+        "coladeck-preset/\(dragNonce)/\(page)/\(selection)/\(index)"
+    }
+
+    func dropPreset(_ items: [String], at destination: Int) -> Bool {
+        guard editingPresets, !readOnly, items.count == 1,
+              let source = (1..<15).first(where: { presetPayload($0) == items[0] }),
+              var ha = draft.ha, ha.movePreset(from: source, to: destination) else { return false }
+        draft.ha = ha
+        status = EditorStatus(kind: .info, text: "프리셋을 옮겼습니다. 저장하면 기기에 반영됩니다.")
+        return true
+    }
+
     // MARK: Selection
 
     func select(_ index: Int) {
-        guard isSlot(index), index != selection else { return }
+        guard !editingPresets, isSlot(index), index != selection else { return }
         selection = index
     }
 
@@ -200,6 +244,7 @@ final class EditorModel: ObservableObject {
 
     func navigate(to id: UUID) {
         guard layout.contains(id) else { return }
+        if editingPresets { endPresets() }
         page = id
         selection = 0
         rotateDragNonce()
@@ -227,6 +272,8 @@ final class EditorModel: ObservableObject {
         var updated = draft
         updated.kind = kind
         updated.ha = nil
+        updated.discord = nil
+        updated.launchOBS = false
         updated.visible = false
         switch kind {
         case .regular: break
@@ -254,6 +301,8 @@ final class EditorModel: ObservableObject {
         let saved = commit { next in
             var entry = Entry(tile: newTile, kind: current.kind, visible: current.visible)
             entry.ha = current.ha
+            entry.discord = current.discord
+            entry.launchOBS = current.launchOBS ? true : nil
             try next.set(entry, at: index, on: target)
         }
         guard saved else { return }
@@ -277,6 +326,8 @@ final class EditorModel: ObservableObject {
     func revertDraft() {
         guard !readOnly else { return }
         drafts[key(selection)] = nil
+        if editingPresets { rotateDragNonce() }
+        if editingPresets && draft.ha?.entityID.hasPrefix("climate.") != true { endPresets() }
     }
 
     func reload() {
@@ -296,7 +347,7 @@ final class EditorModel: ObservableObject {
     }
 
     func acceptDrop(_ items: [String], at destination: Int) -> Bool {
-        guard !readOnly else {
+        guard !editingPresets, !readOnly else {
             if isProtected { status = Self.protectedStatus }
             return false
         }
@@ -382,6 +433,7 @@ final class EditorModel: ObservableObject {
     }
 
     private func replaceLayout(_ newLayout: Board, message: String) {
+        endPresets()
         layout = newLayout
         page = preview ? newLayout.lockedStart : newLayout.normalStart
         drafts = [:]

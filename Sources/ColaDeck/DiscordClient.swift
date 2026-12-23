@@ -1,0 +1,301 @@
+import Combine
+import DeckCore
+import Foundation
+
+@MainActor
+final class DiscordClient: ObservableObject {
+    @Published private(set) var status = "Discord PTB 연결 안 됨"
+    @Published private(set) var active = false
+    @Published private(set) var warning = false
+    @Published private(set) var voice: DiscordVoice?
+    var hasPress: Bool { keys.busy }
+    var needsShutdown: Bool { writing || keys.sent }
+    var ready: Bool { voice != nil && !warning }
+    var onDisplayChange: (() -> Void)?
+    private var job: Task<Void, Never>?
+    private var keys = DiscordKeys()
+    private var checking = false
+    private var connectedAt = Double.infinity
+    private var sleeping = false
+    private var writing = false
+    private var stopping = false
+    private let session: () -> ConsoleSession
+    private let open: () async throws -> DiscordRPC
+    private let load: @Sendable () throws -> DiscordGrant
+
+    private let renew: @Sendable (DiscordGrant) async throws -> DiscordGrant
+    private let saveGrant: @Sendable (DiscordGrant) throws -> Void
+
+    init(session: @escaping () -> ConsoleSession = ConsoleSession.current,
+         open: @escaping () async throws -> DiscordRPC = DiscordRPC.open,
+         load: @escaping @Sendable () throws -> DiscordGrant = DiscordVault.load,
+         renew: @escaping @Sendable (DiscordGrant) async throws -> DiscordGrant = DiscordAuth.renew,
+         saveGrant: @escaping @Sendable (DiscordGrant) throws -> Void = DiscordVault.save) {
+        self.renew = renew
+        self.saveGrant = saveGrant
+        self.session = session
+        self.open = open
+        self.load = load
+    }
+
+    func connect(appID: String, save: Bool) {
+        guard (16...20).contains(appID.utf8.count), appID.utf8.allSatisfy({ (48...57).contains($0) }) else { return }
+        start(appID: appID, save: save)
+    }
+
+    func restore() { start(appID: nil, save: true) }
+
+    private func start(appID: String?, save: Bool) {
+        guard !active, !sleeping, session() == .unlocked else { return }
+        stopping = false
+        active = true
+        status = "Discord 연결 준비 중"
+        job = Task {
+            defer {
+                loseConnection()
+                active = false
+                job = nil
+                if stopping { status = warning ? "마이크 상태 미확인 · 연결 해제" : "연결 해제됨" }
+                stopping = false
+                onDisplayChange?()
+            }
+            do {
+                try Task.checkCancellation()
+                var grant: DiscordGrant?
+                if appID == nil {
+                    guard session() == .unlocked else { return }
+                    grant = try await DiscordRPC.background(load)
+                }
+                guard let id = appID ?? grant?.appID else { return }
+                var retry = 1
+                var dirty = false
+                var prompted = false
+                while !stopping {
+                    try Task.checkCancellation()
+                    if sleeping || session() != .unlocked {
+                        status = "잠금 해제 대기 중"
+                        try await Task.sleep(for: .seconds(1))
+                        continue
+                    }
+                    do {
+                        status = "Discord PTB 연결 중"
+                        let rpc = try await open()
+                        try Task.checkCancellation()
+                        try await rpc.handshake(id)
+                        guard session() == .unlocked, !sleeping else { continue }
+                        if grant == nil {
+                            guard !prompted else { throw DiscordAuthError.rejected }
+                            prompted = true
+                            status = "Discord PTB에서 승인을 확인하세요."
+                            let pkce = try DiscordPKCE()
+                            let code = try await rpc.authorize(id, challenge: pkce.challenge)
+                            try requireUnlocked()
+                            grant = try await DiscordAuth.exchange(appID: id, code: code, verifier: pkce.verifier)
+                            dirty = true
+                        }
+                        guard var current = grant else { throw DiscordAuthError.rejected }
+                        if current.expires.timeIntervalSinceNow < 30 {
+                            try requireUnlocked()
+                            current = try await renew(current)
+                            grant = current
+                            dirty = true
+                        }
+                        guard !sleeping, session() == .unlocked else { continue }
+                        try await rpc.authenticate(current)
+                        if dirty && save {
+                            try Task.checkCancellation()
+                            guard !sleeping, session() == .unlocked else { continue }
+                            let stored = current
+                            try await DiscordRPC.background { [saveGrant] in try saveGrant(stored) }
+                            dirty = false
+                        }
+                        try Task.checkCancellation()
+                        retry = 1
+                        try await control(rpc, until: current.expires)
+                    } catch DiscordAuthError.storage {
+                        throw DiscordAuthError.storage
+                    } catch DiscordAuthError.rejected {
+                        throw DiscordAuthError.rejected
+                    } catch DiscordRPC.Failure.denied {
+                        throw DiscordAuthError.rejected
+                    } catch {
+                        try Task.checkCancellation()
+                        if prompted && grant == nil { throw DiscordAuthError.rejected }
+                        loseConnection()
+                        status = warning ? "마이크 상태 미확인 · 재연결 대기" :
+                            (error as? DiscordSocketError == .untrustedPeer
+                             ? "PTB 서명 확인 실패 · 다시 시도 중" : "Discord PTB 실행 및 로그인 대기 중")
+                        if stopping { break }
+                        try await Task.sleep(for: .seconds(retry))
+                        retry = min(8, retry * 2)
+                    }
+                }
+            } catch DiscordAuthError.storage {
+                status = "키체인 읽기 또는 저장 실패 · 저장된 로그인을 확인하세요."
+            } catch {
+                status = "연결 중단 · 앱 ID와 권한 확인 후 다시 승인하세요."
+            }
+        }
+    }
+
+    private func requireUnlocked() throws {
+        try Task.checkCancellation()
+        guard !sleeping, session() == .unlocked else { throw DiscordAuthError.rejected }
+    }
+
+    func forget() {
+        guard !active, session() == .unlocked else { return }
+        active = true
+        job = Task {
+            defer { active = false; job = nil }
+            do {
+                try requireUnlocked()
+                try await DiscordRPC.background { try DiscordVault.delete() }
+                status = "저장된 로그인 삭제됨"
+            } catch { status = "키체인 삭제 실패" }
+        }
+    }
+
+    func disconnect() {
+        guard active else { return }
+        stopping = true
+        cancelInput()
+        if !keys.sent && !writing { job?.cancel() }
+        status = "연결 해제 중"
+    }
+
+    func cancelInput() { keys.cancel() }
+    func sleep(_ value: Bool) {
+        sleeping = value
+        if value { cancelInput() }
+    }
+    func recheck() {
+        guard active, session() == .unlocked, !keys.busy else { return }
+        checking = true
+    }
+
+    private func loseConnection() {
+        if writing || (keys.sent && keys.press?.action.temporary == true) { warning = true }
+        keys = DiscordKeys()
+        writing = false
+        checking = false
+        voice = nil
+        connectedAt = .infinity
+        onDisplayChange?()
+    }
+
+    func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], screen: ConsoleSession, time: Double) {
+        if keys.busy {
+            keys.updateHeld(held)
+            return
+        }
+        guard !checking, !warning, !stopping, !sleeping, let voice, time > connectedAt,
+              down.count == 1, held == down, let index = down.first, entries.indices.contains(index),
+              let entry = entries[index], entry.kind == .regular, let binding = entry.discord,
+              screen != .unknown, screen == session() else { return }
+        keys.begin(binding, key: index, visible: entry.visible, session: screen, voice: voice, time: time)
+    }
+
+    private func control(_ rpc: DiscordRPC, until expiry: Date) async throws {
+        rpc.onVoiceChange = { [weak self] data in self?.keys.observe(DiscordVoice(data)) }
+        try await sync(rpc)
+        connectedAt = HIDReport.now
+        var next = HIDReport.now + 2
+        while true {
+            try Task.checkCancellation()
+            if keys.busy {
+                if sleeping || stopping || session() != keys.press?.session { keys.cancel() }
+                if !keys.sent || keys.finishing {
+                    try await process(rpc)
+                    continue
+                }
+            } else if stopping || sleeping || expiry.timeIntervalSinceNow <= 5 {
+                throw DiscordSocketError.closed
+            }
+            if checking || rpc.needsSync || HIDReport.now >= next {
+                try await sync(rpc)
+                next = HIDReport.now + 2
+            } else {
+                try await rpc.packet(timeout: 0.035)
+            }
+        }
+    }
+
+    private func sync(_ rpc: DiscordRPC) async throws {
+        let explicit = checking
+        checking = false
+        rpc.needsSync = false
+        let fresh = try await rpc.settings()
+        keys.observe(fresh)
+        if explicit && session() == .unlocked {
+            warning = false
+            connectedAt = HIDReport.now
+        }
+        show(fresh)
+    }
+
+    private func show(_ fresh: DiscordVoice) {
+        if voice != fresh {
+            voice = fresh
+            connectedAt = HIDReport.now
+        }
+        let label = warning ? "마이크 상태 미확인" :
+            "연결됨 · \(fresh.mute ? "음소거" : "마이크 켜짐") · \(fresh.deaf ? "듣기 차단" : "듣기 켜짐")"
+        if status != label { status = label }
+        onDisplayChange?()
+    }
+
+    private func process(_ rpc: DiscordRPC) async throws {
+        guard let press = keys.press else { return }
+        let fresh = try await rpc.settings()
+        keys.observe(fresh)
+        let current = session()
+        let change: DiscordChange?
+        let releasing = keys.sent
+        if releasing {
+            switch keys.end(voice: fresh, session: current) {
+            case .none: change = nil
+            case .uncertain: warning = true; change = nil
+            case .restore(let value): change = value
+            }
+        } else {
+            change = keys.startWrite(voice: fresh, session: current, now: HIDReport.now)
+        }
+        guard let change else {
+            keys = DiscordKeys()
+            show(fresh)
+            return
+        }
+        writing = true
+        try await rpc.change(change)
+        let confirmed = try await rpc.settings()
+        writing = false
+        if !change.matches(confirmed) {
+            warning = true
+            keys = DiscordKeys()
+        } else if releasing || !press.action.temporary {
+            keys = DiscordKeys()
+        } else {
+            keys.observe(confirmed)
+        }
+        show(confirmed)
+    }
+
+    func face(_ tile: Tile, binding: DiscordBinding, locked: Bool) -> (Tile, String) {
+        var result = tile
+        guard !locked || binding.muteWhileLocked else { return (result, "잠금") }
+        guard let voice, !warning else {
+            result.colorIndex = 3
+            result.symbol = "exclamationmark.triangle.fill"
+            return (result, warning ? "마이크 미확인" : "연결 안 됨")
+        }
+        let deaf = binding.action == .deafen
+        let off = deaf ? voice.deaf : voice.mute
+        result.colorIndex = off ? 4 : 1
+        result.symbol = deaf ? (off ? "speaker.slash.fill" : "headphones") : (off ? "mic.slash.fill" : "mic.fill")
+        if binding.action.temporary && (voice.deaf || voice.mode != "VOICE_ACTIVITY") {
+            return (result, "사용 불가")
+        }
+        return (result, deaf ? (off ? "차단" : "듣기") : (off ? "음소거" : "마이크 켜짐"))
+    }
+}

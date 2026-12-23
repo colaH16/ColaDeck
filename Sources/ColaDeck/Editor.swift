@@ -101,7 +101,19 @@ struct Editor: View {
     var body: some View {
         VStack(spacing: 0) {
             EditorHeader(model: model, device: device)
-            PageControls(model: model)
+            if model.editingPresets {
+                HStack {
+                    Button { model.endPresets() } label: { Label("배치로 돌아가기", systemImage: "chevron.left") }
+                    Text(model.draft.title).fontWeight(.semibold).lineLimit(1)
+                    Text("길게 누르기 · 프리셋 편집").foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(model.draft.ha?.presets.compactMap { $0 }.count ?? 0)/6개 할당")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 18).frame(height: 48)
+            } else {
+                PageControls(model: model)
+            }
             Divider()
             HStack(spacing: 0) {
                 DeckPreview(model: model)
@@ -122,6 +134,7 @@ struct Editor: View {
 // MARK: - Header
 
 private struct EditorHeader: View {
+    @State private var showingDiscord = false
     @State private var showingHA = false
     @State private var showingStartup = false
     @ObservedObject var model: EditorModel
@@ -143,8 +156,10 @@ private struct EditorHeader: View {
             }
             Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: model) }
                 .disabled(device.stopping)
-                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당된 HA 키를 누르면 실제 기기를 제어합니다.")
+                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크를 제어합니다.")
             Spacer()
+            Button { showingDiscord = true } label: { Text("Discord") }
+                .sheet(isPresented: $showingDiscord) { DiscordSettings(discord: device.discord) }
             Button { showingStartup = true } label: { Label("시작 설정", systemImage: "gearshape") }
                 .sheet(isPresented: $showingStartup) { StartupSettings() }
             Button { showingHA = true } label: { Label("HA 설정", systemImage: "house") }
@@ -153,6 +168,7 @@ private struct EditorHeader: View {
                 Text("배치 편집").tag(Profile.normal)
                 Text("잠금 미리보기").tag(Profile.locked)
             }
+            .disabled(model.editingPresets)
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 210)
@@ -231,7 +247,7 @@ private struct DeckPreview: View {
                 panel(DeckMetrics(size: proxy.size))
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
-            Text(model.preview ? "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요." : "키를 빈칸으로 끌어 이동하세요. 저장한 배치는 연결된 기기에 반영됩니다.")
+            Text(model.editingPresets ? "프리셋을 끌어 이동하거나 서로 바꾸세요. 왼쪽 위는 뒤로 가기입니다." : model.preview ? "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요." : "키를 빈칸으로 끌어 이동하세요. 저장한 배치는 연결된 기기에 반영됩니다.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -263,24 +279,31 @@ private struct DeckPreview: View {
     }
 
     private func slot(_ index: Int, size: CGFloat) -> some View {
-        SlotView(
+        let presets = model.editingPresets
+        let tile = presets ? model.presetTiles[index] : model.tile(at: index)
+        return SlotView(
             index: index,
-            tile: model.tile(at: index),
+            tile: tile,
             size: size,
-            isSelected: model.selection == index && !model.preview,
-            blank: model.preview && model.tile(at: index) == nil,
+            isSelected: !presets && model.selection == index && !model.preview,
+            blank: model.preview && tile == nil,
             isDropTarget: dropTarget == index,
-            hasDraft: model.hasDraft(at: index),
-            canDrag: !model.readOnly,
-            payload: model.dragPayload(for: index),
+            canExchange: presets && index != 0,
+            hasDraft: !presets && model.hasDraft(at: index),
+            canDrag: !model.readOnly && (!presets || index != 0),
+            payload: presets ? model.presetPayload(index) : model.dragPayload(for: index),
             onSelect: {
                 isGridFocused = true
+                if presets {
+                    if index == 0 { model.endPresets() }
+                    return
+                }
                 model.select(index)
                 if model.preview { model.follow(index) }
             }
         )
         .dropDestination(for: String.self) { items, _ in
-            model.acceptDrop(items, at: index)
+            presets ? model.dropPreset(items, at: index) : model.acceptDrop(items, at: index)
         } isTargeted: { targeted in
             if targeted {
                 dropTarget = index
@@ -315,6 +338,7 @@ private struct SlotView: View {
     let isSelected: Bool
     let blank: Bool
     let isDropTarget: Bool
+    let canExchange: Bool
     let hasDraft: Bool
     let canDrag: Bool
     let payload: String
@@ -359,7 +383,7 @@ private struct SlotView: View {
 
     private var ringColor: Color {
         if isDropTarget && canDrag {
-            return tile == nil && !hasDraft && canDrag ? Color.green : Color.red
+            return canExchange || (tile == nil && !hasDraft) ? Color.green : Color.red
         }
         return isSelected ? Color.white.opacity(0.9) : Color.clear
     }
@@ -449,12 +473,32 @@ private struct InspectorView: View {
         VStack(spacing: 0) {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 18) {
-                    InspectorSummary(model: model)
-                    keyType
-                    if model.draft.kind == .regular && !model.preview { HAEditor(model: model, home: home) }
-                    titleSection
-                    iconSection
-                    accentSection
+                    if !model.editingPresets {
+                        InspectorSummary(model: model)
+                        keyType
+                    }
+                    if model.draft.kind == .regular && !model.preview {
+                        if model.draft.ha == nil && model.draft.discord == nil {
+                            Toggle("OBS 실행", isOn: Binding(get: { model.draft.launchOBS }, set: { on in
+                                var draft = model.draft
+                                draft.launchOBS = on
+                                if on {
+                                    draft.title = "OBS 실행"
+                                    draft.symbol = "video.fill"
+                                }
+                                model.draft = draft
+                            }))
+                        }
+                        if !model.draft.launchOBS {
+                            if model.draft.ha == nil { DiscordEditor(model: model) }
+                            if model.draft.discord == nil { HAEditor(model: model, home: home) }
+                        }
+                    }
+                    if !model.editingPresets {
+                        titleSection
+                        iconSection
+                        accentSection
+                    }
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -722,7 +766,7 @@ private struct StatusBar: View {
                 .controlSize(.small)
             }
             Spacer(minLength: 12)
-            Text("\(model.occupiedCount)/\(DeckSpec.slotCount)칸 사용")
+            Text(model.editingPresets ? "프리셋 편집" : "\(model.occupiedCount)/\(DeckSpec.slotCount)칸 사용")
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .fixedSize()

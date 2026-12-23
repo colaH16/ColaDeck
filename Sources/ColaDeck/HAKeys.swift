@@ -2,7 +2,6 @@ import Foundation
 import DeckCore
 
 struct HAKeys {
-    static let cells = [1, 2, 3, 6, 7, 8]
     static let threshold = 0.65
     struct Folder: Equatable {
         let binding: HABinding
@@ -12,7 +11,7 @@ struct HAKeys {
             var keys = [Tile?](repeating: nil, count: 15)
             guard !locked || (visible && binding.controlLocked) else { return keys }
             keys[0] = Tile(title: "뒤로", symbol: "chevron.left", colorIndex: 0)
-            for (slot, position) in HAKeys.cells.enumerated() {
+            for (slot, position) in binding.presetCells.enumerated() {
                 guard binding.presets.indices.contains(slot), let preset = binding.presets[slot],
                       !locked || preset.visible else { continue }
                 let canRun = !locked || preset.controlLocked
@@ -60,7 +59,7 @@ struct HAKeys {
         guard down.count == 1, let key = down.first, held == down else { return .none }
         if let folder {
             if key == 0 { self.folder = nil; return .changed }
-            guard let slot = Self.cells.firstIndex(of: key),
+            guard let slot = folder.binding.presetCells.firstIndex(of: key),
                   folder.binding.target(preset: slot, locked: locked, visible: folder.visible) != nil
             else { return .none }
             return .preset(folder, slot)

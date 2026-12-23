@@ -84,6 +84,7 @@ public enum HABindingError: Error, Equatable, Sendable {
     /// Malformed ID, or locked control requested for a read-only entity.
     case invalidEntity
     case invalidPresetCount
+    case invalidPresetPositions
     case lockedControlRequiresVisibility
     case presetsRequireClimate
     case invalidPresetEntity(slot: Int)
@@ -113,6 +114,7 @@ public struct HABinding: Codable, Equatable, Sendable {
     public var controlLocked: Bool
     /// Always six slots; `nil` is an empty slot.
     public var presets: [HAPreset?]
+    public private(set) var presetPositions: [Int]?
 
     /// `false` means the binding is read-only.
     public var canTogglePower: Bool { HAEntityID.canTogglePower(entityID) }
@@ -128,6 +130,7 @@ public struct HABinding: Codable, Equatable, Sendable {
     /// `visible` is the binding's visibility while locked.
     public func validate(visible: Bool) throws {
         guard isEntityID(entityID) else { throw HABindingError.invalidEntity }
+        try validatePositions()
         guard presets.count == Self.presetCount else { throw HABindingError.invalidPresetCount }
         guard canTogglePower || !controlLocked else { throw HABindingError.invalidEntity }
         guard visible || !controlLocked else { throw HABindingError.lockedControlRequiresVisibility }
@@ -210,5 +213,56 @@ public struct HAInvocation: Equatable, Sendable {
         default:
             return nil
         }
+    }
+}
+
+extension HABinding {
+    private static let defaultPresetCells = [1, 2, 3, 6, 7, 8]
+    private static let placeableCells = 1...14 // Physical index 0 is reserved for Back.
+
+    /// Physical key index for each of the six preset slots, assigned or not.
+    public var presetCells: [Int] {
+        presetPositions ?? Self.defaultPresetCells
+    }
+
+    internal func validatePositions() throws {
+        guard let positions = presetPositions else { return }
+        guard HAEntityID.domain(of: entityID) == "climate",
+              positions.count == 6,
+              Set(positions).count == 6,
+              positions.allSatisfy({ Self.placeableCells.contains($0) })
+        else { throw HABindingError.invalidPresetPositions }
+    }
+
+    /// Moves the assigned preset at `source` to `destination`, swapping with an assigned occupant.
+    /// An unassigned slot remembered at `destination` is relocated to the first empty cell.
+    /// Returns `false`, leaving the binding unchanged, if the move is not allowed.
+    @discardableResult
+    public mutating func movePreset(from source: Int, to destination: Int) -> Bool {
+        guard source != destination,
+              Self.placeableCells.contains(source),
+              Self.placeableCells.contains(destination),
+              HAEntityID.domain(of: entityID) == "climate",
+              presets.count == 6,
+              (try? validatePositions()) != nil
+        else { return false }
+
+        var cells = presetCells
+        guard let moving = cells.firstIndex(of: source), presets[moving] != nil else { return false }
+        let occupant = cells.firstIndex(of: destination)
+        cells[moving] = destination
+
+        if let occupant {
+            if presets[occupant] != nil {
+                cells[occupant] = source
+            } else {
+                guard let empty = Self.placeableCells.first(where: { !cells.contains($0) })
+                else { return false }
+                cells[occupant] = empty
+            }
+        }
+
+        presetPositions = cells
+        return true
     }
 }

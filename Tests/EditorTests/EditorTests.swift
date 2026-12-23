@@ -198,3 +198,78 @@ extension EditorTests {
         }
     }
 }
+
+extension EditorTests {
+    // AC-019: assigning and moving a preset edits the parent draft only.
+    @Test func presetBoardUsesParentDraft() throws {
+        try usingStore { model, store, _ in
+            var ac = HABinding(serverID: UUID(), entityID: "climate.test", controlLocked: true)
+            for slot in 0..<6 {
+                ac.presets[slot] = HAPreset(entityID: "script.test_\(slot)", title: "P\(slot)",
+                                            visible: true, controlLocked: true)
+            }
+            model.draft.title = "AC"
+            model.draft.visible = true
+            model.draft.ha = ac
+            model.saveDraft()
+            let main = model.dragPayload(for: 0)
+            model.beginPresets()
+            #expect(model.editingPresets && !model.canClear)
+            #expect(!model.acceptDrop([main], at: 4))
+            #expect(!model.dropPreset([main], at: 2))
+            #expect(!model.dropPreset([model.presetPayload(1)], at: 0))
+            #expect(!model.dropPreset([model.presetPayload(0)], at: 12))
+            let original = model.presetPayload(1)
+            #expect(model.dropPreset([original], at: 14))
+            #expect(!model.dropPreset([original], at: 3))
+            #expect(model.dropPreset([model.presetPayload(14)], at: 2))
+            #expect(model.presetTiles[2]?.title == "P0")
+            #expect(model.presetTiles[14]?.title == "P1")
+            let stale = model.presetPayload(2)
+            model.draft.ha?.presets[2] = nil
+            #expect(model.presetTiles[3] == nil)
+            #expect(model.presetTiles.dropFirst().compactMap { $0 }.count == 5)
+            #expect(!model.dropPreset([stale], at: 4))
+            model.endPresets()
+            #expect(model.isDirty && !model.editingPresets)
+            let persisted0 = try store.load().slots(model.page)[0]?.ha
+            #expect(persisted0 == ac)
+            model.saveDraft()
+            let again = EditorModel(store: store)
+            again.beginPresets()
+            #expect(again.presetTiles[2]?.title == "P0")
+            #expect(again.presetTiles[3] == nil)
+            #expect(again.presetTiles[14]?.title == "P1")
+            #expect(again.draft.ha?.presets[0]?.controlLocked == true)
+            #expect(again.dropPreset([again.presetPayload(14)], at: 4))
+            again.revertDraft()
+            #expect(again.presetTiles[14]?.title == "P1")
+        }
+    }
+
+    // AC-002, AC-004, AC-015: changing visibility permanently removes locked mute permission.
+    @Test func discordBindingSurvivesButPermissionIsRevoked() throws {
+        try usingStore { model, store, _ in
+            model.draft.title = "Mute"
+            model.draft.visible = true
+            model.draft.discord = DiscordBinding(.mute, muteWhileLocked: true)
+            model.saveDraft()
+            let persisted1 = try store.load().slots(model.page, locked: true)[0]?.discord?.muteWhileLocked
+            #expect(persisted1 == true)
+            model.draft.visible = false
+            model.draft.visible = true
+            model.saveDraft()
+            let persisted2 = try store.load().slots(model.page)[0]?.discord
+            #expect(persisted2 == DiscordBinding(.mute))
+            model.chooseKind(.next)
+            #expect(model.draft.discord == nil)
+            var board = try store.load()
+            var invalid = try #require(board.slots(model.page)[0])
+            invalid.discord = DiscordBinding(.talk, muteWhileLocked: true)
+            #expect(throws: BoardError.invalidStructure) { try board.set(invalid, at: 0, on: model.page) }
+            invalid.discord = DiscordBinding(.mute)
+            invalid.ha = HABinding(serverID: UUID(), entityID: "fan.test")
+            #expect(throws: BoardError.invalidStructure) { try board.set(invalid, at: 0, on: model.page) }
+        }
+    }
+}

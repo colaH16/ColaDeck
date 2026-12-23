@@ -22,6 +22,8 @@ public struct Entry: Codable, Equatable, Sendable {
     /// Managed by `Board`; values supplied through edits are ignored.
     public var child: UUID?
     public var ha: HABinding?
+    public var discord: DiscordBinding?
+    public var launchOBS: Bool?
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -196,6 +198,16 @@ public struct Board: Codable, Equatable, Sendable {
             for index in panel.slots.indices {
                 guard var entry = panel.slots[index] else { continue }
                 entry.tile = try entry.tile.validated()
+                if entry.launchOBS == true {
+                    guard entry.kind == .regular, entry.ha == nil, entry.discord == nil else {
+                        throw BoardError.invalidStructure
+                    }
+                }
+                if let discord = entry.discord {
+                    guard entry.kind == .regular, entry.ha == nil,
+                          !discord.muteWhileLocked || discord.permits(locked: true, visible: entry.visible)
+                    else { throw BoardError.invalidStructure }
+                }
                 if let binding = entry.ha {
                     guard entry.kind == .regular else { throw BoardError.invalidStructure }
                     try binding.validate(visible: entry.visible)
