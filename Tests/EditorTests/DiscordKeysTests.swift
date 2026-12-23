@@ -30,6 +30,7 @@ struct DiscordKeysTests {
         var keys = pressed(action, before)
         let change = try #require(write(&keys, before))
         #expect(change == DiscordChange.mute(action == .silence))
+        keys.expect(before.changingMute(to: change.value))
         return keys
     }
 
@@ -65,14 +66,15 @@ struct DiscordKeysTests {
         }
     }
 
-    // AC-010/011: talk starts muted, silence starts unmuted; both need voice activity and no deafen.
+    // AC-010/011: both supported input modes and either initial mute state work.
     @Test(arguments: [DiscordAction.talk, .silence])
     func temporaryPreconditions(action: DiscordAction) {
         let muted = action == .talk
         #expect(pressed(action, voice(muted: muted)).press?.change == DiscordChange.mute(!muted))
-        #expect(!pressed(action, voice(muted: !muted)).busy)
+        #expect(pressed(action, voice(muted: !muted)).busy)
         #expect(!pressed(action, voice(muted: muted, deaf: true)).busy)
-        #expect(!pressed(action, voice(muted: muted, mode: "PUSH_TO_TALK")).busy)
+        #expect(pressed(action, voice(muted: muted, mode: "PUSH_TO_TALK")).busy)
+        #expect(!pressed(action, voice(muted: muted, mode: "UNKNOWN")).busy)
     }
 
     // AC-012: a normal release restores the original value, even after a channel move.

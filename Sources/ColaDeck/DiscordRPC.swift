@@ -1,6 +1,7 @@
 import Foundation
 
-/// Each connection has a single reader and at most one request in flight.
+/// A single reader serializes requests. Only a PTT release can preempt a
+/// request. Its separate nonce lets the two replies arrive in either order.
 /// Main-actor code only performs nonblocking, immediate writes. Blocking I/O
 /// runs on a worker and never overlaps another call on the same descriptor.
 @MainActor
@@ -11,6 +12,9 @@ final class DiscordRPC {
     private let socket: DiscordSocket
     var onVoiceChange: ((Object) -> Void)?
     var needsSync = false
+    var shouldReleasePTT: (() -> Bool)?
+    private enum Release { case pending(String), accepted, rejected }
+    private var release: Release?
 
     init(socket: DiscordSocket) { self.socket = socket }
 
@@ -68,6 +72,45 @@ final class DiscordRPC {
         _ = try await request("SET_VOICE_SETTINGS", args: [change.field: change.value])
     }
 
+    func setMode(_ type: String) async throws {
+        _ = try await request("SET_VOICE_SETTINGS", args: ["mode": ["type": type]])
+    }
+
+    func pushToTalk(_ active: Bool) async throws {
+        if active {
+            _ = try await request("PUSH_TO_TALK", args: ["active": true])
+            return
+        }
+        try sendRelease()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while case .pending = release {
+            guard ContinuousClock.now < deadline else { throw DiscordSocketError.timedOut }
+            _ = try await packet(timeout: 0.035)
+        }
+        guard case .accepted = release else { throw Failure.refused }
+        release = nil
+    }
+
+    private func sendRelease() throws {
+        guard release == nil else { return }
+        let nonce = UUID().uuidString
+        try send(1, ["cmd": "PUSH_TO_TALK", "nonce": nonce, "args": ["active": false]])
+        release = .pending(nonce)
+    }
+
+    // Closing a failed hold must not await another round trip or use a new connection.
+    func emergencyStop(releasePTT: Bool, mute: Bool) {
+        func attempt(_ command: String, _ args: Object) {
+            // A cancelled control task still owns this connection until cleanup returns.
+            let body: Object = ["cmd": command, "nonce": UUID().uuidString, "args": args]
+            guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
+            try? socket.send(1, data, timeout: 0)
+        }
+        if releasePTT && release == nil { attempt("PUSH_TO_TALK", ["active": false]) }
+        release = nil
+        if mute { attempt("SET_VOICE_SETTINGS", ["mute": true]) }
+    }
+
     private func send(_ op: UInt32, _ body: Object) throws {
         try Task.checkCancellation()
         try socket.send(op, JSONSerialization.data(withJSONObject: body), timeout: 0)
@@ -80,7 +123,7 @@ final class DiscordRPC {
         try send(1, body)
         let deadline = Date().addingTimeInterval(cmd == "AUTHORIZE" ? 150 : 3)
         while Date() < deadline {
-            guard let reply = try await packet(timeout: 0.1),
+            guard let reply = try await packet(timeout: 0.035),
                   reply["nonce"] as? String == nonce else { continue }
             if reply["evt"] as? String == "ERROR" {
                 if ["AUTHORIZE", "AUTHENTICATE", "SUBSCRIBE"].contains(cmd) { throw Failure.denied }
@@ -99,6 +142,9 @@ final class DiscordRPC {
         try Task.checkCancellation()
         let frame = try await Self.background { [socket] in try socket.receive(timeout: timeout) }
         try Task.checkCancellation()
+        // Only touch the socket once the background receive has returned.
+        // A down ACK, a settings write or a sync read may still be pending.
+        if release == nil && shouldReleasePTT?() == true { try sendRelease() }
         guard let (op, body) = frame else { return nil }
         switch op {
         case 3:
@@ -110,6 +156,15 @@ final class DiscordRPC {
         }
         guard let obj = try JSONSerialization.jsonObject(with: body) as? Object else {
             throw Failure.protocolError
+        }
+        if case .pending(let nonce) = release, obj["nonce"] as? String == nonce {
+            guard obj["cmd"] as? String == "PUSH_TO_TALK", obj["evt"] as? String != "ERROR",
+                  obj["data"] != nil else {
+                release = .rejected
+                throw Failure.refused
+            }
+            release = .accepted
+            return nil
         }
         if obj["cmd"] as? String == "DISPATCH" {
             switch obj["evt"] as? String {

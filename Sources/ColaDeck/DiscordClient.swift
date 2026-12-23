@@ -17,6 +17,8 @@ final class DiscordClient: ObservableObject {
     private var checking = false
     private var connectedAt = Double.infinity
     private var sleeping = false
+    private var refusal = false
+    private var pttDown = false
     private var writing = false
     private var stopping = false
     private let session: () -> ConsoleSession
@@ -197,6 +199,12 @@ final class DiscordClient: ObservableObject {
     }
 
     private func control(_ rpc: DiscordRPC, until expiry: Date) async throws {
+        defer { emergencyStop(rpc) }
+        rpc.shouldReleasePTT = { [weak self] in
+            guard let self, self.pttDown else { return false }
+            if self.sleeping || self.stopping || self.session() != .unlocked { self.keys.cancel() }
+            return self.keys.finishing
+        }
         rpc.onVoiceChange = { [weak self] data in self?.keys.observe(DiscordVoice(data)) }
         try await sync(rpc)
         connectedAt = HIDReport.now
@@ -229,6 +237,7 @@ final class DiscordClient: ObservableObject {
         keys.observe(fresh)
         if explicit && session() == .unlocked {
             warning = false
+            refusal = false
             connectedAt = HIDReport.now
         }
         show(fresh)
@@ -239,46 +248,124 @@ final class DiscordClient: ObservableObject {
             voice = fresh
             connectedAt = HIDReport.now
         }
-        let label = warning ? "마이크 상태 미확인" :
-            "연결됨 · \(fresh.mute ? "음소거" : "마이크 켜짐") · \(fresh.deaf ? "듣기 차단" : "듣기 켜짐")"
+        let mode = fresh.mode == DiscordVoice.ptt ? "눌러서 말하기" :
+            (fresh.mode == DiscordVoice.activity ? "음성 감지" : "입력 모드 미확인")
+        let issue = refusal ? "Discord 음성 명령 실패 · 입력 모드와 마이크를 확인하세요" : "마이크 상태 미확인"
+        let label = warning ? issue :
+            "연결됨 · \(mode) · \(fresh.mute ? "음소거" : "마이크 켜짐") · \(fresh.deaf ? "듣기 차단" : "듣기 켜짐")"
         if status != label { status = label }
         onDisplayChange?()
     }
 
     private func process(_ rpc: DiscordRPC) async throws {
         guard let press = keys.press else { return }
-        let fresh = try await rpc.settings()
-        keys.observe(fresh)
-        let current = session()
-        let change: DiscordChange?
-        let releasing = keys.sent
-        if releasing {
-            switch keys.end(voice: fresh, session: current) {
-            case .none: change = nil
-            case .uncertain: warning = true; change = nil
-            case .restore(let value): change = value
+        do {
+            if keys.sent {
+                // Release first, before waiting for a settings read. Never repeat a down.
+                if pttDown {
+                    try await rpc.pushToTalk(false)
+                    pttDown = false
+                }
+                let fresh = try await rpc.settings()
+                keys.observe(fresh)
+                var final = fresh
+                switch keys.end(voice: fresh, session: session()) {
+                case .none: break
+                case .uncertain: warning = true
+                case .restore(let change):
+                    final = try await write(change, from: fresh, rpc: rpc)
+                }
+                keys = DiscordKeys()
+                show(final)
+                return
             }
-        } else {
-            change = keys.startWrite(voice: fresh, session: current, now: HIDReport.now)
-        }
-        guard let change else {
+
+            let fresh = try await rpc.settings()
+            keys.observe(fresh)
+            guard let change = keys.startWrite(voice: fresh, session: session(), now: HIDReport.now) else {
+                keys = DiscordKeys()
+                show(fresh)
+                return
+            }
+            if !press.action.temporary {
+                let confirmed = try await write(change, from: fresh, rpc: rpc)
+                keys = DiscordKeys()
+                show(confirmed)
+                return
+            }
+
+            var current = fresh
+            if press.action == .talk {
+                if current.mode != DiscordVoice.ptt {
+                    current = try await select(DiscordVoice.ptt, from: current, rpc: rpc)
+                }
+                if mayOpen(press) {
+                    pttDown = true
+                    try await rpc.pushToTalk(true)
+                    if current.mute && mayOpen(press) {
+                        current = try await rpc.settings()
+                        keys.observe(current)
+                        if mayOpen(press) {
+                            current = try await write(.mute(false), from: current, rpc: rpc)
+                        }
+                    }
+                }
+            } else {
+                // A PTT -> VAD change with a live mic could leak audio before mute.
+                if !current.mute {
+                    current = try await write(.mute(true), from: current, rpc: rpc)
+                }
+                if !keys.cancelled && !keys.external && session() == .unlocked &&
+                    current.mute && current.mode != DiscordVoice.activity {
+                    current = try await select(DiscordVoice.activity, from: current, rpc: rpc)
+                }
+            }
+            show(current)
+        } catch DiscordRPC.Failure.refused {
+            emergencyStop(rpc)
+            refusal = true
+            warning = true
+            writing = false
             keys = DiscordKeys()
-            show(fresh)
-            return
+            show(try await rpc.settings())
         }
+    }
+
+    private func mayOpen(_ press: DiscordKeys.Press) -> Bool {
+        guard !keys.finishing, !sleeping, !stopping, session() == .unlocked,
+              HIDReport.now - press.time < 0.5 else {
+            keys.cancel()
+            return false
+        }
+        return true
+    }
+
+    private func select(_ mode: String, from voice: DiscordVoice, rpc: DiscordRPC) async throws -> DiscordVoice {
         writing = true
+        keys.expect(voice.changingMode(to: mode))
+        try await rpc.setMode(mode)
+        let confirmed = try await rpc.settings()
+        keys.observe(confirmed)
+        writing = false
+        guard confirmed == keys.expected else { throw DiscordRPC.Failure.refused }
+        return confirmed
+    }
+
+    private func write(_ change: DiscordChange, from voice: DiscordVoice, rpc: DiscordRPC) async throws -> DiscordVoice {
+        writing = true
+        if case .mute(let mute) = change { keys.expect(voice.changingMute(to: mute)) }
         try await rpc.change(change)
         let confirmed = try await rpc.settings()
+        keys.observe(confirmed)
         writing = false
-        if !change.matches(confirmed) {
-            warning = true
-            keys = DiscordKeys()
-        } else if releasing || !press.action.temporary {
-            keys = DiscordKeys()
-        } else {
-            keys.observe(confirmed)
-        }
-        show(confirmed)
+        guard change.matches(confirmed) else { throw DiscordRPC.Failure.refused }
+        return confirmed
+    }
+
+    private func emergencyStop(_ rpc: DiscordRPC) {
+        let mute = keys.sent && keys.press?.action == .talk && !keys.external && session() != .unknown
+        rpc.emergencyStop(releasePTT: pttDown, mute: mute)
+        pttDown = false
     }
 
     func face(_ tile: Tile, binding: DiscordBinding, locked: Bool) -> (Tile, String) {
@@ -293,8 +380,11 @@ final class DiscordClient: ObservableObject {
         let off = deaf ? voice.deaf : voice.mute
         result.colorIndex = off ? 4 : 1
         result.symbol = deaf ? (off ? "speaker.slash.fill" : "headphones") : (off ? "mic.slash.fill" : "mic.fill")
-        if binding.action.temporary && (voice.deaf || voice.mode != "VOICE_ACTIVITY") {
+        if binding.action.temporary && (voice.deaf || !voice.supported) {
             return (result, "사용 불가")
+        }
+        if !deaf && !off && voice.mode == DiscordVoice.ptt {
+            return (result, pttDown ? "PTT 누름" : "PTT 대기")
         }
         return (result, deaf ? (off ? "차단" : "듣기") : (off ? "음소거" : "마이크 켜짐"))
     }

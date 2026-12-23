@@ -49,7 +49,9 @@ struct DiscordEditor: View {
                     Text("표시와 허용을 모두 켜면 누구나 잠금 중 마이크를 끌 수 있습니다. 다시 열 수는 없습니다.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if binding.action.temporary {
-                    Text("음성 감지 모드에서만 작동합니다. 누른 채 방을 옮기면 새 방에 목소리가 들릴 수 있습니다.")
+                    Text(binding.action == .talk
+                         ? "눌러서 말하기로 전환합니다. 누르는 동안만 마이크를 열고 떼면 음소거합니다. 이동한 방에도 목소리가 들릴 수 있습니다."
+                         : "음성 감지로 전환합니다. 원래 음소거였어도 떼면 마이크가 열립니다. 이동한 방에도 목소리가 들릴 수 있습니다.")
                         .font(.caption).foregroundStyle(.orange)
                 }
             }

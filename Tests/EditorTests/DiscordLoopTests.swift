@@ -11,6 +11,19 @@ private final class FakePTB {
     var dropAuthentication = false
     var available = true
     var session = ConsoleSession.unlocked
+    var mode = "VOICE_ACTIVITY"
+    var active = false
+    var refusePTT = false
+    var delayStart = false
+    var delayUnmute = false
+    var delayedNonce: String?
+
+    func resumeStart(_ command: String = "PUSH_TO_TALK") throws {
+        let nonce = try #require(delayedNonce)
+        delayedNonce = nil
+        try send(["cmd": command, "nonce": nonce, "data": NSNull()])
+    }
+    var commands: [String] = []
     var mute = false
     var deaf = false
     var channel: String? = "A"
@@ -21,7 +34,7 @@ private final class FakePTB {
     private var loop: Task<Void, Never>?
     var handshakes: Int { trace.filter { $0 == "HANDSHAKE" }.count }
     var reads: Int { trace.filter { $0 == "GET_VOICE_SETTINGS" }.count }
-    private var settings: [String: Any] { ["mute": mute, "deaf": deaf, "mode": ["type": "VOICE_ACTIVITY"]] }
+    private var settings: [String: Any] { ["mute": mute, "deaf": deaf, "mode": ["type": mode]] }
 
     init() {
         loop = Task { [weak self] in
@@ -126,9 +139,36 @@ private final class FakePTB {
             }
             data = ["id": channel]
         case "GET_VOICE_SETTINGS": data = settings
+        case "PUSH_TO_TALK":
+            let value = try #require(args["active"] as? Bool)
+            commands.append("active:\(value)")
+            if refusePTT {
+                try send(["cmd": cmd, "nonce": nonce, "evt": "ERROR", "data": [:]])
+            } else {
+                active = value
+                if delayStart && value {
+                    delayedNonce = nonce
+                    return
+                }
+                try send(["cmd": cmd, "nonce": nonce, "data": NSNull()])
+            }
+            return
         case "SET_VOICE_SETTINGS":
             #expect(args.count == 1)
-            if let value = args["mute"] as? Bool { mute = value; writes.append(.mute(value)) }
+            if let value = args["mode"] as? [String: String] {
+                mode = try #require(value["type"])
+                #expect(value.count == 1)
+                commands.append("mode:\(mode)")
+            }
+            if let value = args["mute"] as? Bool {
+                mute = value
+                writes.append(.mute(value))
+                if delayUnmute && !value {
+                    delayedNonce = nonce
+                    return
+                }
+                commands.append("mute:\(value)")
+            }
             if let value = args["deaf"] as? Bool { deaf = value; writes.append(.deaf(value)) }
             data = settings
         default: Issue.record("Unexpected command \(cmd)")
@@ -361,5 +401,139 @@ struct DiscordLoopTests {
         try await eventually("cancelled") { !client.hasPress }
         #expect(ptb.mute)
         #expect(ptb.writes == (action == .talk ? [.mute(false), .mute(true)] : [.mute(true)]))
+    }
+
+    private func ready(_ action: DiscordAction, mode: String, muted: Bool,
+                       _ ptb: FakePTB) async throws -> (DiscordClient, [Entry?]) {
+        ptb.mode = mode
+        ptb.mute = muted
+        let client = ptb.client(), entries: [Entry?] = [entry(action)]
+        client.restore()
+        try await eventually("initial sync") { client.ready }
+        return (client, entries)
+    }
+
+    @Test(arguments: ["VOICE_ACTIVITY", "PUSH_TO_TALK"], [false, true])
+    func talkOrdersCommandsAndEndsMuted(mode: String, muted: Bool) async throws {
+        let ptb = FakePTB()
+        let (client, entries) = try await ready(.talk, mode: mode, muted: muted, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        press(0, entries, client, ptb)
+        try await eventually("talking") { ptb.active && !ptb.mute }
+        try await settle(ptb)
+        #expect(ptb.mode == "PUSH_TO_TALK")
+        let sent = ptb.commands
+        #expect(sent == (mode == "PUSH_TO_TALK" ? [] : ["mode:PUSH_TO_TALK"])
+            + ["active:true"] + (muted ? ["mute:false"] : []))
+        let count = ptb.commands.count
+        release(entries, client, ptb)
+        try await eventually("silent") { !ptb.active && ptb.mute }
+        try await settle(ptb)
+        #expect(Array(ptb.commands.dropFirst(count)) == ["active:false", "mute:true"])
+        #expect(ptb.mute && !ptb.active && ptb.mode == "PUSH_TO_TALK")
+    }
+
+    @Test(arguments: ["VOICE_ACTIVITY", "PUSH_TO_TALK"], [false, true])
+    func temporaryMutePrecedesModeAndReleaseUnmutes(mode: String, muted: Bool) async throws {
+        let ptb = FakePTB()
+        let (client, entries) = try await ready(.silence, mode: mode, muted: muted, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        press(0, entries, client, ptb)
+        try await eventually("muted in voice activity") { client.voice?.mute == true && client.voice?.mode == "VOICE_ACTIVITY" && client.hasPress }
+        try await settle(ptb)
+        #expect(!ptb.commands.contains("mute:false"))
+        if !muted { #expect(ptb.commands.first == "mute:true") }
+        if mode == "PUSH_TO_TALK" { #expect(ptb.commands.last == "mode:VOICE_ACTIVITY") }
+        release(entries, client, ptb)
+        try await eventually("unmuted") { !ptb.mute }
+        try await settle(ptb)
+        #expect(ptb.commands.last == "mute:false")
+        #expect(!ptb.mute && ptb.mode == "VOICE_ACTIVITY")
+    }
+
+    @Test(arguments: ["mute", "mode"], [false, true])
+    func interruptionKeepsTemporaryMute(change: String, muted: Bool) async throws {
+        let ptb = FakePTB()
+        let (client, entries) = try await ready(.silence, mode: "PUSH_TO_TALK", muted: muted, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        press(0, entries, client, ptb)
+        try await eventually("muted in voice activity") { client.voice?.mute == true && client.voice?.mode == "VOICE_ACTIVITY" && client.hasPress }
+        try await settle(ptb)
+        switch change {
+        case "mute":
+            ptb.mute = false
+            try await settle(ptb)
+            ptb.mute = true
+        default: ptb.mode = "PUSH_TO_TALK"
+        }
+        try await settle(ptb)
+        release(entries, client, ptb)
+        try await settle(ptb)
+        #expect(ptb.mute && !ptb.commands.contains("mute:false"))
+    }
+
+    @Test(arguments: [false, true])
+    func refusedPTTWarnsWithoutUnmuting(muted: Bool) async throws {
+        let ptb = FakePTB()
+        ptb.refusePTT = true
+        let (client, entries) = try await ready(.talk, mode: "VOICE_ACTIVITY", muted: muted, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        press(0, entries, client, ptb)
+        try await eventually("warning") { client.warning && ptb.mute && !ptb.active }
+        #expect(!ptb.active && ptb.mute && ptb.mode == "PUSH_TO_TALK")
+        #expect(ptb.commands.contains("active:true") && !ptb.commands.contains("mute:false"))
+    }
+
+    @Test(arguments: ["release", "cancel", "lock"], [false, true])
+    func stopPreemptsDelayedStart(reason: String, muted: Bool) async throws {
+        let ptb = FakePTB()
+        ptb.delayStart = true
+        let (client, entries) = try await ready(.talk, mode: "PUSH_TO_TALK", muted: muted, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        press(0, entries, client, ptb)
+        try await eventually("PTB applied down without replying") { ptb.active && ptb.delayedNonce != nil }
+        switch reason {
+        case "release": release(entries, client, ptb)
+        case "cancel": client.cancelInput()
+        default: ptb.session = .locked
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while ptb.active && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!ptb.active && ptb.commands == ["active:true", "active:false"])
+        try ptb.resumeStart()
+        try await eventually("late reply handled") { !client.hasPress && ptb.mute }
+        #expect(!client.warning && !ptb.commands.contains("mute:false"))
+        #expect(ptb.commands.filter { $0 == "active:false" }.count == 1)
+    }
+
+    @Test func cancellationStillSendsEmergencyStop() async throws {
+        let ptb = FakePTB()
+        defer { ptb.stop() }
+        let rpc = try ptb.open()
+        ptb.active = true
+        let task = Task { @MainActor in
+            while !Task.isCancelled { await Task.yield() }
+            rpc.emergencyStop(releasePTT: true, mute: true)
+        }
+        task.cancel()
+        await task.value
+        try await eventually("cancelled task still sends cleanup") { ptb.mute && !ptb.active }
+        #expect(ptb.commands == ["active:false", "mute:true"])
+    }
+
+    @Test func stopPreemptsDelayedUnmute() async throws {
+        let ptb = FakePTB()
+        ptb.delayUnmute = true
+        let (client, entries) = try await ready(.talk, mode: "VOICE_ACTIVITY", muted: true, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        press(0, entries, client, ptb)
+        try await eventually("PTB opened mic without replying") { ptb.active && !ptb.mute && ptb.delayedNonce != nil }
+        release(entries, client, ptb)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while ptb.active && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!ptb.active && ptb.commands.last == "active:false")
+        try ptb.resumeStart("SET_VOICE_SETTINGS")
+        try await eventually("mic muted") { !client.hasPress && ptb.mute }
+        #expect(!client.warning && ptb.commands.filter { $0 == "active:false" }.count == 1)
     }
 }

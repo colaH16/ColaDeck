@@ -19,6 +19,14 @@ struct DiscordVoice: Equatable {
         self.mode = mode
     }
 
+    static let ptt = "PUSH_TO_TALK"
+    static let activity = "VOICE_ACTIVITY"
+    var supported: Bool { mode == Self.ptt || mode == Self.activity }
+
+    func changingMode(to value: String) -> Self {
+        Self(mute: mute, deaf: deaf, mode: value)
+    }
+
     func changingMute(to value: Bool) -> Self {
         Self(mute: value, deaf: deaf, mode: mode)
     }
@@ -64,6 +72,7 @@ struct DiscordKeys {
     private(set) var released = false
     private(set) var cancelled = false
     private(set) var external = false
+    private(set) var expected: DiscordVoice?
     var busy: Bool { press != nil }
     var finishing: Bool { released || cancelled || external }
 
@@ -74,9 +83,15 @@ struct DiscordKeys {
         let action = binding.action
         if session == .locked && voice.mute { return }
         if action.temporary {
-            guard voice.mode == "VOICE_ACTIVITY", !voice.deaf, voice.mute == (action == .talk) else { return }
+            guard session == .unlocked, voice.supported, !voice.deaf else { return }
         }
-        let change: DiscordChange = action == .deafen ? .deaf(!voice.deaf) : .mute(!voice.mute)
+        let change: DiscordChange = switch action {
+        case .talk: .mute(false)
+        case .silence: .mute(true)
+        case .deafen: .deaf(!voice.deaf)
+        case .mute: .mute(!voice.mute)
+        }
+        expected = voice
         press = Press(key: key, action: action, session: session, before: voice, change: change, time: time)
     }
 
@@ -90,11 +105,14 @@ struct DiscordKeys {
         if busy { cancelled = true }
     }
 
+    // Advance before sending, so an event arriving before the reply is recognized.
+    mutating func expect(_ voice: DiscordVoice) { expected = voice }
+
     mutating func observe(_ voice: DiscordVoice?) {
         guard let press else { return }
         if !sent {
             if voice != press.before { external = true }
-        } else if press.action.temporary, voice != press.before.changingMute(to: press.change.value) {
+        } else if press.action.temporary, voice != expected {
             // Even if the user subsequently returns to the old value, ownership was lost.
             external = true
         }
@@ -112,17 +130,16 @@ struct DiscordKeys {
 
     func end(voice: DiscordVoice, session: ConsoleSession) -> End {
         guard let press, press.action.temporary, sent, finishing else { return .none }
-        guard !external, voice == press.before.changingMute(to: press.change.value) else {
+        guard !external, voice == expected else {
             return press.action == .talk && !voice.mute ? .uncertain : .none
         }
         guard session != .unknown else { return .uncertain }
-        if cancelled || session != .unlocked {
-            guard press.action == .talk else { return .none }
-            // Only a continuous authenticated hold can reach here. Channel
-            // presence is irrelevant to a client-wide mute setting.
-            return .restore(.mute(true))
+        if press.action == .talk {
+            return voice.mute ? .none : .restore(.mute(true))
         }
-        // The physical key-up ends a continuous hold, including after a move.
-        return .restore(.mute(press.before.mute))
+        guard !cancelled, session == .unlocked, voice.mode == DiscordVoice.activity,
+              voice.mute, !voice.deaf else { return .none }
+        // A normal PTM release explicitly enables voice activity even if muted at key-down.
+        return .restore(.mute(false))
     }
 }
