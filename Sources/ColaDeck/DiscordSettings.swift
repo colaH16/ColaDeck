@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct DiscordSettings: View {
+    static let developerPortal = URL(string: "https://discord.com/developers/applications")!
+
     @ObservedObject var discord: DiscordClient
     @Environment(\.dismiss) private var dismiss
     @AppStorage("restoreDiscordOnLaunch") private var restoreOnLaunch = false
@@ -40,19 +42,27 @@ struct DiscordSettings: View {
                     }
                 }
                 Section("새로 연결") {
-                    TextField("애플리케이션 ID", text: $appID, prompt: Text("숫자 16~20자리"))
-                        .autocorrectionDisabled()
+                    HStack {
+                        TextField("애플리케이션 ID", text: $appID, prompt: Text("숫자 16~20자리"))
+                            .autocorrectionDisabled()
+                            .disabled(discord.active)
+                        Link(destination: Self.developerPortal) {
+                            Label("개발자 포털 열기", systemImage: "arrow.up.right.square")
+                        }
+                        .buttonStyle(.link)
+                        .fixedSize()
+                    }
                     if !trimmedID.isEmpty && !validID {
                         Text("애플리케이션 ID는 16~20자리 숫자여야 합니다.").font(.caption).foregroundStyle(.red)
                     }
                     Toggle("로그인 정보를 키체인에 저장", isOn: $saveLogin).toggleStyle(.checkbox)
+                        .disabled(discord.active)
                     Button("Discord PTB로 연결") { discord.connect(appID: trimmedID, save: saveLogin) }
-                        .disabled(!validID)
+                        .disabled(discord.active || !validID)
                     note("PTB가 열리면 승인 요청을 확인하세요.")
-                    note("본인이 만든 애플리케이션의 ID를 입력하세요. 개인 앱 소유자나 승인된 테스터로 로그인하세요.")
+                    note("개발자 포털에서 앱을 선택하고 General Information의 Application ID를 복사하세요. 개인 앱 소유자나 승인된 테스터로 로그인하세요.")
                     note("개발자 설정에서 리디렉션 주소로 http://localhost 를 등록하세요. 클라이언트 시크릿은 필요하지 않으며 입력해서도 안 됩니다.")
                 }
-                .disabled(discord.active)
                 Section("저장된 로그인") {
                     Toggle("앱 시작 시 자동으로 연결", isOn: $restoreOnLaunch)
                     note("자동 연결은 키체인에 저장된 로그인이 있을 때만 작동합니다.")

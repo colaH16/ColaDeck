@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Security
 
 /// Deliberately generic failures: no paths, PIDs, errno values or payloads.
 enum DiscordSocketError: Error, Equatable, Sendable {
@@ -14,10 +13,6 @@ final class DiscordSocket: @unchecked Sendable {
     private static let headerSize = 8
     private static let maxBody = 4 * 1024 * 1024
     private static let connectTimeout = 0.5
-    private static let requirement = """
-        anchor apple generic and identifier "com.hnc.DiscordPTB" \
-        and certificate leaf[subject.OU] = "53Q6R32WPB"
-        """
 
     private var fd: Int32 = -1
     private var inbound: [UInt8] = []
@@ -191,20 +186,7 @@ final class DiscordSocket: @unchecked Sendable {
     }
 
     private static func verifyPeer(_ descriptor: Int32) throws {
-        var uid = uid_t.max, gid = gid_t.max
-        var pid: pid_t = 0
-        var length = socklen_t(MemoryLayout<pid_t>.size)
-        guard getpeereid(descriptor, &uid, &gid) == 0, uid == geteuid(),
-              getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0, pid > 0
-        else { throw DiscordSocketError.untrustedPeer }
-
-        var code: SecCode?
-        var rule: SecRequirement?
-        let attributes = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
-        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code,
-              SecRequirementCreateWithString(requirement as CFString, [], &rule) == errSecSuccess, let rule,
-              SecCodeCheckValidity(code, [], rule) == errSecSuccess
-        else { throw DiscordSocketError.untrustedPeer }
+        guard DiscordPeerVerifier.live.verify(descriptor) else { throw DiscordSocketError.untrustedPeer }
     }
 
     // MARK: - Deadlines and polling
