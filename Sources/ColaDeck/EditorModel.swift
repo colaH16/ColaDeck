@@ -8,6 +8,9 @@ struct TileDraft: Equatable, Sendable {
     var symbol: String
     var colorIndex: Int
 
+    var kind: KeyKind = .regular
+    var visible = false
+
     static let blank = TileDraft(title: "", symbol: "star.fill", colorIndex: 0)
 
     init(title: String, symbol: String, colorIndex: Int) {
@@ -16,8 +19,11 @@ struct TileDraft: Equatable, Sendable {
         self.colorIndex = colorIndex
     }
 
-    init(tile: Tile) {
+    init(entry: Entry) {
+        let tile = entry.tile
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
+        kind = entry.kind
+        visible = entry.visible
     }
 
     var trimmedTitle: String {
@@ -56,17 +62,18 @@ enum DeckSpec {
 @MainActor
 final class EditorModel: ObservableObject {
     private struct SlotKey: Hashable {
-        var profile: Profile
+        var page: UUID
         var index: Int
     }
 
     private enum ReadResult {
-        case loaded(DeckCore.Layout)
+        case loaded(Board)
         case unreadable
     }
 
-    @Published private(set) var layout: DeckCore.Layout
+    @Published private(set) var layout: Board
     @Published private(set) var profile: Profile = .normal
+    @Published private(set) var page: UUID
     @Published private(set) var selection: Int = 0
     @Published private(set) var status: EditorStatus
     @Published private(set) var isProtected: Bool
@@ -77,22 +84,25 @@ final class EditorModel: ObservableObject {
     /// Rotated on every committed edit and profile change to invalidate drags in flight.
     @Published private var dragNonce: String = UUID().uuidString
 
-    private let store: LayoutStore
+    private let store: BoardStore
 
     private static let protectedStatus = EditorStatus(
         kind: .failure,
         text: "파일이 바뀌었거나 읽을 수 없어 저장을 중단했습니다."
     )
 
-    init(store: LayoutStore) {
+    init(store: BoardStore) {
         self.store = store
         switch Self.read(store) {
         case .loaded(let saved):
+            page = saved.normalStart
             layout = saved
             isProtected = false
             status = EditorStatus(kind: .info, text: "편집할 키를 선택하세요.")
         case .unreadable:
-            layout = .sample
+            let fallback = Board(first: DeckCore.Layout.sample.tiles(.normal))
+            page = fallback.normalStart
+            layout = fallback
             isProtected = true
             status = Self.protectedStatus
         }
@@ -106,8 +116,9 @@ final class EditorModel: ObservableObject {
     }
 
     var draft: TileDraft {
-        get { drafts[key(selection)] ?? storedDraft(at: selection) }
+        get { preview ? storedDraft(at: selection) : drafts[key(selection)] ?? storedDraft(at: selection) }
         set {
+            guard !readOnly else { return }
             if newValue == storedDraft(at: selection) {
                 drafts[key(selection)] = nil
             } else {
@@ -116,23 +127,34 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    var preview: Bool { profile == .locked }
+    var readOnly: Bool { isProtected || preview }
+    var selectedEntry: Entry? { slots[selection] }
+    var slots: [Entry?] { layout.slots(page, locked: preview) }
+    var pageLabel: String {
+        if let i = layout.pages.firstIndex(of: page) { return "페이지 \(i + 1)" }
+        if let parent = layout.parent(of: page) {
+            return layout.slots(parent).compactMap { $0 }.first { $0.child == page }?.tile.title ?? "폴더"
+        }
+        return "페이지"
+    }
     var isSelectionOccupied: Bool { tile(at: selection) != nil }
     var isDirty: Bool { hasDraft(at: selection) }
-    var canSave: Bool { !isProtected && isDirty && draft.isValid }
-    var canClear: Bool { !isProtected && isSelectionOccupied }
+    var canSave: Bool { !readOnly && isDirty && draft.isValid }
+    var canClear: Bool { !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
 
     var occupiedCount: Int {
-        layout.tiles(profile).filter { $0 != nil }.count
+        slots.filter { $0 != nil }.count
     }
 
     func tile(at index: Int) -> Tile? {
-        let tiles = layout.tiles(profile)
+        let tiles = slots
         guard tiles.indices.contains(index) else { return nil }
-        return tiles[index]
+        return tiles[index]?.tile
     }
 
     func hasDraft(at index: Int) -> Bool {
-        drafts[key(index)] != nil
+        !preview && drafts[key(index)] != nil
     }
 
     // MARK: Selection
@@ -162,10 +184,49 @@ final class EditorModel: ObservableObject {
     private func selectProfile(_ newProfile: Profile) {
         guard newProfile != profile else { return }
         profile = newProfile
-        rotateDragNonce()
+        navigate(to: preview ? layout.lockedStart : layout.normalStart)
         if !isProtected {
-            status = EditorStatus(kind: .info, text: "\(newProfile.displayName) 프로필을 편집합니다.")
+            status = EditorStatus(kind: .info, text: preview ? "잠금 미리보기 · 편집하려면 일반으로 돌아가세요." : "편집할 키를 선택하세요.")
         }
+    }
+
+    func navigate(to id: UUID) {
+        guard layout.contains(id) else { return }
+        page = id
+        selection = 0
+        rotateDragNonce()
+    }
+
+    func follow(_ index: Int) {
+        if let dest = layout.destination(from: page, index: index, locked: preview) {
+            navigate(to: dest)
+        }
+    }
+
+    func addPage() {
+        var id: UUID?
+        if commit({ id = try $0.addPage() }), let id { navigate(to: id) }
+    }
+
+    func setStart(_ id: UUID, locked: Bool) {
+        if commit({ try $0.setStart(id, locked: locked) }) {
+            status = EditorStatus(kind: .success, text: "기본 페이지를 저장했습니다.")
+        }
+    }
+
+    func chooseKind(_ kind: KeyKind) {
+        guard !readOnly, kind != .back, selectedEntry?.kind != .back else { return }
+        var updated = draft
+        updated.kind = kind
+        updated.visible = false
+        switch kind {
+        case .regular: break
+        case .folder: updated.title = "폴더"; updated.symbol = "folder.fill"
+        case .previous: updated.title = "이전"; updated.symbol = "chevron.left"
+        case .next: updated.title = "다음"; updated.symbol = "chevron.right"
+        case .back: return
+        }
+        draft = updated
     }
 
     // MARK: Editing
@@ -180,9 +241,9 @@ final class EditorModel: ObservableObject {
             symbol: current.symbol,
             colorIndex: current.colorIndex
         )
-        let target = profile
+        let target = page
         let saved = commit { next in
-            try next.set(newTile, at: index, in: target)
+            try next.set(Entry(tile: newTile, kind: current.kind, visible: current.visible), at: index, on: target)
         }
         guard saved else { return }
         drafts[key(index)] = nil
@@ -193,9 +254,9 @@ final class EditorModel: ObservableObject {
     func clearSelection() {
         guard canClear else { return }
         let index = selection
-        let target = profile
+        let target = page
         let saved = commit { next in
-            try next.set(nil, at: index, in: target)
+            try next.set(nil, at: index, on: target)
         }
         guard saved else { return }
         drafts[key(index)] = nil
@@ -203,6 +264,7 @@ final class EditorModel: ObservableObject {
     }
 
     func revertDraft() {
+        guard !readOnly else { return }
         drafts[key(selection)] = nil
     }
 
@@ -223,8 +285,8 @@ final class EditorModel: ObservableObject {
     }
 
     func acceptDrop(_ items: [String], at destination: Int) -> Bool {
-        guard !isProtected else {
-            status = Self.protectedStatus
+        guard !readOnly else {
+            if isProtected { status = Self.protectedStatus }
             return false
         }
         guard isSlot(destination), items.count == 1, let source = sourceIndex(for: items[0]) else {
@@ -241,9 +303,9 @@ final class EditorModel: ObservableObject {
             return reject("\(destination + 1)번 칸에 저장하지 않은 입력이 있습니다.")
         }
 
-        let target = profile
+        let target = page
         let saved = commit { next in
-            try next.move(from: source, to: destination, in: target)
+            try next.move(from: source, to: destination, on: target)
         }
         guard saved else { return false }
 
@@ -271,9 +333,9 @@ final class EditorModel: ObservableObject {
     // MARK: Persistence
 
     /// Applies a change to a copy and publishes it only after the save succeeds.
-    private func commit(_ change: (inout DeckCore.Layout) throws -> Void) -> Bool {
-        guard !isProtected else {
-            status = Self.protectedStatus
+    private func commit(_ change: (inout Board) throws -> Void) -> Bool {
+        guard !readOnly else {
+            if isProtected { status = Self.protectedStatus }
             return false
         }
 
@@ -281,7 +343,7 @@ final class EditorModel: ObservableObject {
         do {
             try change(&next)
         } catch {
-            status = EditorStatus(kind: .failure, text: "이 변경은 적용할 수 없습니다.")
+            status = EditorStatus(kind: .failure, text: "변경할 수 없습니다. 폴더는 안쪽 키를 먼저 비워 주세요.")
             return false
         }
 
@@ -300,19 +362,21 @@ final class EditorModel: ObservableObject {
         }
 
         layout = next
+        drafts = drafts.filter { next.contains($0.key.page) }
         rotateDragNonce()
         return true
     }
 
-    private func replaceLayout(_ newLayout: DeckCore.Layout, message: String) {
+    private func replaceLayout(_ newLayout: Board, message: String) {
         layout = newLayout
+        page = preview ? newLayout.lockedStart : newLayout.normalStart
         drafts = [:]
         isProtected = false
         rotateDragNonce()
         status = EditorStatus(kind: .info, text: message)
     }
 
-    private static func read(_ store: LayoutStore) -> ReadResult {
+    private static func read(_ store: BoardStore) -> ReadResult {
         do {
             return .loaded(try store.load())
         } catch {
@@ -327,7 +391,7 @@ final class EditorModel: ObservableObject {
     }
 
     private func key(_ index: Int) -> SlotKey {
-        SlotKey(profile: profile, index: index)
+        SlotKey(page: page, index: index)
     }
 
     private func isSlot(_ index: Int) -> Bool {
@@ -335,7 +399,7 @@ final class EditorModel: ObservableObject {
     }
 
     private func storedDraft(at index: Int) -> TileDraft {
-        guard let stored = tile(at: index) else { return .blank }
-        return TileDraft(tile: stored)
+        guard let stored = slots[index] else { return .blank }
+        return TileDraft(entry: stored)
     }
 }

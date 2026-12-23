@@ -47,7 +47,7 @@ extension DeckError: LocalizedError {
 }
 
 /// A plain value. Its contents are validated whenever it enters a `Layout`.
-public struct Tile: Codable, Equatable, Sendable {
+public struct Tile: Codable, Hashable, Sendable {
     public static let maxTitleBytes = 1024
     public var title: String
     public var symbol: String
@@ -60,7 +60,7 @@ public struct Tile: Codable, Equatable, Sendable {
     }
 
     /// Returns a copy with a trimmed title, or throws if any field is invalid.
-    fileprivate func validated() throws -> Tile {
+    func validated() throws -> Tile {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.utf8.count <= Self.maxTitleBytes, (1...16).contains(trimmed.count) else {
             throw DeckError.invalidTitle

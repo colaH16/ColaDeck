@@ -1,0 +1,152 @@
+// DeckHID.c - link with IOKit and CoreFoundation.
+#include "DeckHID.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/hid/IOHIDLib.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { kVendor = 0x0fd9, kProduct = 0x0080, kKeys = 15,
+       kMaxReport = 1024, kSlots = 32, kFeatureLen = 32, kOutputLen = 1024 };
+
+struct CDHID {
+    IOHIDManagerRef manager; // kept alive: it owns internal device callbacks
+    IOHIDDeviceRef device;
+    CFRunLoopRef loop;
+    uint8_t *input;
+    CFIndex inputSize;
+    bool opened, scheduled, failed, removed;
+    int head, count;
+    int lengths[kSlots];
+    uint8_t fifo[kSlots][kMaxReport];
+};
+
+static void onInput(void *ctx, IOReturn result, void *sender, IOHIDReportType type,
+                    uint32_t reportID, uint8_t *report, CFIndex length) {
+    (void)sender;
+    CDHID *d = ctx;
+    if (d->failed) return;
+    if (result != kIOReturnSuccess) { d->failed = true; return; }
+    if (type != kIOHIDReportTypeInput || reportID != 1) return;
+    if (!report || length < 1 || length > d->inputSize || report[0] != 1 ||
+        d->count == kSlots) { d->failed = true; return; }
+    int slot = (d->head + d->count) % kSlots;
+    memcpy(d->fifo[slot], report, (size_t)length);
+    d->lengths[slot] = (int)length;
+    d->count++;
+}
+
+static void onRemoval(void *ctx, IOReturn result, void *sender) {
+    (void)result; (void)sender;
+    CDHID *d = ctx;
+    d->removed = d->failed = true;
+}
+
+static bool setMatching(IOHIDManagerRef manager) {
+    int vendor = kVendor, product = kProduct;
+    CFNumberRef v = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vendor);
+    CFNumberRef p = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &product);
+    CFMutableDictionaryRef m = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    bool ok = v && p && m;
+    if (ok) {
+        CFDictionarySetValue(m, CFSTR(kIOHIDVendorIDKey), v);
+        CFDictionarySetValue(m, CFSTR(kIOHIDProductIDKey), p);
+        CFDictionarySetValue(m, CFSTR(kIOHIDTransportKey), CFSTR("USB"));
+        IOHIDManagerSetDeviceMatching(manager, m);
+    }
+    if (m) CFRelease(m);
+    if (p) CFRelease(p);
+    if (v) CFRelease(v);
+    return ok;
+}
+
+static int openDevice(CDHID *d) {
+    d->loop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
+    d->manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!d->manager || !setMatching(d->manager)) return 4;
+    CFSetRef set = IOHIDManagerCopyDevices(d->manager);
+    CFIndex n = set ? CFSetGetCount(set) : 0;
+    if (n == 1) {
+        const void *value = NULL;
+        CFSetGetValues(set, &value);
+        d->device = (IOHIDDeviceRef)CFRetain(value);
+    }
+    if (set) CFRelease(set);
+    if (n != 1) return n == 0 ? 1 : 2;
+
+    CFTypeRef prop = IOHIDDeviceGetProperty(d->device, CFSTR(kIOHIDMaxInputReportSizeKey));
+    int size = 0;
+    if (!prop || CFGetTypeID(prop) != CFNumberGetTypeID() ||
+        !CFNumberGetValue((CFNumberRef)prop, kCFNumberIntType, &size) ||
+        size < 19 || size > kMaxReport) return 4;
+    d->inputSize = size;
+    if (!(d->input = calloc(1, (size_t)size))) return 4;
+
+    IOReturn r = IOHIDDeviceOpen(d->device, kIOHIDOptionsTypeNone); // never seize
+    if (r == kIOReturnNotPermitted || r == kIOReturnNotPrivileged ||
+        r == kIOReturnExclusiveAccess) return 3;
+    if (r == kIOReturnNoDevice || r == kIOReturnNotAttached) return 1;
+    if (r != kIOReturnSuccess) return 4;
+    d->opened = true;
+    IOHIDDeviceRegisterInputReportCallback(d->device, d->input, d->inputSize, onInput, d);
+    IOHIDDeviceRegisterRemovalCallback(d->device, onRemoval, d);
+    IOHIDDeviceScheduleWithRunLoop(d->device, d->loop, kCFRunLoopDefaultMode);
+    d->scheduled = true;
+    return 0;
+}
+
+CDHID *cd_open(int *status) {
+    CDHID *d = calloc(1, sizeof *d);
+    int s = d ? openDevice(d) : 4;
+    if (s != 0 && d) { cd_close(d); d = NULL; }
+    if (status) *status = s;
+    return d;
+}
+
+int cd_read(CDHID *d, uint8_t *bytes, int capacity) {
+    if (!d || d->failed || !bytes || capacity <= 0) return -1;
+    if (d->count == 0) return 0;
+    int length = d->lengths[d->head];
+    if (length > capacity) return -1;
+    memcpy(bytes, d->fifo[d->head], (size_t)length);
+    d->head = (d->head + 1) % kSlots;
+    d->count--;
+    return length;
+}
+
+static bool allowed(bool feature, const uint8_t *b, int length) {
+    if (!feature)
+        return length == kOutputLen && b[0] == 2 && b[1] == 7 && b[2] < kKeys &&
+               b[3] <= 1 && (b[4] | (b[5] << 8)) <= kOutputLen - 8;
+    if (length != kFeatureLen || b[0] != 3) return false;
+    if (b[1] != 2 && b[1] != 5 && !(b[1] == 6 && b[2] < kKeys)) return false;
+    for (int i = b[1] == 6 ? 3 : 2; i < length; i++) if (b[i]) return false;
+    return true;
+}
+
+bool cd_write(CDHID *d, bool feature, const uint8_t *bytes, int length) {
+    if (!d || d->removed || !bytes || !allowed(feature, bytes, length)) return false;
+    if (d->failed && !feature) return false;
+    // For numbered reports the buffer includes the leading report ID.
+    return IOHIDDeviceSetReport(d->device,
+        feature ? kIOHIDReportTypeFeature : kIOHIDReportTypeOutput,
+        bytes[0], bytes, length) == kIOReturnSuccess;
+}
+
+bool cd_close(CDHID *d) {
+    if (!d || !CFEqual(d->loop, CFRunLoopGetCurrent())) return false;
+    bool ok = true;
+    if (d->scheduled) { // same context pointer is needed to unregister
+        IOHIDDeviceRegisterInputReportCallback(d->device, d->input, d->inputSize, NULL, d);
+        IOHIDDeviceRegisterRemovalCallback(d->device, NULL, d);
+        IOHIDDeviceUnscheduleFromRunLoop(d->device, d->loop, kCFRunLoopDefaultMode);
+    }
+    if (d->opened) // close errors are expected once unplugged
+        ok = IOHIDDeviceClose(d->device, kIOHIDOptionsTypeNone) == kIOReturnSuccess || d->removed;
+    if (d->device) CFRelease(d->device);
+    if (d->manager) CFRelease(d->manager);
+    CFRelease(d->loop);
+    free(d->input);
+    free(d);
+    return ok;
+}

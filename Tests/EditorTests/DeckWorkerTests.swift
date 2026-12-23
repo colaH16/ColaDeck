@@ -1,0 +1,202 @@
+import DeckCore
+import Foundation
+import XCTest
+@testable import ColaDeck
+
+private struct Write: Equatable {
+    let bytes: [UInt8]
+    let feature: Bool
+}
+
+private struct Input: Equatable {
+    let generation: UInt64
+    let revision: UInt64
+    let down: Set<Int>
+    let highlighted: Set<Int>
+}
+
+private struct UnknownError: Error {}
+
+private final class EventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events = [DeckEvent]()
+
+    func append(_ event: DeckEvent) { lock.withLock { events.append(event) } }
+    var inputs: [Input] {
+        lock.withLock { events }.compactMap {
+            guard case let .input(generation, revision, down, highlighted) = $0 else { return nil }
+            return Input(generation: generation, revision: revision, down: down, highlighted: highlighted)
+        }
+    }
+    var generations: [UInt64] {
+        lock.withLock { events }.compactMap {
+            guard case let .session(_, generation) = $0 else { return nil }
+            return generation
+        }
+    }
+}
+
+private final class FakeTransport: DeckTransport {
+    var console = ConsoleSession.unlocked
+    var openError: Error?
+    var readError: Error?
+    var writeError: ([UInt8]) -> Error? = { _ in nil }
+    var afterWrite: (Write) -> Void = { _ in }
+    var closeResult = true
+    private var reports = [[UInt8]]()
+    private(set) var writes = [Write]()
+    private(set) var closeCount = 0
+
+    func press(_ keys: Set<Int>) {
+        reports.append([1, 0, 15, 0] + (0..<15).map { keys.contains($0) ? 1 : 0 })
+    }
+    func open() throws { if let openError { throw openError } }
+    func read() throws -> [UInt8]? {
+        if let readError { throw readError }
+        return reports.isEmpty ? nil : reports.removeFirst()
+    }
+    func write(_ bytes: [UInt8], feature: Bool) throws {
+        let write = Write(bytes: bytes, feature: feature)
+        writes.append(write)
+        if let error = writeError(bytes) { throw error }
+        afterWrite(write)
+    }
+    func close() -> Bool { closeCount += 1; return closeResult }
+}
+
+final class DeckWorkerTests: XCTestCase {
+    private let wipe = Write(bytes: [3, 5] + [UInt8](repeating: 0, count: 30), feature: true)
+    private let reset = Write(bytes: [3, 2] + [UInt8](repeating: 0, count: 30), feature: true)
+
+    private func image(_ byte: UInt8) -> Data {
+        Data([0xFF, 0xD8]) + Data(repeating: byte, count: 2_996) + Data([0xFF, 0xD9])
+    }
+    private func frame(_ generation: UInt64, _ revision: UInt64, key: Int = 0, byte: UInt8 = 1) -> DeckFrame {
+        var keys = [KeyBitmaps?](repeating: nil, count: 15)
+        keys[key] = KeyBitmaps(up: image(byte), down: image(byte + 100))
+        return DeckFrame(generation: generation, revision: revision, keys: keys)
+    }
+    private func imageWrites(key: Int, byte: UInt8) throws -> [Write] {
+        try XCTUnwrap(MK2Codec.packets(key: key, jpeg: image(byte))).map { Write(bytes: $0, feature: false) }
+    }
+
+    /// The pump always stops the worker once `steps` is reached.
+    private func run(_ worker: DeckWorker, _ device: FakeTransport, steps: Int = 3,
+                     onStep: (Int) -> Void = { _ in }) -> USBError? {
+        var step = 0
+        return worker.run(device, session: { device.console }) {
+            step += 1
+            if step >= steps { worker.stop() } else { onStep(step) }
+        }
+    }
+
+    // AC-001: an occupied device is never written to, and errors are returned.
+    func testOccupiedDeviceIsNeverWritten() {
+        let device = FakeTransport(), log = EventLog()
+        device.openError = USBError.occupied
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        XCTAssertEqual(run(worker, device), .occupied)
+        XCTAssertTrue(device.writes.isEmpty)
+        XCTAssertEqual(device.closeCount, 0)
+        XCTAssertTrue(log.generations.isEmpty)
+    }
+
+    func testErrorsAreReturnedAndDeviceIsReleased() {
+        let resetBytes = reset.bytes, wipeBytes = wipe.bytes
+        let cases: [(USBError?, (FakeTransport) -> Void)] = [
+            (nil, { _ in }),
+            (.disconnected, { $0.readError = USBError.disconnected }),
+            (.output, { $0.writeError = { $0 == wipeBytes ? UnknownError() : nil } }),
+            (.output, { $0.writeError = { $0 == resetBytes ? UnknownError() : nil } }),
+            (.close, { $0.closeResult = false }),
+        ]
+        for (index, (expected, configure)) in cases.enumerated() {
+            let device = FakeTransport()
+            configure(device)
+            XCTAssertEqual(run(DeckWorker(notify: { _ in }), device), expected, "case \(index)")
+            XCTAssertEqual(device.writes.last, reset, "case \(index)")
+            XCTAssertEqual(device.closeCount, 1, "case \(index)")
+        }
+    }
+
+    // AC-002: only current content is displayed.
+    func testProfileChangeWipesRemovedKey() throws {
+        let device = FakeTransport(), worker = DeckWorker(notify: { _ in })
+        worker.present(frame(1, 1, key: 0, byte: 1))
+        let next = frame(1, 2, key: 1, byte: 2)
+        XCTAssertNil(run(worker, device) { if $0 == 1 { worker.present(next) } })
+        let black = Write(bytes: try XCTUnwrap(MK2Codec.fill(key: 0)), feature: true)
+        let expected = try [wipe] + imageWrites(key: 0, byte: 1) + [black]
+            + imageWrites(key: 1, byte: 2) + [reset]
+        XCTAssertEqual(device.writes, expected)
+    }
+
+    func testObsoleteFrameIsRejectedAfterConsoleChange() throws {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        XCTAssertNil(run(worker, device) { step in
+            guard step == 1 else { return }
+            device.console = .locked
+            device.press([0]) // A report forces an immediate console probe.
+        })
+        XCTAssertEqual(device.writes, try [wipe] + imageWrites(key: 0, byte: 1) + [wipe, reset])
+        XCTAssertEqual(log.generations, [1, 2])
+        XCTAssertTrue(log.inputs.isEmpty)
+    }
+
+    func testLockMidImageInterruptsRemainingPackets() throws {
+        let packets = try imageWrites(key: 0, byte: 1)
+        XCTAssertGreaterThan(packets.count, 1)
+        let device = FakeTransport(), worker = DeckWorker(notify: { _ in })
+        device.afterWrite = { [unowned device] in if !$0.feature { device.console = .locked } }
+        worker.present(frame(1, 1))
+        XCTAssertNil(run(worker, device))
+        XCTAssertEqual(device.writes, [wipe, packets[0], wipe, reset])
+    }
+
+    // AC-003: a held key needs a release before it can trigger on a new display.
+    func testHeldKeyDoesNotRetriggerAcrossDisplayBoundary() {
+        for locks in [false, true] {
+            let device = FakeTransport(), log = EventLog()
+            let worker = DeckWorker(notify: log.append)
+            let generation: UInt64 = locks ? 2 : 1
+            let next = frame(generation, 2, byte: 2)
+            worker.present(frame(1, 1))
+            XCTAssertNil(run(worker, device, steps: 6) { step in
+                if step == 2 {
+                    if locks { device.console = .locked }
+                    worker.present(next)
+                }
+                device.press(step == 4 ? [] : [0]) // Held, released, pressed again.
+            })
+            XCTAssertEqual(log.inputs, [
+                Input(generation: 1, revision: 1, down: [0], highlighted: [0]),
+                Input(generation: generation, revision: 2, down: [], highlighted: []),
+                Input(generation: generation, revision: 2, down: [], highlighted: []),
+                Input(generation: generation, revision: 2, down: [0], highlighted: [0]),
+            ], "locks: \(locks)")
+        }
+    }
+
+    func testPreviouslyQueuedPressIsNotAnActionOnANewPage() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        device.press([0])
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            switch step {
+            case 1: device.press([])
+            case 2:
+                device.press([0])
+                worker.present(self.frame(1, 2))
+            case 3: device.press([])
+            default: device.press([0])
+            }
+        })
+        XCTAssertEqual(log.inputs.filter { !$0.down.isEmpty }, [
+            Input(generation: 1, revision: 2, down: [0], highlighted: [0])
+        ])
+    }
+}

@@ -6,12 +6,14 @@ import DeckCore
 // AC-004: exercise editor transitions without launching AppKit or connecting a device.
 @MainActor
 struct EditorTests {
-    private func usingStore(_ check: (EditorModel, LayoutStore, URL) throws -> Void) throws {
+    private var sample: Board { Board(first: Layout.sample.tiles(.normal)) }
+
+    private func usingStore(_ check: (EditorModel, BoardStore, URL) throws -> Void) throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appending(path: "layout.json")
-        let store = LayoutStore(url: url)
+        let url = dir.appending(path: "board.json")
+        let store = BoardStore(url: url)
         try check(EditorModel(store: store), store, url)
     }
 
@@ -30,9 +32,9 @@ struct EditorTests {
             #expect(model.acceptDrop([fresh], at: 4))
             #expect(!model.acceptDrop([fresh], at: 3))
             let reopened = EditorModel(store: store)
-            #expect(reopened.tile(at: 4) == original.tiles(.normal)[0])
+            #expect(reopened.tile(at: 4) == original.slots(original.normalStart)[0]?.tile)
             #expect(reopened.tile(at: 0) == nil)
-            #expect(reopened.layout.tiles(.locked) == original.tiles(.locked))
+            #expect(reopened.layout.slots(original.lockedStart, locked: true) == original.slots(original.lockedStart, locked: true))
         }
     }
 
@@ -51,10 +53,10 @@ struct EditorTests {
             #expect(model.draft.title == "테스트")
             model.saveDraft()
             let saved = try store.load()
-            #expect(saved.tiles(.normal)[4]?.title == "테스트")
+            #expect(saved.slots(saved.normalStart)[4]?.tile.title == "테스트")
             model.clearSelection()
             let cleared = try store.load()
-            #expect(cleared.tiles(.normal)[4] == nil)
+            #expect(cleared.slots(cleared.normalStart)[4] == nil)
         }
     }
 
@@ -68,7 +70,7 @@ struct EditorTests {
     @Test func rejectsSymbolicLink() throws {
         try usingStore { _, store, url in
             let other = url.deletingLastPathComponent().appending(path: "other.json")
-            try LayoutStore(url: other).save(.sample)
+            try BoardStore(url: other).save(sample)
             try FileManager.default.createSymbolicLink(at: url, withDestinationURL: other)
             #expect(EditorModel(store: store).isProtected)
         }
@@ -76,9 +78,9 @@ struct EditorTests {
 
     @Test func rejectsOversizedButValidJSON() throws {
         try usingStore { _, store, url in
-            try store.save(.sample)
+            try store.save(sample)
             let initial = try store.load()
-            #expect(initial == .sample)
+            #expect(initial == sample)
             var data = try Data(contentsOf: url)
             data.append(Data(repeating: 32, count: 512 * 1024))
             try data.write(to: url, options: .atomic)
@@ -96,17 +98,55 @@ struct EditorTests {
             #expect(model.isProtected)
             let preserved = try Data(contentsOf: url)
             #expect(preserved == damaged)
-            try store.save(.sample)
+            try store.save(sample)
             model.reload()
             #expect(!model.isProtected)
-            var changed = Layout.sample
-            try changed.set(nil, at: 0, in: .normal)
+            var changed = sample
+            try changed.set(nil, at: 0, on: sample.normalStart)
             try store.save(changed)
             model.clearSelection()
             #expect(model.isProtected)
-            #expect(model.layout == .sample)
+            #expect(model.layout == sample)
             let reread = try store.load()
             #expect(reread == changed)
+        }
+    }
+
+    @Test func migratesOnlyNormalWithoutChangingOriginal() throws {
+        try usingStore { _, store, url in
+            let original = url.deletingLastPathComponent().appending(path: "layout.json")
+            try LayoutStore(url: original).save(.sample)
+            let bytes = try Data(contentsOf: original)
+            let board = try store.load()
+            #expect(board.slots(board.lockedStart, locked: true).allSatisfy { $0 == nil })
+            #expect(board.slots(board.normalStart).map { $0?.tile } == Layout.sample.tiles(.normal))
+            try store.save(board)
+            let after = try Data(contentsOf: original)
+            #expect(after == bytes)
+        }
+    }
+
+    // AC-002 / AC-004: preview is derived, cannot be edited or move hidden keys.
+    @Test func singleBoardPreviewAndDefaults() throws {
+        try usingStore { model, store, _ in
+            let first = model.page
+            model.draft.visible = true
+            model.saveDraft()
+            model.addPage()
+            let second = model.page
+            model.setStart(second, locked: false)
+            model.setStart(first, locked: true)
+            model.activeProfile = .locked
+            #expect(model.page == first)
+            #expect(model.tile(at: 0) != nil)
+            #expect(model.tile(at: 1) == nil)
+            model.clearSelection()
+            #expect(!model.acceptDrop([model.dragPayload(for: 0)], at: 10))
+            model.activeProfile = .normal
+            #expect(model.page == second)
+            let loaded = try store.load()
+            #expect(loaded.normalStart == second)
+            #expect(loaded.slots(first, locked: true)[0] != nil)
         }
     }
 }

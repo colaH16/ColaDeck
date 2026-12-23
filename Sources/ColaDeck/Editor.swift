@@ -96,13 +96,12 @@ private struct IconChoice: Identifiable {
 struct Editor: View {
     @ObservedObject var model: EditorModel
 
-    init(model: EditorModel) {
-        self.model = model
-    }
+    @ObservedObject var device: DeckController
 
     var body: some View {
         VStack(spacing: 0) {
-            EditorHeader(model: model)
+            EditorHeader(model: model, device: device)
+            PageControls(model: model)
             Divider()
             HStack(spacing: 0) {
                 DeckPreview(model: model)
@@ -124,39 +123,75 @@ struct Editor: View {
 
 private struct EditorHeader: View {
     @ObservedObject var model: EditorModel
+    @ObservedObject var device: DeckController
 
     var body: some View {
         HStack(spacing: 12) {
-            Text("ColaDeck")
-                .font(.system(size: 15, weight: .semibold))
-            previewBadge
-            Spacer(minLength: 12)
-            Picker("프로필", selection: $model.activeProfile) {
-                ForEach(Profile.allCases, id: \.self) { item in
-                    Text(item.displayName).tag(item)
-                }
+            Label("ColaDeck", systemImage: "square.grid.3x3.fill")
+                .font(.system(size: 16, weight: .semibold))
+            Divider().frame(height: 16)
+            Text(device.status)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .help(device.status)
+            if let key = device.pressed.min() {
+                Text("\(key + 1)번 눌림").foregroundStyle(.cyan)
+            }
+            Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: model) }
+                .disabled(device.stopping)
+                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 외부 서비스는 실행하지 않습니다.")
+            Spacer()
+            Picker("보기", selection: $model.activeProfile) {
+                Text("배치 편집").tag(Profile.normal)
+                Text("잠금 미리보기").tag(Profile.locked)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 168)
-            .accessibilityLabel("프로필")
+            .frame(width: 210)
         }
         .padding(.horizontal, 18)
-        .frame(height: 52)
+        .frame(height: 54)
+    }
+}
+
+private struct PageControls: View {
+    @ObservedObject var model: EditorModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button { if let parent = model.layout.parent(of: model.page) { model.navigate(to: parent) } }
+                label: { Image(systemName: "chevron.left") }
+                .disabled(model.layout.parent(of: model.page) == nil)
+                .help("상위 페이지로")
+            Menu(model.pageLabel) {
+                ForEach(model.layout.pages, id: \.self) { id in
+                    Button(name(id)) { model.navigate(to: id) }
+                }
+            }
+            .frame(width: 135)
+            Button { model.addPage() } label: { Label("페이지 추가", systemImage: "plus") }
+                .disabled(model.readOnly)
+            Spacer()
+            startPicker(locked: true)
+            startPicker(locked: false)
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 12)
     }
 
-    private var previewBadge: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "eye")
-            Text("미리보기 전용 · 기기 연결 없음")
+    private func name(_ id: UUID) -> String {
+        "페이지 \((model.layout.pages.firstIndex(of: id) ?? 0) + 1)"
+    }
+
+    private func startPicker(locked: Bool) -> some View {
+        Picker(locked ? "잠글 때" : "잠금 해제 시", selection: Binding(
+            get: { locked ? model.layout.lockedStart : model.layout.normalStart },
+            set: { model.setStart($0, locked: locked) }
+        )) {
+            ForEach(model.layout.pages, id: \.self) { id in Text(name(id)).tag(id) }
         }
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(Color.white.opacity(0.07)))
-        .accessibilityElement(children: .combine)
-        .help("키를 눌러도 실제 동작은 실행되지 않습니다.")
+        .frame(width: 178)
+        .disabled(model.readOnly)
     }
 }
 
@@ -188,7 +223,7 @@ private struct DeckPreview: View {
                 panel(DeckMetrics(size: proxy.size))
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
-            Text("키를 빈 칸으로 끌어 옮길 수 있습니다. 이 화면은 실제 기기를 제어하지 않습니다.")
+            Text(model.preview ? "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요." : "키를 빈칸으로 끌어 이동하세요. 저장한 배치는 연결된 기기에 반영됩니다.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -224,14 +259,16 @@ private struct DeckPreview: View {
             index: index,
             tile: model.tile(at: index),
             size: size,
-            isSelected: model.selection == index,
+            isSelected: model.selection == index && !model.preview,
+            blank: model.preview && model.tile(at: index) == nil,
             isDropTarget: dropTarget == index,
             hasDraft: model.hasDraft(at: index),
-            canDrag: !model.isProtected,
+            canDrag: !model.readOnly,
             payload: model.dragPayload(for: index),
             onSelect: {
                 isGridFocused = true
                 model.select(index)
+                if model.preview { model.follow(index) }
             }
         )
         .dropDestination(for: String.self) { items, _ in
@@ -268,6 +305,7 @@ private struct SlotView: View {
     let tile: Tile?
     let size: CGFloat
     let isSelected: Bool
+    let blank: Bool
     let isDropTarget: Bool
     let hasDraft: Bool
     let canDrag: Bool
@@ -290,7 +328,10 @@ private struct SlotView: View {
 
     @ViewBuilder
     private var draggableFace: some View {
-        if let tile, canDrag {
+        if blank {
+            RoundedRectangle(cornerRadius: size * 0.2).fill(.black)
+                .frame(width: size, height: size)
+        } else if let tile, canDrag {
             KeyFace(tile: tile, size: size)
                 .contentShape(Rectangle())
                 .draggable(payload) {
@@ -309,7 +350,7 @@ private struct SlotView: View {
     }
 
     private var ringColor: Color {
-        if isDropTarget {
+        if isDropTarget && canDrag {
             return tile == nil && !hasDraft && canDrag ? Color.green : Color.red
         }
         return isSelected ? Color.white.opacity(0.9) : Color.clear
@@ -400,6 +441,7 @@ private struct InspectorView: View {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 18) {
                     InspectorSummary(model: model)
+                    keyType
                     titleSection
                     iconSection
                     accentSection
@@ -407,11 +449,42 @@ private struct InspectorView: View {
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(model.isProtected)
+            .disabled(model.readOnly)
             Divider()
             InspectorActions(model: model)
         }
         .background(Palette.sidebar)
+    }
+
+    @ViewBuilder private var keyType: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if model.selectedEntry?.kind == .back {
+                Label("상위 폴더로 이동", systemImage: "arrow.uturn.backward")
+            } else {
+                Picker("키 유형", selection: Binding(get: { model.draft.kind }, set: model.chooseKind)) {
+                    Text("일반 키").tag(KeyKind.regular)
+                    Text("폴더").tag(KeyKind.folder)
+                    Text("이전 페이지").tag(KeyKind.previous)
+                    Text("다음 페이지").tag(KeyKind.next)
+                }
+            }
+            switch model.draft.kind {
+            case .regular:
+                Toggle("잠금 중 표시", isOn: $model.draft.visible)
+                    .toggleStyle(.switch)
+                Text("허용하면 이름과 아이콘이 잠금 중에도 보입니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+            case .folder:
+                if model.selectedEntry?.kind == .folder {
+                    Button("폴더 열기") { model.follow(model.selection) }
+                }
+                Text("잠금 중 표시하는 일반 키가 안에 있을 때만 보입니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+            default:
+                Text("이동 키는 잠금 중에도 표시됩니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var titleSection: some View {
@@ -495,7 +568,7 @@ private struct InspectorSummary: View {
 
     private var stateText: String {
         if model.isDirty { return "저장 전 · 종료 시 사라짐" }
-        return model.isSelectionOccupied ? "저장됨" : "빈 칸"
+        return model.isSelectionOccupied ? (model.preview ? "잠금 중 표시" : "저장됨") : "빈 칸"
     }
 }
 

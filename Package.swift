@@ -7,7 +7,8 @@ let package = Package(
     products: [.executable(name: "ColaDeck", targets: ["ColaDeck"])],
     targets: [
         .target(name: "DeckCore"),
-        .executableTarget(name: "ColaDeck", dependencies: ["DeckCore"]),
+        .target(name: "DeckHID", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
+        .executableTarget(name: "ColaDeck", dependencies: ["DeckCore", "DeckHID"]),
         .testTarget(name: "DeckCoreTests", dependencies: ["DeckCore"]),
         .testTarget(name: "EditorTests", dependencies: ["ColaDeck", "DeckCore"])
     ]
