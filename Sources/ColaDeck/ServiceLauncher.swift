@@ -62,13 +62,15 @@ final class ServiceLauncher {
     func consume(_ entry: Entry, screen: ConsoleSession) -> Bool {
         guard entry.kind == .regular else { return false }
         let app: DeckService
-        if entry.launchOBS == true { app = .obs }
+        if entry.obs != nil { app = .obs }
         else if entry.discord != nil { app = .discord }
         else { return false }
         guard pending[app] == nil else { return true }
         if running(app) {
-            if app == .obs && screen == .unlocked { notice?("OBS 실행 중") }
-            return app == .obs
+            guard app == .obs else { return false }
+            guard screen == .unlocked, session() == .unlocked else { return true }
+            if entry.obs == .launch { notice?("OBS 실행 중") }
+            return entry.obs == .launch
         }
         guard screen == .unlocked, session() == .unlocked else { return true }
         guard let url = locate(app) else {

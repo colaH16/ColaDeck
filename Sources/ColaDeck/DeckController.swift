@@ -56,6 +56,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         .appending(path: "ColaDeck/board.json")))
     let home = HomeAssistant()
     let discord = DiscordClient()
+    let obs = OBSClient()
     private let launcher = ServiceLauncher()
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
@@ -78,6 +79,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         launcher.notice = { [weak self] message in self?.status = message }
+        obs.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
+        if UserDefaults.standard.bool(forKey: "restoreOBSOnLaunch") { obs.restore() }
         discord.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
         if UserDefaults.standard.bool(forKey: "restoreDiscordOnLaunch") {
             discord.restore()
@@ -114,6 +117,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private func checkOwnership() {
         guard let worker, !stopping, officialAppRunning else { return }
         launcher.cancel()
+        obs.cancelInput()
         discord.cancelInput()
         stopping = true
         returnedToElgato = true
@@ -125,11 +129,13 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         worker?.suspend(true)
         keys = HAKeys()
         launcher.cancel()
+        obs.sleep(true)
         discord.sleep(true)
         home.systemWillSleep()
     }
     @objc private func waking() {
         worker?.suspend(false)
+        obs.sleep(false)
         discord.sleep(false)
         home.systemDidWake()
     }
@@ -157,6 +163,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationWillTerminate(_ notification: Notification) {
         launcher.cancel()
         discord.disconnect()
+        obs.disconnect()
         home.disconnect()
         worker?.shutdown()
         finish()
@@ -165,6 +172,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     func toggle(editor: EditorModel) {
         if let worker {
             launcher.cancel()
+            obs.cancelInput()
             discord.cancelInput()
             stopping = true
             status = "반납 중…"
@@ -184,6 +192,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         board = editor.layout
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
             guard let self else { return }
+            self.obs.cancelInput()
             self.discord.cancelInput()
             self.keys = HAKeys()
             self.board = layout
@@ -212,23 +221,29 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         case .session(let state, let id):
             keys = HAKeys()
             launcher.cancel()
+            obs.cancelInput()
             discord.cancelInput()
             generation = id
             screen.transition(to: state, board: board)
             render()
-        case .input(let id, let version, let down, let held, let time):
+        case .input(let id, let version, let down, let held, let physical, let wasClear, let time):
             guard id == generation, version == revision else { return }
             pressed = held
             guard HIDReport.now - time < 0.5 else {
                 keys.cancelHold()
                 launcher.cancel()
+                obs.cancelInput()
                 discord.cancelInput()
                 return
             }
             if keys.folder == nil && keys.hold == nil {
-                if !discord.hasPress, down.count == 1, down == held, let index = down.first,
+                if !discord.hasPress, !obs.hasPress, down.count == 1, physical == held, down == held, let index = down.first,
                    screen.entries.indices.contains(index), let entry = screen.entries[index],
                    launcher.consume(entry, screen: screen.session) { return }
+                if !discord.hasPress {
+                    obs.input(down: down, held: physical, entries: screen.entries, screen: screen.session,
+                              time: time, wasClear: wasClear)
+                }
                 discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time)
             }
             if keys.folder == nil && keys.hold == nil && screen.press(down, board: board) {
@@ -279,6 +294,10 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         return screen.entries.map { entry in
             guard let entry else { return nil }
             var tile = entry.tile
+            if let action = entry.obs {
+                let face = obs.face(tile, action: action, locked: locked)
+                return Face(tile: face.0, state: face.1)
+            }
             if let binding = entry.discord {
                 let face = discord.face(tile, binding: binding, locked: locked)
                 return Face(tile: face.0, state: face.1)
@@ -297,17 +316,18 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private func render(onlyIfChanged: Bool = false) {
         guard let worker, generation != 0, !stopping else { return }
         let tiles = displayTiles()
-        let flush = deferredRevision && !discord.hasPress
+        let holding = discord.hasPress || obs.hasPress || keys.hold != nil
+        let flush = deferredRevision && !holding
         if onlyIfChanged && !flush && tiles == visibleTiles { return }
         // Avoid dropping a physical release while a temporary action owns the key.
         // Once released, require a fully painted frame before accepting another down.
         let samePage = onlyIfChanged && keys.folder == nil && visibleTiles.count == tiles.count
         let presentationOnly = samePage && !flush &&
-            (discord.hasPress || screen.readOnlyChanges(tiles.indices.filter { tiles[$0] != visibleTiles[$0] }))
-        deferredRevision = presentationOnly && discord.hasPress
+            (holding || screen.readOnlyChanges(tiles.indices.filter { tiles[$0] != visibleTiles[$0] }))
+        deferredRevision = presentationOnly && holding
         visibleTiles = tiles
         if !presentationOnly {
-            if !onlyIfChanged { launcher.cancel() }
+            if !onlyIfChanged { launcher.cancel(); obs.resetFrame() }
             discord.cancelInput()
             keys.cancelHold()
             holdTimer?.cancel()
@@ -344,6 +364,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func finish() {
         launcher.cancel()
+        obs.cancelInput()
         discord.cancelInput()
         holdTimer?.cancel()
         keys = HAKeys()

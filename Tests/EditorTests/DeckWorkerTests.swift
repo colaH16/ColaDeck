@@ -24,13 +24,13 @@ private final class EventLog: @unchecked Sendable {
     func append(_ event: DeckEvent) { lock.withLock { events.append(event) } }
     var times: [TimeInterval] {
         lock.withLock { events }.compactMap {
-            guard case let .input(_, _, _, _, time) = $0 else { return nil }
+            guard case let .input(_, _, _, _, _, _, time) = $0 else { return nil }
             return time
         }
     }
     var inputs: [Input] {
         lock.withLock { events }.compactMap {
-            guard case let .input(generation, revision, down, highlighted, _) = $0 else { return nil }
+            guard case let .input(generation, revision, down, highlighted, _, _, _) = $0 else { return nil }
             return Input(generation: generation, revision: revision, down: down, highlighted: highlighted)
         }
     }

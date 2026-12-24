@@ -10,9 +10,18 @@ struct TileDraft: Equatable, Sendable {
 
     var kind: KeyKind = .regular
     var visible = false
-    var ha: HABinding?
-    var discord: DiscordBinding?
-    var launchOBS = false
+    var action: KeyAction?
+    var ha: HABinding? {
+        get { if case .ha(let binding) = action { binding } else { nil } }
+        set { if newValue != nil || ha != nil { action = newValue.map(KeyAction.ha) } }
+    }
+    var discord: DiscordBinding? {
+        get { if case .discord(let binding) = action { binding } else { nil } }
+        set { if newValue != nil || discord != nil { action = newValue.map(KeyAction.discord) } }
+    }
+    var obs: OBSAction? {
+        if case .obs(let value) = action { value } else { nil }
+    }
 
     static let blank = TileDraft(title: "", symbol: "star.fill", colorIndex: 0)
 
@@ -27,9 +36,7 @@ struct TileDraft: Equatable, Sendable {
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
         kind = entry.kind
         visible = entry.visible
-        ha = entry.ha
-        discord = entry.discord
-        launchOBS = entry.launchOBS == true
+        action = entry.action
     }
 
     var trimmedTitle: String {
@@ -77,6 +84,7 @@ final class EditorModel: ObservableObject {
         case unreadable
     }
 
+    @Published private(set) var usesV3 = false
     @Published private(set) var layout: Board
     @Published private(set) var profile: Profile = .normal
     @Published private(set) var page: UUID
@@ -100,6 +108,7 @@ final class EditorModel: ObservableObject {
 
     init(store: BoardStore) {
         self.store = store
+        usesV3 = (try? store.usesV3()) == true
         switch Self.read(store) {
         case .loaded(let saved):
             page = saved.normalStart
@@ -271,9 +280,7 @@ final class EditorModel: ObservableObject {
         guard !readOnly, kind != .back, selectedEntry?.kind != .back else { return }
         var updated = draft
         updated.kind = kind
-        updated.ha = nil
-        updated.discord = nil
-        updated.launchOBS = false
+        updated.action = nil
         updated.visible = false
         switch kind {
         case .regular: break
@@ -300,9 +307,7 @@ final class EditorModel: ObservableObject {
         let target = page
         let saved = commit { next in
             var entry = Entry(tile: newTile, kind: current.kind, visible: current.visible)
-            entry.ha = current.ha
-            entry.discord = current.discord
-            entry.launchOBS = current.launchOBS ? true : nil
+            entry.action = current.action
             try next.set(entry, at: index, on: target)
         }
         guard saved else { return }
@@ -331,6 +336,7 @@ final class EditorModel: ObservableObject {
     }
 
     func reload() {
+        usesV3 = (try? store.usesV3()) == true
         switch Self.read(store) {
         case .loaded(let saved):
             replaceLayout(saved, message: "저장된 배치를 다시 불러왔습니다.")
@@ -412,20 +418,20 @@ final class EditorModel: ObservableObject {
             return false
         }
 
-        // The file may have been damaged since launch; never overwrite it in that case.
-        guard case .loaded(let current) = Self.read(store), current == layout else {
-            isProtected = true
-            status = Self.protectedStatus
-            return false
-        }
-
         do {
-            try store.save(next)
+            try store.save(next, replacing: layout)
         } catch {
+            // Only inspect again on failure. The store verified the snapshot under its writer lock.
+            guard case .loaded(let current) = Self.read(store), current == layout else {
+                isProtected = true
+                status = Self.protectedStatus
+                return false
+            }
             status = EditorStatus(kind: .failure, text: "저장하지 못했습니다. 이전 배치를 유지합니다.")
             return false
         }
 
+        usesV3 = usesV3 || next.requiresV3
         layout = next
         drafts = drafts.filter { next.contains($0.key.page) }
         rotateDragNonce()

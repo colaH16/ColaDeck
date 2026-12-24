@@ -134,6 +134,7 @@ struct Editor: View {
 // MARK: - Header
 
 private struct EditorHeader: View {
+    @State private var showingOBS = false
     @State private var showingDiscord = false
     @State private var showingHA = false
     @State private var showingStartup = false
@@ -156,8 +157,10 @@ private struct EditorHeader: View {
             }
             Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: model) }
                 .disabled(device.stopping)
-                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크를 제어합니다.")
+                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크, OBS 녹화를 제어합니다.")
             Spacer()
+            Button("OBS") { showingOBS = true }
+                .sheet(isPresented: $showingOBS) { OBSSettings(obs: device.obs) }
             Button { showingDiscord = true } label: { Text("Discord") }
                 .sheet(isPresented: $showingDiscord) { DiscordSettings(discord: device.discord) }
             Button { showingStartup = true } label: { Label("시작 설정", systemImage: "gearshape") }
@@ -479,17 +482,9 @@ private struct InspectorView: View {
                     }
                     if model.draft.kind == .regular && !model.preview {
                         if model.draft.ha == nil && model.draft.discord == nil {
-                            Toggle("OBS 실행", isOn: Binding(get: { model.draft.launchOBS }, set: { on in
-                                var draft = model.draft
-                                draft.launchOBS = on
-                                if on {
-                                    draft.title = "OBS 실행"
-                                    draft.symbol = "video.fill"
-                                }
-                                model.draft = draft
-                            }))
+                            OBSEditor(model: model)
                         }
-                        if !model.draft.launchOBS {
+                        if model.draft.obs == nil {
                             if model.draft.ha == nil { DiscordEditor(model: model) }
                             if model.draft.discord == nil { HAEditor(model: model, home: home) }
                         }

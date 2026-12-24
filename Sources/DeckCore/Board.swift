@@ -21,9 +21,7 @@ public struct Entry: Codable, Equatable, Sendable {
     public var visible: Bool
     /// Managed by `Board`; values supplied through edits are ignored.
     public var child: UUID?
-    public var ha: HABinding?
-    public var discord: DiscordBinding?
-    public var launchOBS: Bool?
+    public var action: KeyAction?
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -68,6 +66,15 @@ public struct Board: Codable, Equatable, Sendable {
         normalStart = Self.firstPageID
         lockedStart = Self.firstPageID
         panels = [Panel(id: Self.firstPageID, slots: slots)]
+    }
+
+    public var requiresV3: Bool {
+        panels.contains { panel in
+            panel.slots.contains { entry in
+                guard let obs = entry?.obs else { return false }
+                return obs != .launch
+            }
+        }
     }
 
     // MARK: - Queries
@@ -198,20 +205,12 @@ public struct Board: Codable, Equatable, Sendable {
             for index in panel.slots.indices {
                 guard var entry = panel.slots[index] else { continue }
                 entry.tile = try entry.tile.validated()
-                if entry.launchOBS == true {
-                    guard entry.kind == .regular, entry.ha == nil, entry.discord == nil else {
-                        throw BoardError.invalidStructure
-                    }
+                guard entry.action == nil || entry.kind == .regular else { throw BoardError.invalidStructure }
+                if let discord = entry.discord, discord.muteWhileLocked,
+                   !discord.permits(locked: true, visible: entry.visible) {
+                    throw BoardError.invalidStructure
                 }
-                if let discord = entry.discord {
-                    guard entry.kind == .regular, entry.ha == nil,
-                          !discord.muteWhileLocked || discord.permits(locked: true, visible: entry.visible)
-                    else { throw BoardError.invalidStructure }
-                }
-                if let binding = entry.ha {
-                    guard entry.kind == .regular else { throw BoardError.invalidStructure }
-                    try binding.validate(visible: entry.visible)
-                }
+                try entry.ha?.validate(visible: entry.visible)
                 if entry.kind == .folder {
                     guard let child = entry.child else { throw BoardError.invalidStructure }
                     entry.visible = try visit(child, depth: depth + 1)

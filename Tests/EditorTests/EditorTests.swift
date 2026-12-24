@@ -88,6 +88,44 @@ struct EditorTests {
         }
     }
 
+    // AC-022. Migrate a mixed board through the editor, then reopen it.
+    @Test func firstOBSControlPreservesOtherActions() throws {
+        try usingStore { model, store, url in
+            let page = model.page
+            var board = model.layout
+            let tile = Tile(title: "Example", symbol: "star", colorIndex: 1)
+            var key = Entry(tile: tile, visible: true)
+            var ac = HABinding(serverID: UUID(), entityID: "climate.example", controlLocked: true)
+            ac.presets[0] = HAPreset(entityID: "scene.example", title: "One", visible: true, controlLocked: true)
+            let moved = ac.movePreset(from: 1, to: 14)
+            #expect(moved)
+            key.action = .ha(ac)
+            try board.set(key, at: 0, on: page)
+            key.action = .discord(DiscordBinding(.mute, muteWhileLocked: true))
+            try board.set(key, at: 1, on: page)
+            key.action = .obs(.launch)
+            try board.set(key, at: 2, on: page)
+            let second = try board.addPage()
+            try board.setStart(second, locked: true)
+            try store.save(board)
+            model.reload()
+            let original = try Data(contentsOf: url)
+            model.select(8)
+            model.draft.title = "OBS"
+            model.draft.action = .obs(.record)
+            #expect(!model.usesV3)
+            #expect(try Data(contentsOf: url) == original)
+            model.saveDraft()
+            let reopened = EditorModel(store: store)
+            #expect(reopened.usesV3)
+            #expect(!reopened.isProtected)
+            #expect(reopened.layout.slots(page)[8]?.obs == .record)
+            var restored = reopened.layout
+            try restored.set(board.slots(page)[8], at: 8, on: page)
+            #expect(restored == board)
+        }
+    }
+
     @Test func corruptOrChangedFileIsNotOverwritten() throws {
         try usingStore { model, store, url in
             let damaged = Data("broken".utf8)
@@ -98,6 +136,10 @@ struct EditorTests {
             #expect(model.isProtected)
             let preserved = try Data(contentsOf: url)
             #expect(preserved == damaged)
+            #expect(throws: (any Error).self) { try store.save(sample) }
+            #expect(try Data(contentsOf: url) == damaged)
+            // Simulate explicit external recovery. Normal saves may no longer replace corrupt files.
+            try FileManager.default.removeItem(at: url)
             try store.save(sample)
             model.reload()
             #expect(!model.isProtected)
@@ -268,8 +310,12 @@ extension EditorTests {
             invalid.discord = DiscordBinding(.talk, muteWhileLocked: true)
             #expect(throws: BoardError.invalidStructure) { try board.set(invalid, at: 0, on: model.page) }
             invalid.discord = DiscordBinding(.mute)
-            invalid.ha = HABinding(serverID: UUID(), entityID: "fan.test")
-            #expect(throws: BoardError.invalidStructure) { try board.set(invalid, at: 0, on: model.page) }
+            let encoder = JSONEncoder()
+            var fields = try #require(JSONSerialization.jsonObject(with: encoder.encode(invalid)) as? [String: Any])
+            let ha = HABinding(serverID: UUID(), entityID: "fan.test")
+            fields["ha"] = try JSONSerialization.jsonObject(with: encoder.encode(ha))
+            let mixed = try JSONSerialization.data(withJSONObject: fields)
+            #expect(throws: BoardError.invalidStructure) { try JSONDecoder().decode(Entry.self, from: mixed) }
         }
     }
 }

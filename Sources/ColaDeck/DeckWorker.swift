@@ -14,7 +14,7 @@ struct DeckFrame: Sendable {
 
 enum DeckEvent: Sendable {
     case session(ConsoleSession, UInt64)
-    case input(UInt64, UInt64, Set<Int>, Set<Int>, TimeInterval)
+    case input(UInt64, UInt64, Set<Int>, Set<Int>, physical: Set<Int>, wasClear: Bool, TimeInterval)
     case ended(USBError?)
 }
 
@@ -130,8 +130,9 @@ final class DeckWorker: @unchecked Sendable {
                     gate.transition()
                     continue
                 }
+                let wasClear = gate.held.isEmpty
                 let down = gate.accept(keys, visible: visible)
-                notify(.input(generation, frame.revision, down, gate.highlighted.intersection(visible), time))
+                notify(.input(generation, frame.revision, down, gate.highlighted.intersection(visible), physical: keys, wasClear: wasClear, time))
             }
 
             for index in 0..<15 {
