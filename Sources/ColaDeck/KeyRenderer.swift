@@ -13,7 +13,8 @@ enum KeyRenderer {
         NSColor(srgbRed: 0.76, green: 0.48, blue: 1.00, alpha: 1), // purple
     ]
 
-    @MainActor static func jpeg(_ tile: Tile, pressed: Bool, state: String? = nil) -> Data? {
+    @MainActor static func jpeg(_ tile: Tile?, pressed: Bool, state: String? = nil,
+                                feedback: NeighborFeedback.Phase? = nil) -> Data? {
         guard let base = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -33,9 +34,19 @@ enum KeyRenderer {
         cg.scaleBy(x: -1, y: -1)
 
         let bounds = NSRect(x: 0, y: 0, width: side, height: side)
-        let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
+
         NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1).setFill()
         bounds.fill()
+        if let tile {
+            drawKey(tile, pressed: pressed, state: state, in: bounds, cg: cg)
+        }
+        if let feedback { drawFeedback(feedback, in: bounds) }
+        context.flushGraphics()
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])
+    }
+
+    @MainActor private static func drawKey(_ tile: Tile, pressed: Bool, state: String?, in bounds: NSRect, cg: CGContext) {
+        let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
         if pressed {
             tint.withAlphaComponent(0.30).setFill()
             bounds.fill(using: .sourceOver)
@@ -54,8 +65,45 @@ enum KeyRenderer {
             drawSymbol(tile.symbol, tint: tint, in: NSRect(x: 14, y: 27, width: 44, height: 36), cg: cg)
             drawTitle(tile.title, in: NSRect(x: 5, y: 6, width: 62, height: 18))
         }
-        context.flushGraphics()
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])
+    }
+
+    @MainActor private static func drawFeedback(_ phase: NeighborFeedback.Phase, in bounds: NSRect) {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+
+        let color: NSColor
+        let glyph: NSColor
+        let symbol: String
+        switch phase {
+        case .warning:
+            color = NSColor(srgbRed: 1.00, green: 0.72, blue: 0.10, alpha: 1)
+            glyph = .black
+            symbol = "exclamationmark"
+        case .cancelled:
+            color = NSColor(srgbRed: 0.72, green: 0.74, blue: 0.77, alpha: 1)
+            glyph = .black
+            symbol = "xmark"
+        case .stopRequested:
+            color = NSColor(srgbRed: 0.90, green: 0.10, blue: 0.12, alpha: 1)
+            glyph = .white
+            symbol = "stop.fill"
+        case .folderOpened:
+            color = NSColor(srgbRed: 0.25, green: 0.90, blue: 0.45, alpha: 1)
+            glyph = .black
+            symbol = "folder.fill"
+        }
+
+        // The stroke covers only the outer 4pt of the key.
+        let border = NSBezierPath(
+            roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 8, yRadius: 8)
+        border.lineWidth = 4
+        color.setStroke()
+        border.stroke()
+
+        // A 14pt corner tab stays clear of the icon box, which ends at x = 58.
+        let patch = NSRect(x: bounds.maxX - 14, y: bounds.maxY - 14, width: 14, height: 14)
+        color.setFill()
+        NSBezierPath(roundedRect: patch, xRadius: 4, yRadius: 4).fill()
+        drawSymbol(symbol, tint: glyph, in: patch.insetBy(dx: 2.5, dy: 2.5), cg: cg)
     }
 
     @MainActor private static func drawSymbol(

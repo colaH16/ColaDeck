@@ -39,6 +39,7 @@ private final class ClientTestWire: OBSWire {
     var authenticated = false
     var closed = false
     var disconnectOnControl = false
+    var failStopSend = false
     var deferRecordStatus = false
     var deferredResponse: OBSMessage?
     var recording = true
@@ -65,6 +66,7 @@ private final class ClientTestWire: OBSWire {
         case .bufferStatus: data = .buffer(buffer)
         case .recordStatus: data = .recording(active: recording, paused: false)
         default:
+            if request == .stopRecord && failStopSend { throw OBSFailure.offline }
             controls.append(request)
             if disconnectOnControl {
                 close()
@@ -354,7 +356,7 @@ struct OBSClientTests {
         #expect(host.first.controls == [.saveReplay])
     }
 
-    enum Interruption: CaseIterable, Sendable { case none, locked, usb }
+    enum Interruption: CaseIterable, Sendable { case none, locked, usb, sendFailure }
 
     @Test(arguments: Interruption.allCases)
     func recheckBeforeStopHonorsLateCancellation(_ interruption: Interruption) async throws {
@@ -365,30 +367,116 @@ struct OBSClientTests {
         try await waitForOutputs(client)
         input(client)
         host.first.deferRecordStatus = true
+        let warning = NeighborFeedback(key: 0, phase: .warning)
+        let stop = NeighborFeedback(key: 0, phase: .stopRequested)
+        var feedback: [NeighborFeedback] = []
+        client.onFeedback = { if let event = $0 { feedback.append(event) } }
         input(client, key: 0)
-        try await Task.sleep(for: .milliseconds(1550))
+        try await waitUntil { feedback.contains(warning) }
+        #expect(feedback == [warning])
         #expect(host.first.controls.isEmpty && host.first.deferredResponse == nil)
         input(client)
         try await waitUntil { host.first.deferredResponse != nil }
+        #expect(feedback == [warning])
+        #expect(host.first.controls.isEmpty)
         let reply = try #require(host.first.deferredResponse)
         switch interruption {
         case .none: break
         case .locked: host.session = .locked
         case .usb: client.cancelInput()
+        case .sendFailure: host.first.failStopSend = true
         }
         host.first.emit(reply)
-        // A locked client may close the wire instead of processing the next event.
+        // A lock or failed send can close the wire before the next event.
         host.first.emit(.buffer(false))
         try await waitUntil {
-            (interruption == .locked && host.first.closed) ||
+            ((interruption == .locked || interruption == .sendFailure) && host.first.closed) ||
             (client.state.buffer == false && !client.state.recordBusy)
         }
         if interruption == .none {
             #expect(host.first.controls == [.stopRecord])
             #expect(client.state.recording == .idle)
+            #expect(feedback == [warning, stop])
         } else {
             #expect(host.first.controls.isEmpty)
             #expect(host.first.recording)
+            #expect(!feedback.contains(stop))
+            if interruption == .sendFailure { #expect(host.first.closed) }
         }
+    }
+
+    // Deliver one continuous hold without yielding to the wall-clock timer.
+    @Test func heldReportsUseTheExistingFeedbackBoundaries() async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        var entry = Entry(tile: Tile(title: "OBS", symbol: "video", colorIndex: 0))
+        entry.obs = .record
+        var feedback: [NeighborFeedback] = []
+        client.onFeedback = { if let event = $0 { feedback.append(event) } }
+        let start = HIDReport.now
+        func held(_ time: TimeInterval) {
+            client.input(down: time == start ? [0] : [], held: [0], entries: [entry],
+                         screen: .unlocked, time: time)
+        }
+        held(start)
+        held((start + 1.5).nextDown)
+        #expect(feedback.isEmpty)
+        held(start + 1.5)
+        let warning = NeighborFeedback(key: 0, phase: .warning)
+        #expect(feedback == [warning])
+        held((start + 4).nextDown)
+        #expect(feedback == [warning] && client.hasPress)
+        held(start + 4)
+        #expect(feedback == [warning, NeighborFeedback(key: 0, phase: .cancelled)])
+        #expect(!client.hasPress && !client.state.recordBusy && host.first.controls.isEmpty)
+    }
+
+    enum HoldEnd: CaseIterable, Sendable { case timeout, cancelled, externalChange }
+
+    @Test(arguments: HoldEnd.allCases)
+    func recordingFeedbackTracksTheHeldKeyAndClearsOnInterruption(_ end: HoldEnd) async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        input(client)
+
+        let key = 7
+        var entry = Entry(tile: Tile(title: "OBS", symbol: "video", colorIndex: 0))
+        entry.obs = .record
+        var entries = [Entry?](repeating: nil, count: 15)
+        entries[key] = entry
+        let warning = NeighborFeedback(key: key, phase: .warning)
+        let cancelled = NeighborFeedback(key: key, phase: .cancelled)
+        var feedback: [NeighborFeedback?] = []
+        client.onFeedback = { feedback.append($0) }
+        client.input(down: [key], held: [key], entries: entries, screen: .unlocked, time: HIDReport.now)
+        #expect(feedback.compactMap { $0 }.isEmpty)
+        try await waitUntil { feedback.contains(warning) }
+        #expect(client.hasPress && host.first.controls.isEmpty)
+
+        switch end {
+        case .timeout:
+            try await waitUntil { feedback.contains(cancelled) }
+            #expect(feedback.compactMap { $0 } == [warning, cancelled])
+        case .cancelled:
+            client.cancelInput()
+        case .externalChange:
+            host.first.recording = false
+            host.first.emit(.recording(active: false, paused: false))
+            try await waitUntil { client.state.recording == .idle }
+        }
+        if end != .timeout {
+            try await waitUntil { feedback.last == .some(nil) }
+            #expect(feedback.compactMap { $0 } == [warning])
+        }
+        #expect(!client.hasPress)
+        client.input(down: [], held: [], entries: entries, screen: .unlocked, time: HIDReport.now)
+        #expect(!client.state.recordBusy && host.first.controls.isEmpty)
+        #expect(!feedback.contains(NeighborFeedback(key: key, phase: .stopRequested)))
     }
 }

@@ -23,12 +23,21 @@ struct OBSKeys {
     }
 
     private var press: Press?
-    private(set) var hint: String?
+    enum Hint: String {
+        case cancelled = "취소"
+        case warning = "떼면 종료"
+        case paused = "분할 불가"
+        case inactive = "버퍼 꺼짐"
+    }
+    private(set) var indication: Hint?
+    var hint: String? { indication?.rawValue }
+    var pressedKey: Int? { press?.key }
+    private(set) var expiredOnRelease = false
     var hasPress: Bool { press != nil }
 
     mutating func cancel() {
         press = nil
-        hint = nil
+        indication = nil
     }
 
     /// Timers can warn or disarm, never send. A lost release expires here too.
@@ -36,9 +45,9 @@ struct OBSKeys {
         guard let press else { return }
         if now >= press.started + Self.cancelDelay {
             self.press = nil
-            hint = "취소"
+            indication = .cancelled
         } else if now >= press.started + Self.warningDelay {
-            hint = press.recording == .idle ? "취소" : "떼면 종료"
+            indication = press.recording == .idle ? .cancelled : .warning
         }
     }
 
@@ -52,6 +61,7 @@ struct OBSKeys {
 
     mutating func input(down: Set<Int>, held: Set<Int>, entries: [Entry?],
                         snapshot: Snapshot, now: TimeInterval) -> OBSRequest? {
+        expiredOnRelease = false
         guard snapshot.ready, now.isFinite else {
             cancel()
             return nil
@@ -70,7 +80,11 @@ struct OBSKeys {
                 return nil
             }
             cancel()
-            guard now < press.started + Self.cancelDelay else { return nil }
+            guard now < press.started + Self.cancelDelay else {
+                // The HID release can reach the main actor just before the timer.
+                expiredOnRelease = true
+                return nil
+            }
             if now >= press.started + Self.warningDelay {
                 return press.recording == .idle ? nil : .stopRecord
             }
@@ -78,12 +92,12 @@ struct OBSKeys {
             case .idle: return .startRecord
             case .recording: return .split
             case .paused:
-                hint = "분할 불가"
+                indication = .paused
                 return nil
             }
         }
 
-        if held.isEmpty || !down.isEmpty { hint = nil }
+        if held.isEmpty || !down.isEmpty { indication = nil }
         guard down.count == 1, down == held, let key = down.first,
               entries.indices.contains(key), let entry = entries[key],
               entry.kind == .regular, let action = entry.obs else { return nil }
@@ -97,7 +111,7 @@ struct OBSKeys {
             guard !snapshot.bufferBusy, let active = snapshot.buffer else { return nil }
             if action == .buffer { return active ? .stopBuffer : .startBuffer }
             guard active else {
-                hint = "버퍼 꺼짐"
+                indication = .inactive
                 return nil
             }
             return .saveReplay

@@ -10,6 +10,7 @@ struct DeckFrame: Sendable {
     let generation: UInt64
     let revision: UInt64
     let keys: [KeyBitmaps?]
+    var feedback: [Int: Data] = [:]
 }
 
 enum DeckEvent: Sendable {
@@ -78,6 +79,7 @@ final class DeckWorker: @unchecked Sendable {
         var revision: UInt64?
         var gate = KeyGate()
         var painted = [Data?](repeating: nil, count: 15)
+        var paintedFeedback = [Int: Data]()
         var paintedAt: TimeInterval = 0
         var lastProbe: TimeInterval = -1
 
@@ -95,7 +97,9 @@ final class DeckWorker: @unchecked Sendable {
             let now = ProcessInfo.processInfo.systemUptime
             let frameChanged = observed != .unknown && request.frame?.generation == generation &&
                 request.frame?.revision != revision
-            guard !reports.isEmpty || now - lastProbe >= 0.2 || frameChanged ||
+            let feedbackChanged = observed != .unknown && request.frame?.generation == generation &&
+                request.frame?.feedback != paintedFeedback
+            guard !reports.isEmpty || feedbackChanged || now - lastProbe >= 0.2 || frameChanged ||
                     (request.suspended && observed != .unknown) || observed == nil else { return }
             lastProbe = now
             let current = console()
@@ -137,7 +141,9 @@ final class DeckWorker: @unchecked Sendable {
 
             for index in 0..<15 {
                 let key = frame.keys[index]
-                let image = gate.highlighted.contains(index) ? key?.down : key?.up
+                // A real press takes precedence. Decorations never enter the input mask.
+                let decorated = current == .locked && key == nil ? nil : frame.feedback[index]
+                let image = gate.highlighted.contains(index) && key != nil ? key?.down : (decorated ?? key?.up)
                 guard painted[index] != image else { continue }
                 let packets: [[UInt8]]
                 if let image {
@@ -158,6 +164,7 @@ final class DeckWorker: @unchecked Sendable {
                 }
                 painted[index] = image
             }
+            paintedFeedback = frame.feedback
             if replacing {
                 paintedAt = HIDReport.now
                 revision = frame.revision

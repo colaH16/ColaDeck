@@ -208,6 +208,75 @@ final class DeckWorkerTests: XCTestCase {
     }
 }
 
+// Feedback changes pixels without changing the input layout.
+extension DeckWorkerTests {
+    func testFeedbackPaintsAndClearsWithoutInputOrRevisionChange() throws {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        let base = frame(1, 1)
+        var overlay = base
+        overlay.feedback = [1: image(42)]
+        worker.present(base)
+        XCTAssertNil(run(worker, device, steps: 4) { step in
+            worker.present(step == 3 ? base : overlay)
+        })
+        let black = Write(bytes: try XCTUnwrap(MK2Codec.fill(key: 1)), feature: true)
+        let expected = try [wipe] + imageWrites(key: 0, byte: 1)
+            + imageWrites(key: 1, byte: 42) + [black, reset]
+        XCTAssertEqual(device.writes, expected)
+        XCTAssertTrue(log.inputs.isEmpty)
+    }
+
+    func testFeedbackDoesNotTurnAnEmptySlotIntoAnInput() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        var overlay = frame(1, 1)
+        overlay.feedback = [0: image(41), 1: image(42)]
+        worker.present(overlay)
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            switch step {
+            case 1: device.press([1])
+            case 3: device.press([0])
+            default: device.press([])
+            }
+        })
+        let empty = Input(generation: 1, revision: 1, down: [], highlighted: [])
+        let active = Input(generation: 1, revision: 1, down: [0], highlighted: [0])
+        XCTAssertEqual(log.inputs, [empty, empty, active, empty])
+    }
+
+    func testFeedbackPreservesHeldKeyReleaseAndRestoresLatestImage() throws {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        let initial = frame(1, 1)
+        let latest = frame(1, 1, byte: 2)
+        var overlay = initial
+        overlay.feedback = [0: image(42)]
+        var updated = latest
+        updated.feedback = overlay.feedback
+        worker.present(initial)
+        XCTAssertNil(run(worker, device, steps: 6) { step in
+            switch step {
+            case 1: device.press([0])
+            case 2: worker.present(overlay)
+            case 3: worker.present(updated)
+            case 4: device.press([])
+            case 5: worker.present(latest)
+            default: break
+            }
+        })
+        XCTAssertEqual(log.inputs, [
+            Input(generation: 1, revision: 1, down: [0], highlighted: [0]),
+            Input(generation: 1, revision: 1, down: [], highlighted: []),
+        ])
+        var expected = [wipe]
+        for byte: UInt8 in [1, 101, 42, 2] {
+            expected += try imageWrites(key: 0, byte: byte)
+        }
+        XCTAssertEqual(device.writes, expected + [reset])
+    }
+}
+
 // AC-003, AC-006: delivery order alone cannot establish a gesture's duration.
 extension DeckWorkerTests {
     func testInputDuringRepaintIsSuppressedUntilRelease() {

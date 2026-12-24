@@ -64,6 +64,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         var tile: Tile
         var state: String? = nil
     }
+    private var feedback: NeighborFeedback?
+    private var feedbackTimer: Task<Void, Never>?
+    private var baseFrame: DeckFrame?
     private var visibleTiles: [Face?] = []
     private var returnedToElgato = false
     private var worker: DeckWorker?
@@ -79,6 +82,10 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         launcher.notice = { [weak self] message in self?.status = message }
+        obs.onFeedback = { [weak self] value in
+            guard let self, self.keys.folder == nil else { return }
+            self.showFeedback(value)
+        }
         obs.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
         if UserDefaults.standard.bool(forKey: "restoreOBSOnLaunch") { obs.restore() }
         discord.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
@@ -127,6 +134,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     @objc private func sleeping() {
         worker?.suspend(true)
+        showFeedback(nil)
         keys = HAKeys()
         launcher.cancel()
         obs.sleep(true)
@@ -250,9 +258,10 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 render()
                 return
             }
+            let originalKey = keys.hold?.key
             let action = keys.input(down: down, held: held, entries: screen.entries,
                                     locked: screen.session == .locked, generation: home.generation, now: time)
-            perform(action)
+            perform(action, origin: originalKey)
             if let hold = keys.hold, !down.isEmpty {
                 holdTimer?.cancel()
                 holdTimer = Task { [weak self] in
@@ -262,17 +271,21 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                           self.pressed.contains(hold.key), !self.stopping else { return }
                     let action = self.keys.elapsed(now: HIDReport.now,
                                                    generation: self.home.generation)
-                    self.perform(action)
+                    self.perform(action, origin: hold.key)
                 }
             }
         case .ended: break
         }
     }
 
-    private func perform(_ action: HAKeys.Action) {
+    private func perform(_ action: HAKeys.Action, origin: Int?) {
         switch action {
         case .none: return
-        case .changed: render()
+        case .changed:
+            render()
+            if let origin, keys.folder != nil {
+                showFeedback(NeighborFeedback(key: origin, phase: .folderOpened))
+            }
         case .power(let parent):
             home.invoke(parent.binding, visible: parent.visible, preset: nil, session: screen.session)
         case .preset(let parent, let slot):
@@ -314,7 +327,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func render(onlyIfChanged: Bool = false) {
-        guard let worker, generation != 0, !stopping else { return }
+        guard worker != nil, generation != 0, !stopping else { return }
+        if !onlyIfChanged { clearFeedback(); baseFrame = nil }
         let tiles = displayTiles()
         let holding = discord.hasPress || obs.hasPress || keys.hold != nil
         let flush = deferredRevision && !holding
@@ -348,7 +362,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             return pair
         }
         images = next
-        worker.present(DeckFrame(generation: generation, revision: revision, keys: keys))
+        baseFrame = DeckFrame(generation: generation, revision: revision, keys: keys)
+        presentFrame()
         guard let page = screen.page else {
             status = "세션 미확인 · 화면 차단"
             return
@@ -362,7 +377,44 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    // Keep feedback out of render(): changing a decoration must not replace
+    // the input revision, reset key gates, or cancel an in-flight service action.
+    private func presentFrame() {
+        guard let worker, var frame = baseFrame, !stopping,
+              frame.generation == generation, frame.revision == revision, visibleTiles.count == 15 else { return }
+        if let feedback {
+            let visible = Set(frame.keys.indices.filter { frame.keys[$0] != nil })
+            for index in feedback.positions(session: screen.session, visible: visible) {
+                let face = visibleTiles[index]
+                frame.feedback[index] = KeyRenderer.jpeg(face?.tile, pressed: false, state: face?.state,
+                                                         feedback: feedback.phase)
+            }
+        }
+        worker.present(frame)
+    }
+
+    private func clearFeedback() {
+        feedbackTimer?.cancel()
+        feedbackTimer = nil
+        feedback = nil
+    }
+
+    private func showFeedback(_ value: NeighborFeedback?) {
+        guard feedback != value else { return }
+        clearFeedback()
+        feedback = value
+        presentFrame()
+        guard let value, value.phase != .warning else { return }
+        feedbackTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
+            guard let self, !Task.isCancelled, self.feedback == value else { return }
+            self.showFeedback(nil)
+        }
+    }
+
     private func finish() {
+        clearFeedback()
+        baseFrame = nil
         launcher.cancel()
         obs.cancelInput()
         discord.cancelInput()
