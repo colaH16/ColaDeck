@@ -126,6 +126,37 @@ struct EditorTests {
         }
     }
 
+    // AC-022, AC-023. Only the picker and runtime unify the two stored actions.
+    @Test func replayChoicesPreserveBothV3Slots() throws {
+        try usingStore { model, store, url in
+            let page = model.page
+            var board = model.layout
+            for (index, action) in [(7, OBSAction.buffer), (8, OBSAction.saveReplay)] {
+                let tile = Tile(title: "Custom \(index)", symbol: action.symbol, colorIndex: 1)
+                var key = Entry(tile: tile, visible: index == 7)
+                key.obs = action
+                try board.set(key, at: index, on: page)
+            }
+            try store.save(board)
+            let original = try Data(contentsOf: url)
+            model.reload()
+            #expect(model.usesV3)
+            #expect(OBSAction.choices == [.launch, .buffer, .record])
+            for index in [7, 8] {
+                model.select(index)
+                #expect(model.draft.obs?.unified == .buffer)
+            }
+            #expect(try Data(contentsOf: url) == original)
+            model.draft.title = "Edited"
+            model.saveDraft()
+            var expected = try #require(board.slots(page)[8])
+            expected.tile.title = "Edited"
+            try board.set(expected, at: 8, on: page)
+            let reopened = EditorModel(store: store)
+            #expect(reopened.layout == board)
+        }
+    }
+
     @Test func corruptOrChangedFileIsNotOverwritten() throws {
         try usingStore { model, store, url in
             let damaged = Data("broken".utf8)

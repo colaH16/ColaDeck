@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import ColaDeck
 
-// AC-023. Synthetic, monotonic HID timestamps. No real OBS or USB device.
+// AC-023, AC-024. Synthetic, monotonic HID timestamps. No real OBS or USB device.
 struct OBSKeysTests {
     private func rows(_ actions: OBSAction...) -> [Entry?] {
         actions.map { action in
@@ -15,9 +15,10 @@ struct OBSKeysTests {
 
     private func snapshot(_ recording: OBSRecording? = .recording, buffer: Bool? = true,
                           revision: UInt64 = 7, ready: Bool = true, recordBusy: Bool = false,
-                          bufferBusy: Bool = false) -> OBSKeys.Snapshot {
+                          bufferBusy: Bool = false, bufferRevision: UInt64 = 0) -> OBSKeys.Snapshot {
         OBSKeys.Snapshot(recording: recording, buffer: buffer, recordRevision: revision,
-                         ready: ready, recordBusy: recordBusy, bufferBusy: bufferBusy)
+                         ready: ready, recordBusy: recordBusy, bufferBusy: bufferBusy,
+                         bufferRevision: bufferRevision)
     }
 
     @Test func releaseBoundaries() {
@@ -53,6 +54,7 @@ struct OBSKeysTests {
             #expect(keys.hint == nil)
             keys.elapsed(now: 11.5)
             #expect(keys.hint == (state.recording == .idle ? "취소" : "떼면 종료"))
+            #expect(keys.feedbackAction == .record)
             #expect(keys.input(down: [], held: [0], entries: entries, snapshot: state, now: 14.0.nextDown) == nil)
             #expect(keys.hasPress)
             keys.elapsed(now: 14)
@@ -120,23 +122,97 @@ struct OBSKeysTests {
         }
     }
 
-    @Test func bufferCommandsUseSingleDownOnly() {
-        let entries = rows(.buffer, .saveReplay, .launch)
-        let cases: [(Int, OBSKeys.Snapshot, OBSRequest?)] = [
-            (0, snapshot(buffer: false), .startBuffer), (0, snapshot(), .stopBuffer),
-            (1, snapshot(), .saveReplay), (1, snapshot(buffer: false), nil), (2, snapshot(), nil),
-            (0, snapshot(buffer: nil), nil), (1, snapshot(buffer: nil), nil),
-            (0, snapshot(ready: false), nil), (1, snapshot(ready: false), nil),
-            (0, snapshot(bufferBusy: true), nil), (1, snapshot(bufferBusy: true), nil)
+    // AC-023. Both persisted identifiers now use the same release-only gesture.
+    @Test(arguments: [OBSAction.buffer, .saveReplay], [false, true])
+    func replayReleaseBoundaries(_ action: OBSAction, active: Bool) {
+        let entries = rows(action)
+        let state = snapshot(buffer: active, bufferRevision: 12)
+        let short: OBSRequest = active ? .saveReplay : .startBuffer
+        let long: OBSRequest? = active ? .stopBuffer : nil
+        let cases: [(TimeInterval, OBSRequest?)] = [
+            (11.5.nextDown, short), (11.5, long), (14.0.nextDown, long), (14, nil), (14.1, nil)
         ]
-        for (key, state, expected) in cases {
+        for (end, expected) in cases {
             var keys = OBSKeys()
-            let result = keys.input(down: [key], held: [key], entries: entries, snapshot: state, now: 1)
+            #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: state, now: 10) == nil)
+            #expect(keys.hasPress && keys.pressedKey == 0)
+            #expect(keys.input(down: [], held: [0], entries: entries, snapshot: state, now: 11) == nil)
+            let result = keys.input(down: [], held: [], entries: entries, snapshot: state, now: end)
             #expect(result == expected)
             #expect(!keys.hasPress)
-            if key == 1 && state.buffer == false { #expect(keys.hint == "버퍼 꺼짐") }
-            #expect(keys.input(down: [], held: [key], entries: entries, snapshot: snapshot(), now: 2) == nil)
+            #expect(keys.expiredOnRelease == (end >= 14))
+            #expect(keys.input(down: [], held: [], entries: entries, snapshot: state, now: end + 1) == nil)
+        }
+    }
+
+    // AC-024. The timer can warn or cancel, but never issue a command on its own.
+    @Test(arguments: [OBSAction.buffer, .saveReplay], [false, true])
+    func replayWarningAndMissingRelease(_ action: OBSAction, active: Bool) {
+        let entries = rows(.record, action)
+        let state = snapshot(buffer: active)
+        var keys = OBSKeys()
+        #expect(keys.input(down: [1], held: [1], entries: entries, snapshot: state, now: 10) == nil)
+        keys.elapsed(now: 11.5.nextDown)
+        #expect(keys.indication == nil)
+        keys.elapsed(now: 11.5)
+        #expect(keys.feedbackAction == .buffer && keys.pressedKey == 1)
+        #expect(keys.indication == (active ? .warning : .cancelled))
+        #expect(keys.input(down: [], held: [1], entries: entries, snapshot: state, now: 14.0.nextDown) == nil)
+        #expect(keys.hasPress)
+        keys.elapsed(now: 14)
+        #expect(!keys.hasPress && keys.indication == .cancelled)
+        #expect(keys.input(down: [], held: [], entries: entries, snapshot: state, now: 15) == nil)
+        #expect(keys.indication == nil)
+    }
+
+    @Test(arguments: [OBSAction.buffer, .saveReplay])
+    func unavailableReplayNeverArmsOnRecovery(_ action: OBSAction) {
+        let entries = rows(action)
+        for initial in [snapshot(buffer: nil), snapshot(ready: false), snapshot(bufferBusy: true)] {
+            var keys = OBSKeys()
+            #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: initial, now: 1) == nil)
+            #expect(!keys.hasPress)
+            #expect(keys.input(down: [], held: [0], entries: entries, snapshot: snapshot(), now: 2) == nil)
             #expect(keys.input(down: [], held: [], entries: entries, snapshot: snapshot(), now: 3) == nil)
         }
+    }
+
+    @Test(arguments: [OBSAction.buffer, .saveReplay], [false, true])
+    func replayInterruptionsDiscardBothActions(_ action: OBSAction, active: Bool) {
+        let entries = rows(action)
+        let initial = snapshot(buffer: active)
+        // A matching value with a new revision still indicates an observed transition.
+        let changes = [
+            snapshot(buffer: !active), snapshot(buffer: active, bufferRevision: 2), snapshot(buffer: nil),
+            snapshot(buffer: active, ready: false), snapshot(buffer: active, bufferBusy: true)
+        ]
+        for changed in changes {
+            for end in [1.4, 3.0] {
+                var keys = OBSKeys()
+                #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: initial, now: 1) == nil)
+                #expect(keys.input(down: [], held: [], entries: entries, snapshot: changed, now: end) == nil)
+                #expect(!keys.hasPress)
+            }
+        }
+        var keys = OBSKeys()
+        #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: initial, now: 1) == nil)
+        keys.elapsed(now: 2.5)
+        keys.cancel()
+        #expect(keys.indication == nil && !keys.hasPress)
+        #expect(keys.input(down: [], held: [], entries: entries, snapshot: initial, now: 3) == nil)
+    }
+
+    @Test func independentOutputsAndLaunchOnlyKey() {
+        let entries = rows(.record, .buffer, .launch)
+        var keys = OBSKeys()
+        #expect(keys.input(down: [2], held: [2], entries: entries, snapshot: snapshot(), now: 1) == nil)
+        #expect(!keys.hasPress)
+        #expect(keys.input(down: [], held: [], entries: entries, snapshot: snapshot(), now: 1.2) == nil)
+        #expect(keys.input(down: [1], held: [1], entries: entries, snapshot: snapshot(), now: 2) == nil)
+        let recordChanged = snapshot(.idle, revision: 8)
+        #expect(keys.input(down: [], held: [], entries: entries, snapshot: recordChanged, now: 2.2) == .saveReplay)
+        #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: recordChanged, now: 3) == nil)
+        let bufferChanged = snapshot(.idle, buffer: false, revision: 8, bufferRevision: 1)
+        #expect(keys.input(down: [], held: [], entries: entries, snapshot: bufferChanged, now: 3.2) == .startRecord)
     }
 }

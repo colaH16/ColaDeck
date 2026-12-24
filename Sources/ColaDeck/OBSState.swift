@@ -19,7 +19,7 @@ private extension OBSRecording {
     }
 }
 
-private enum OBSOutput: Equatable {
+enum OBSOutput: Equatable {
     case recording(OBSRecording)
     case buffer(Bool)
 }

@@ -1,7 +1,7 @@
 import DeckCore
 import Foundation
 
-/// AC-023. Only a fresh, unambiguous release can issue a recording command.
+/// AC-023. Only a fresh, unambiguous release can issue a recording or replay command.
 struct OBSKeys {
     static let warningDelay: TimeInterval = 1.5
     static let cancelDelay: TimeInterval = 4
@@ -13,27 +13,39 @@ struct OBSKeys {
         var ready: Bool
         var recordBusy: Bool
         var bufferBusy: Bool
+        var bufferRevision: UInt64 = 0
+    }
+
+    /// The revision catches a stop/restart even if the output looks unchanged.
+    private struct Target: Equatable {
+        let output: OBSOutput
+        let revision: UInt64
     }
 
     private struct Press {
         let key: Int
         let started: TimeInterval
-        let recording: OBSRecording
-        let revision: UInt64
+        let action: OBSAction
+        let target: Target
     }
 
     private var press: Press?
+    private var lastAction: OBSAction?
     enum Hint: String {
         case cancelled = "취소"
         case warning = "떼면 종료"
         case paused = "분할 불가"
-        case inactive = "버퍼 꺼짐"
     }
     private(set) var indication: Hint?
     var hint: String? { indication?.rawValue }
     var pressedKey: Int? { press?.key }
     private(set) var expiredOnRelease = false
     var hasPress: Bool { press != nil }
+
+    /// The output that feedback belongs to: `.record`, or `.buffer` for both replay actions.
+    var feedbackAction: OBSAction? {
+        hasPress || indication != nil ? lastAction : nil
+    }
 
     mutating func cancel() {
         press = nil
@@ -47,7 +59,7 @@ struct OBSKeys {
             self.press = nil
             indication = .cancelled
         } else if now >= press.started + Self.warningDelay {
-            indication = press.recording == .idle ? .cancelled : .warning
+            indication = press.target.output.longRequest == nil ? .cancelled : .warning
         }
     }
 
@@ -55,7 +67,8 @@ struct OBSKeys {
                         state: OBSState, now: TimeInterval) -> OBSRequest? {
         let snapshot = Snapshot(recording: state.recording, buffer: state.buffer,
                                 recordRevision: state.recordRevision, ready: state.ready,
-                                recordBusy: state.recordBusy, bufferBusy: state.bufferBusy)
+                                recordBusy: state.recordBusy, bufferBusy: state.bufferBusy,
+                                bufferRevision: state.bufferRevision)
         return input(down: down, held: held, entries: entries, snapshot: snapshot, now: now)
     }
 
@@ -67,11 +80,9 @@ struct OBSKeys {
             return nil
         }
         if let press {
-            // The revision catches a stop/restart even if recording looks unchanged.
             guard down.isEmpty, held.isSubset(of: [press.key]), now > press.started,
-                  entries.indices.contains(press.key), entries[press.key]?.obs == .record,
-                  !snapshot.recordBusy, snapshot.recording == press.recording,
-                  snapshot.recordRevision == press.revision else {
+                  Self.action(at: press.key, in: entries) == press.action,
+                  Self.target(of: press.action, in: snapshot) == press.target else {
                 cancel()
                 return nil
             }
@@ -85,36 +96,58 @@ struct OBSKeys {
                 expiredOnRelease = true
                 return nil
             }
-            if now >= press.started + Self.warningDelay {
-                return press.recording == .idle ? nil : .stopRecord
-            }
-            switch press.recording {
-            case .idle: return .startRecord
-            case .recording: return .split
-            case .paused:
-                indication = .paused
-                return nil
-            }
+            let output = press.target.output
+            if now >= press.started + Self.warningDelay { return output.longRequest }
+            // Only a paused recording has no short command.
+            if output == .recording(.paused) { indication = .paused }
+            return output.shortRequest
         }
 
         if held.isEmpty || !down.isEmpty { indication = nil }
         guard down.count == 1, down == held, let key = down.first,
-              entries.indices.contains(key), let entry = entries[key],
-              entry.kind == .regular, let action = entry.obs else { return nil }
+              let action = Self.action(at: key, in: entries),
+              let target = Self.target(of: action, in: snapshot) else { return nil }
+        press = Press(key: key, started: now, action: action, target: target)
+        lastAction = action.unified
+        return nil
+    }
+
+    private static func action(at key: Int, in entries: [Entry?]) -> OBSAction? {
+        guard entries.indices.contains(key), let entry = entries[key],
+              entry.kind == .regular else { return nil }
+        return entry.obs
+    }
+
+    /// Reads only the selected output, so changes to the other one cannot disarm a press.
+    private static func target(of action: OBSAction, in snapshot: Snapshot) -> Target? {
         switch action {
         case .launch: return nil // Handled separately by ServiceLauncher.
         case .record:
             guard !snapshot.recordBusy, let recording = snapshot.recording else { return nil }
-            press = Press(key: key, started: now, recording: recording, revision: snapshot.recordRevision)
-            return nil
+            return Target(output: .recording(recording), revision: snapshot.recordRevision)
         case .buffer, .saveReplay:
             guard !snapshot.bufferBusy, let active = snapshot.buffer else { return nil }
-            if action == .buffer { return active ? .stopBuffer : .startBuffer }
-            guard active else {
-                indication = .inactive
-                return nil
-            }
-            return .saveReplay
+            return Target(output: .buffer(active), revision: snapshot.bufferRevision)
+        }
+    }
+}
+
+private extension OBSOutput {
+    var shortRequest: OBSRequest? {
+        switch self {
+        case .recording(.idle): return .startRecord
+        case .recording(.recording): return .split
+        case .recording(.paused): return nil
+        case .buffer(false): return .startBuffer
+        case .buffer(true): return .saveReplay
+        }
+    }
+
+    var longRequest: OBSRequest? {
+        switch self {
+        case .recording(.idle), .buffer(false): return nil
+        case .recording: return .stopRecord
+        case .buffer: return .stopBuffer
         }
     }
 }

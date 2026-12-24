@@ -14,7 +14,7 @@ final class OBSClient: ObservableObject {
     var ready: Bool { state.ready }
     var hasPress: Bool { keys.hasPress }
     var onFeedback: ((NeighborFeedback?) -> Void)?
-    private var pendingStopKey: Int?
+    private var pendingStops: [OBSRequest: Int] = [:]
     var onDisplayChange: (() -> Void)?
 
     private let wireFactory: () -> any OBSWire
@@ -202,11 +202,14 @@ final class OBSClient: ObservableObject {
             default:
                 guard unlocked else { throw OBSFailure.offline }
             }
-            let stopKey = request == .stopRecord ? pendingStopKey : nil
+            let stopKey = pendingStops[request]
             try await wire.send(request, id: id)
-            if let stopKey, pendingStopKey == stopKey, connection === wire, unlocked {
-                pendingStopKey = nil
-                onFeedback?(NeighborFeedback(key: stopKey, phase: .stopRequested))
+            if let stopKey, pendingStops[request] == stopKey, connection === wire, unlocked {
+                pendingStops[request] = nil
+                // A delayed recheck must not replace the other output's live warning.
+                if keys.indication != .warning && keys.indication != .cancelled {
+                    onFeedback?(NeighborFeedback(key: stopKey, phase: .stopRequested))
+                }
             }
         }
     }
@@ -252,7 +255,7 @@ final class OBSClient: ObservableObject {
         let pending = state.recordBusy || state.bufferBusy || keys.hasPress || keys.hint != nil
         hold?.cancel()
         hold = nil
-        pendingStopKey = nil
+        pendingStops.removeAll()
         keys.cancel()
         onFeedback?(nil)
         state.cancelPendingActions()
@@ -285,7 +288,9 @@ final class OBSClient: ObservableObject {
         if let request {
             let previous = state
             let queries = state.perform(request, now: now)
-            if request == .stopRecord && !queries.isEmpty { pendingStopKey = origin }
+            if (request == .stopRecord || request == .stopBuffer) && !queries.isEmpty {
+                pendingStops[request] = origin
+            }
             refresh(previous, duringInput: true)
             // Only a read may be scheduled here. The matching response decides whether to write.
             Task {
@@ -327,19 +332,20 @@ final class OBSClient: ObservableObject {
             latestRecordChange = now
             latestBufferChange = now
         }
-        if previous.recordRevision != state.recordRevision { latestRecordChange = now }
-        if previous.bufferRevision != state.bufferRevision { latestBufferChange = now }
-        let bufferHint = keys.indication == .inactive
-        if (previous.recordRevision != state.recordRevision && !bufferHint) ||
-           (previous.bufferRevision != state.bufferRevision && bufferHint) {
+        let recordChanged = previous.recordRevision != state.recordRevision
+        let bufferChanged = previous.bufferRevision != state.bufferRevision
+        if recordChanged { latestRecordChange = now }
+        if bufferChanged { latestBufferChange = now }
+        if let action = keys.feedbackAction, action == .record ? recordChanged : bufferChanged {
             hold?.cancel()
             if keys.hasPress { onFeedback?(nil) }
             keys.cancel()
         }
-        if !state.recordBusy { pendingStopKey = nil }
+        if !state.recordBusy { pendingStops[.stopRecord] = nil }
+        if !state.bufferBusy { pendingStops[.stopBuffer] = nil }
         let badgeChanged = previous.recordBadge != state.recordBadge || previous.bufferBadge != state.bufferBadge
-        guard badgeChanged || previous.ready != ready || previous.recordRevision != state.recordRevision ||
-              previous.bufferRevision != state.bufferRevision || previous.recordNotice != state.recordNotice ||
+        guard badgeChanged || previous.ready != ready || recordChanged || bufferChanged ||
+              previous.recordNotice != state.recordNotice ||
               previous.bufferNotice != state.bufferNotice || previous.recordBusy != state.recordBusy ||
               previous.bufferBusy != state.bufferBusy else { return }
         if badgeChanged {
@@ -362,12 +368,11 @@ final class OBSClient: ObservableObject {
         var face = tile
         let record = action == .record
         let badge = record ? state.recordBadge : state.bufferBadge
-        if record, let hint = keys.hint, keys.indication != .inactive {
+        if keys.feedbackAction == action.unified, let hint = keys.hint {
             if keys.indication == .warning { face.title = "유지 시 취소"; face.colorIndex = 4 }
             return (face, hint)
         }
         if record ? state.recordBusy : state.bufferBusy { return (face, "확인 중") }
-        if !record, keys.indication == .inactive { return (face, "버퍼 꺼짐") }
         if !badge.isEmpty && (showBadges || badge == "미지원") {
             // Keep the state that determines the next press visible underneath temporary feedback.
             if record {
