@@ -102,6 +102,15 @@ struct DeviceScreen {
         return (climate, visible)
     }
 
+    /// The live value a key may show here, or nil to draw the key without it.
+    /// While locked, the key, its display and the route taken must all permit it.
+    func display(at index: Int, board: Board) -> KeyDisplay? {
+        guard session != .unknown, entries.indices.contains(index),
+              let display = entries[index]?.shownDisplay(locked: locked),
+              let page, isRouteValid(to: page, board: board) else { return nil }
+        return display
+    }
+
     // Only presentation changes on non-executable keys can reuse the input revision.
     func readOnlyChanges(_ indices: [Int]) -> Bool {
         !indices.isEmpty && indices.allSatisfy { entries.indices.contains($0) && entries[$0]?.ha?.canTogglePower == false }
@@ -159,18 +168,13 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var holdTimer: Task<Void, Never>?
     /// The latest question to the worker and what to do once it confirms the hold.
     private var holdCheck: (query: HoldQuery, confirmed: @MainActor () -> Void)?
-    private struct Face: Hashable {
-        var tile: Tile
-        var state: String? = nil
-        /// No neighbor may show feedback, so the key has to carry it alone.
-        var isolated = false
-    }
     private struct Overlay: Hashable {
-        let face: Face?
+        let face: DeviceFace?
         let phase: NeighborFeedback.Phase
         let pressed: Bool
     }
     private let feedback = FeedbackLifecycle()
+    private let displays = DisplayRefresh()
     private var overlays: [Overlay: Data] = [:]
     /// The latest key-down handled here.
     private var lastDown: TimeInterval = 0
@@ -178,7 +182,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var batching = false
     private var needsPresent = false
     private var baseFrame: DeckFrame?
-    private var visibleTiles: [Face?] = []
+    private var visibleTiles: [DeviceFace?] = []
     private var returnedToElgato = false
     private var worker: DeckWorker?
     /// Identifies the current worker, so that late events of an earlier one are ignored.
@@ -193,7 +197,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var generation: UInt64 = 0
     private var revision: UInt64 = 0
     private var deferredRevision = false
-    private var images: [Face: KeyBitmaps] = [:]
+    private var images: [DeviceFace: KeyBitmaps] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         launcher.notice = { [weak self] message in self?.status = message }
@@ -207,6 +211,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             }
         }
         feedback.onChange = { [weak self] in self?.presentFrame() }
+        displays.onTick = { [weak self] in self?.batch { self?.render(onlyIfChanged: true) } }
         NotificationCenter.default.addObserver(self, selector: #selector(feedbackStrengthChanged),
                                                name: FeedbackStrength.changed, object: nil)
         obs.onFeedback = { [weak self] value in
@@ -425,6 +430,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             obs.cancelInput()
             discord.cancelInput()
             feedback.clear()
+            // Images drawn for the previous session may contain values that this one must not show.
+            images.removeAll()
+            overlays.removeAll()
             generation = id
             screen.transition(to: state, board: board)
             render()
@@ -598,14 +606,14 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 line.show("\(action.label) 요청함", for: request)
                 feedback.mark(.stopRequested, key: press.key, started: press.started)
             case .failed:
-                status = action.failureNotice
+                line.show(action.failureNotice, for: request)
                 feedback.mark(.cancelled, key: press.key, started: press.started)
             case .ignored: break
             }
         }
     }
 
-    private func displayTiles() -> [Face?] {
+    private func displayTiles() -> [DeviceFace?] {
         var faces = screen.entries.enumerated().map { index, entry in
             entry.map { face($0, at: index) }
         }
@@ -617,18 +625,19 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         return faces
     }
 
-    private func bitmaps(_ tiles: [Face?]) -> [KeyBitmaps?] {
+    private func bitmaps(_ tiles: [DeviceFace?]) -> [KeyBitmaps?] {
         let strength = FeedbackStrength.current
-        var next: [Face: KeyBitmaps] = [:]
+        var next: [DeviceFace: KeyBitmaps] = [:]
         let result: [KeyBitmaps?] = tiles.map { tile in
             guard let tile else { return nil }
             if let cached = images[tile] ?? next[tile] {
                 next[tile] = cached
                 return cached
             }
-            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state),
-                  let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.state, feedback: .pressed,
-                                              strength: strength, isolated: tile.isolated) else { return nil }
+            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state, value: tile.value),
+                  let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.state, value: tile.value,
+                                              feedback: .pressed, strength: strength,
+                                              isolated: tile.isolated) else { return nil }
             let pair = KeyBitmaps(up: up, down: down)
             next[tile] = pair
             return pair
@@ -637,42 +646,18 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         return result
     }
 
-    /// Shows the state of the tap action, or of the long one on a key without a tap.
-    private func face(_ entry: Entry, at index: Int) -> Face {
+    private func face(_ entry: Entry, at index: Int) -> DeviceFace {
         let locked = screen.session == .locked
-        var tile = entry.tile
-        switch entry.action ?? entry.longAction {
-        case .obs(let action)?:
-            let face = obs.face(tile, action: action, locked: locked)
-            return Face(tile: face.0, state: face.1)
-        case .discord(let binding)?:
-            let face = discord.face(tile, binding: binding, locked: locked)
-            return Face(tile: face.0, state: face.1)
-        case .ha(let binding)?:
-            let state = home.label(binding.entityID, server: binding.serverID)
-            if binding.canTogglePower {
-                tile.colorIndex = state == "켜짐" ? 1 : state == "꺼짐" ? 0 : 3
+        return DeviceFace(entry, at: index, screen: screen, board: board, home: home) { action in
+            switch action {
+            case .obs(let output):
+                return obs.face(entry.tile, action: output, locked: locked)
+            case .discord(let binding):
+                let (tile, state) = discord.face(entry.tile, binding: binding, locked: locked)
+                return (tile, state)
+            default:
+                return nil
             }
-            return Face(tile: tile, state: String(state.prefix(48)))
-        case .preset(let preset)?:
-            if screen.presetBinding(at: index, board: board) == nil {
-                tile.symbol = "lock.fill"
-                tile.colorIndex = 0
-            }
-            let state = home.label(preset.item.entityID, server: preset.serverID, preset: true)
-            return Face(tile: tile, state: state.isEmpty ? nil : state)
-        case .local?:
-            if locked {
-                tile.symbol = "lock.fill"
-                tile.colorIndex = 0
-            }
-            return Face(tile: tile)
-        case .folder?, .previousPage?, .nextPage?, nil:
-            if screen.isFolderBlocked(index, board: board) {
-                tile.symbol = "lock.fill"
-                tile.colorIndex = 0
-            }
-            return Face(tile: tile)
         }
     }
 
@@ -681,16 +666,16 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         if !onlyIfChanged { baseFrame = nil }
         let tiles = displayTiles()
         let holding = discord.hasPress || obs.hasPress || keys.press != nil
-        let flush = deferredRevision && !holding
-        if onlyIfChanged && !flush && tiles == visibleTiles { return }
         // Avoid dropping a physical release while a temporary action owns the key.
         // Once released, require a fully painted frame before accepting another down.
-        let samePage = onlyIfChanged && visibleTiles.count == tiles.count
-        let presentationOnly = samePage && !flush &&
-            (holding || screen.readOnlyChanges(tiles.indices.filter { tiles[$0] != visibleTiles[$0] }))
-        deferredRevision = presentationOnly && holding
+        let plan = RepaintPlan(from: visibleTiles, to: tiles, onlyIfChanged: onlyIfChanged, holding: holding,
+                               deferred: deferredRevision, screen: screen)
+        if onlyIfChanged && !plan.flush && tiles == visibleTiles { return }
+        if plan.valuesOnly && !displays.admits() { return }
+        deferredRevision = plan.isDeferred
         visibleTiles = tiles
-        if !presentationOnly {
+        displays.drawn(hasValues: tiles.contains { $0?.value != nil })
+        if !plan.keepsInput {
             if !onlyIfChanged { launcher.cancel(); obs.resetFrame() }
             discord.cancelInput()
             keys.cancel()
@@ -709,10 +694,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         }
         let name = board.pages.firstIndex(of: page).map { "페이지 \($0 + 1)" } ?? board.folderName(page) ?? "폴더"
         let mode = screen.session == .locked ? "잠금" : "일반"
-        status = "MK.2 · \(mode) · \(name)"
-        if zip(keys, tiles).contains(where: { $0.0 == nil && $0.1 != nil }) {
-            status += " · 이미지 오류"
-        }
+        let imageFailed = zip(keys, tiles).contains { $0.0 == nil && $0.1 != nil }
+        line.showPage("MK.2 · \(mode) · \(name)", valuesOnly: plan.valuesOnly, imageFailed: imageFailed)
     }
 
     // Keep feedback out of render(): changing a decoration must not replace
@@ -750,8 +733,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         let key = Overlay(face: face, phase: phase, pressed: pressed)
         if let cached = overlays[key] { return cached }
         if overlays.count >= 128 { overlays.removeAll() }
-        let image = KeyRenderer.jpeg(face?.tile, pressed: pressed, state: face?.state, feedback: phase,
-                                     strength: FeedbackStrength.current, isolated: pressed && face?.isolated == true)
+        let image = KeyRenderer.jpeg(face?.tile, pressed: pressed, state: face?.state, value: face?.value,
+                                     feedback: phase, strength: FeedbackStrength.current,
+                                     isolated: pressed && face?.isolated == true)
         overlays[key] = image
         return image
     }
@@ -777,6 +761,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func finish() {
         baseFrame = nil
+        displays.stop()
         feedback.clear()
         overlays.removeAll()
         lastDown = 0

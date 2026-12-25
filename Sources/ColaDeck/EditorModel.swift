@@ -18,6 +18,9 @@ struct TileDraft: Equatable, Sendable {
     var suppressDefaultLong = false
     /// Whether holding too long cancels this key. Nil follows the common setting.
     var cancelOverride: Bool?
+    /// Shows a Home Assistant value on the key. Nil shows only the static icon.
+    /// An empty entity ID means that the source is not chosen yet, which cannot be saved.
+    var display: KeyDisplay? = nil
     var ha: HABinding? {
         get { if case .ha(let binding) = action { binding } else { nil } }
         set { if newValue != nil || ha != nil { action = newValue.map(KeyAction.ha) } }
@@ -53,6 +56,7 @@ struct TileDraft: Equatable, Sendable {
         suppressDefaultLong = entry.suppressDefaultLong
         // Older saves may have left a setting behind after the long press was removed.
         cancelOverride = entry.hasLongPress ? entry.cancelOverride : nil
+        display = entry.display
     }
 
     var trimmedTitle: String {
@@ -65,6 +69,7 @@ struct TileDraft: Equatable, Sendable {
         guard titleLength >= 1, titleLength <= DeckSpec.maxTitleLength else { return false }
         guard colorIndex >= 0, colorIndex < DeckSpec.colorCount else { return false }
         guard hasValidLocalActions else { return false }
+        guard display?.isReadyToSave ?? true else { return false }
         return !symbol.isEmpty && symbol.count <= DeckSpec.maxSymbolLength
     }
 
@@ -72,6 +77,7 @@ struct TileDraft: Equatable, Sendable {
     fileprivate var entry: Entry {
         let tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
         var entry = Entry(tile: tile, kind: kind, visible: visible)
+        entry.display = display
         switch kind {
         case .regular:
             entry.action = action
@@ -524,6 +530,13 @@ final class EditorModel: ObservableObject {
         var new = value
         new.action = Self.restricted(value.action, replacing: old.action, visible: value.visible)
         new.longAction = Self.restricted(value.longAction, replacing: old.longAction, visible: value.visible)
+        new.display = restrictedDisplay(value, replacing: old)
+        if new.isClimateReadout {
+            // These keys only show a value, so they never keep anything that runs.
+            new.action = nil
+            new.longAction = nil
+            new.suppressDefaultLong = false
+        }
         if var preset = new.preset {
             if new.trimmedTitle.isEmpty, !Self.sameTarget(new.action, old.action) {
                 new.title = preset.item.title
@@ -550,6 +563,29 @@ final class EditorModel: ObservableObject {
         // A later long press must not inherit the setting of a removed one.
         if !keepsLongPress(new, replacing: selectedEntry) { new.cancelOverride = nil }
         return new
+    }
+
+    /// Showing the value while locked is a permission for exactly one source on a visible key.
+    /// It has to be given after the source was chosen.
+    private func restrictedDisplay(_ new: TileDraft, replacing old: TileDraft) -> KeyDisplay? {
+        guard var display = new.display else { return nil }
+        if display.isClimateReadout, !acceptsReadout(display, in: new, replacing: old) {
+            guard let kept = old.display, !kept.isClimateReadout else { return nil }
+            display = kept
+        }
+        let isShown = new.kind != .regular || new.visible
+        let isSameSource = new.kind == old.kind && old.display?.hasSameSource(as: display) == true
+        display.showLocked = display.showLocked && isShown && isSameSource
+        return display
+    }
+
+    /// Climate readouts fit only in a folder of the same server, and never replace another key.
+    private func acceptsReadout(_ display: KeyDisplay, in new: TileDraft, replacing old: TileDraft) -> Bool {
+        guard new.kind == .regular, let source = layout.climateSource(page),
+              source.serverID == display.serverID else { return false }
+        if old.isClimateReadout { return true }
+        guard old.kind == .regular, old.action == nil, old.longAction == nil else { return false }
+        return selectedEntry.map { $0.display?.isClimateReadout == true } ?? true
     }
 
     private static func restricted(_ action: KeyAction?, replacing old: KeyAction?, visible: Bool) -> KeyAction? {

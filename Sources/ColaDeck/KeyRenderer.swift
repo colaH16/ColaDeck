@@ -127,8 +127,8 @@ enum KeyRenderer {
 
     /// `pressed` draws the main key, badged with `feedback ?? .pressed`. Otherwise a
     /// `feedback` draws a neighbor. `isolated` enlarges the badge of a main key that
-    /// has no neighbor to carry the color.
-    @MainActor static func jpeg(_ tile: Tile?, pressed: Bool, state: String? = nil,
+    /// has no neighbor to carry the color. `value` takes the title's place if there is a `state`.
+    @MainActor static func jpeg(_ tile: Tile?, pressed: Bool, state: String? = nil, value: String? = nil,
                                 feedback: NeighborFeedback.Phase? = nil,
                                 strength: FeedbackStrength = .standard,
                                 isolated: Bool = false) -> Data? {
@@ -167,7 +167,7 @@ enum KeyRenderer {
         if let tile {
             let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
             drawKey(tile, tint: phase == nil ? tint : tint.legible(on: background),
-                    state: state, badge: badge, cg: cg)
+                    state: state, value: value, badge: badge, cg: cg)
         }
         if let phase, let rect = KeyLayout.badge(badge) {
             drawBadge(phase, in: rect, background: background)
@@ -177,12 +177,57 @@ enum KeyRenderer {
     }
 
     @MainActor private static func drawKey(
-        _ tile: Tile, tint: KeyColor, state: String?, badge: KeyLayout.Badge, cg: CGContext
+        _ tile: Tile, tint: KeyColor, state: String?, value: String?, badge: KeyLayout.Badge, cg: CGContext
     ) {
-        let hasState = state != nil
+        let hasState = state != nil || value != nil
+        let title = KeyLayout.title(hasState: hasState)
         drawSymbol(tile.symbol, tint: tint.nsColor, in: KeyLayout.icon(hasState: hasState, badge: badge), cg: cg)
-        if let state { drawTitle(state, in: KeyLayout.state, size: state.count > 8 ? 11 : 14) }
-        drawTitle(tile.title, in: KeyLayout.title(hasState: hasState), size: hasState ? 11 : 12)
+        if let state {
+            drawTitle(state, in: KeyLayout.state, size: state.count > 8 ? 11 : 14)
+        } else if let value {
+            drawValue(value, in: KeyLayout.state, largest: 16)
+        }
+        if state != nil, let value {
+            drawValue(value, in: title, largest: 13)
+        } else {
+            drawTitle(tile.title, in: title, size: hasState ? 11 : 12)
+        }
+    }
+
+    // MARK: Live values
+
+    static let smallestValue: CGFloat = 8
+
+    /// The largest font size that shows the whole text, so that no digit or unit is cut off.
+    @MainActor static func valueSize(_ value: String, in box: NSSize, largest: CGFloat) -> CGFloat {
+        var size = largest
+        while size > smallestValue {
+            let needed = valueText(value, size: size).size()
+            // Leaves room for rounding, which could otherwise truncate a text that just fits.
+            if needed.width <= box.width - 1 && needed.height <= box.height { return size }
+            size -= 0.5
+        }
+        return smallestValue
+    }
+
+    @MainActor private static func valueText(_ value: String, size: CGFloat) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
+        let line = value.components(separatedBy: .newlines).joined(separator: " ")
+        return NSAttributedString(string: line, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold),
+            .foregroundColor: KeyColor.white.nsColor,
+            .paragraphStyle: style,
+        ])
+    }
+
+    @MainActor private static func drawValue(_ value: String, in rect: NSRect, largest: CGFloat) {
+        let text = valueText(value, size: valueSize(value, in: rect.size, largest: largest))
+        // Text starts at the top. Lowering it by half of the free height centers a small one.
+        var box = rect
+        box.size.height -= max(0, rect.height - text.size().height) / 2
+        text.draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
     /// Vector glyphs, so a badge never depends on the installed symbol set.

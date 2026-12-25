@@ -6,15 +6,49 @@ public struct HAEntity: Equatable, Sendable {
     public let state: String
     public let unit: String?
     public let modes: [String]
-    public let updated: Date?
+    public internal(set) var updated: Date?
+    /// What a sensor or binary sensor measures; nil for other entities.
+    public let deviceClass: String?
+    /// Measured values of a climate, never its targets; nil for other entities.
+    public let currentTemperature: Double?
+    public let currentHumidity: Double?
+    /// The unit of `currentTemperature`, if the climate states one.
+    public let temperatureUnit: String?
+    /// The unit in the server's settings. `HAIndex` sets it only where the entity itself states none.
+    public internal(set) var serverTemperatureUnit: String?
+    /// When the state was last written, even if unchanged; nil if the server does not say.
+    /// Tells how fresh the state is. `updated` alone decides which of two states is newer.
+    public internal(set) var reported: Date?
 
-    public init(id: String, name: String, state: String, modes: [String] = [], updated: Date? = nil, unit: String? = nil) {
+    public init(
+        id: String, name: String, state: String, modes: [String] = [], updated: Date? = nil, unit: String? = nil,
+        deviceClass: String? = nil, currentTemperature: Double? = nil, currentHumidity: Double? = nil,
+        temperatureUnit: String? = nil, reported: Date? = nil
+    ) {
         self.id = id
         self.name = name
         self.state = state
         self.unit = unit
         self.modes = modes
         self.updated = updated
+        self.deviceClass = deviceClass
+        self.currentTemperature = currentTemperature
+        self.currentHumidity = currentHumidity
+        self.temperatureUnit = temperatureUnit
+        self.reported = reported
+    }
+
+    /// Measures a temperature whose unit only the server's settings can tell.
+    public var lacksTemperatureUnit: Bool {
+        currentTemperature != nil && temperatureUnit == nil && unit == nil
+    }
+
+    /// Compares everything except the dates.
+    public func hasSameContent(as other: HAEntity) -> Bool {
+        var copy = self
+        copy.updated = other.updated
+        copy.reported = other.reported
+        return copy == other
     }
 }
 
@@ -30,6 +64,8 @@ public enum HAIncoming: Sendable, Equatable {
     case denied
     case result(Int, Bool)
     case snapshot(Int, [HAEntity])
+    /// The answer to `get_config`, reduced to the unit: always "°C" or "°F".
+    case temperatureUnit(Int, String)
     case changed(Int, String, HAEntity?)
     case pong(Int)
     case ignored
@@ -56,6 +92,11 @@ private enum Key: String, CodingKey {
     case unit = "unit_of_measurement"
     case hvacModes = "hvac_modes"
     case lastUpdated = "last_updated"
+    case lastReported = "last_reported"
+    case deviceClass = "device_class"
+    case currentTemperature = "current_temperature"
+    case currentHumidity = "current_humidity"
+    case temperatureUnit = "temperature_unit"
 }
 
 private struct Frame: Decodable {
@@ -81,6 +122,9 @@ private struct Frame: Decodable {
             let success = try root.decode(Bool.self, forKey: .success)
             if success, let rows = try? root.decode([Lossy<Row>?].self, forKey: .result) {
                 message = .snapshot(id, rows.compactMap { $0?.value?.entity })
+            } else if success, let unit = (try? root.decode(ServerConfig.self, forKey: .result))?.units.temperature,
+                      unit == "°C" || unit == "°F" {
+                message = .temperatureUnit(id, unit)
             } else {
                 message = .result(id, success)
             }
@@ -109,6 +153,13 @@ private struct Frame: Decodable {
     }
 }
 
+/// Location and other private settings in the same answer are never read.
+private struct ServerConfig: Decodable {
+    struct Units: Decodable { let temperature: String }
+    enum CodingKeys: String, CodingKey { case units = "unit_system" }
+    let units: Units
+}
+
 private struct Row: Decodable {
     let entity: HAEntity
 
@@ -128,9 +179,18 @@ private struct Row: Decodable {
         let modes = (try? attributes?.decode([Lossy<String>?].self, forKey: .hvacModes)) ?? []
         let unit = try? attributes?.decode(String.self, forKey: .unit)
         let updated = try? row.decode(String.self, forKey: .lastUpdated)
+        let reported = try? row.decode(String.self, forKey: .lastReported)
+        // Attributes of the wrong type are dropped, and other domains keep none of these.
+        let sensor = !hide && (id.hasPrefix("sensor.") || id.hasPrefix("binary_sensor.")) ? attributes : nil
+        let climate = !hide && id.hasPrefix("climate.") ? attributes : nil
         entity = HAEntity(id: id, name: isBlank ? id : friendly, state: hide ? "••••" : state,
                           modes: hide ? [] : modes.compactMap { $0?.value },
-                          updated: updated.flatMap(parseTimestamp), unit: hide ? nil : unit)
+                          updated: updated.flatMap(parseTimestamp), unit: hide ? nil : unit,
+                          deviceClass: try? sensor?.decode(String.self, forKey: .deviceClass),
+                          currentTemperature: try? climate?.decode(Double.self, forKey: .currentTemperature),
+                          currentHumidity: try? climate?.decode(Double.self, forKey: .currentHumidity),
+                          temperatureUnit: try? climate?.decode(String.self, forKey: .temperatureUnit),
+                          reported: reported.flatMap(parseTimestamp))
     }
 }
 

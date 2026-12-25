@@ -132,7 +132,7 @@ struct Editor: View {
         PageControls(model: model)
         Divider()
         HStack(spacing: 0) {
-            DeckPreview(model: model)
+            DeckPreview(home: device.home, model: model)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             InspectorView(home: device.home, model: model)
@@ -313,6 +313,8 @@ private struct DeckMetrics {
 }
 
 private struct DeckPreview: View {
+    /// Observed only by the keys that show a live value.
+    let home: HomeAssistant
     @ObservedObject var model: EditorModel
     @State private var dropTarget: Int?
     @FocusState private var isGridFocused: Bool
@@ -370,26 +372,31 @@ private struct DeckPreview: View {
     }
 
     private func slot(_ index: Int, size: CGFloat) -> some View {
-        let tile = model.tile(at: index)
+        let entry = model.slots[index]
+        let tile = entry?.tile
         let inClimateFolder = model.layout.climateSource(model.page) != nil
         let fixed = isFixed(index, inClimateFolder: inClimateFolder)
-        return SlotView(
-            index: index,
-            tile: tile,
-            size: size,
-            isSelected: model.selection == index && !model.preview,
-            blank: model.preview && tile == nil,
-            isDropTarget: dropTarget == index,
-            canExchange: inClimateFolder && !fixed && tile != nil,
-            hasDraft: model.hasDraft(at: index),
-            canDrag: !model.readOnly && !fixed,
-            payload: model.dragPayload(for: index),
-            onSelect: {
-                isGridFocused = true
-                model.select(index)
-                if model.preview { model.follow(index) }
-            }
-        )
+        return LiveValue(home: home, display: entry?.shownDisplay(locked: model.preview)) { value in
+            SlotView(
+                index: index,
+                tile: tile,
+                value: value,
+                valueReplacesTitle: entry?.hasPriorityState(locked: model.preview) == true,
+                size: size,
+                isSelected: model.selection == index && !model.preview,
+                blank: model.preview && tile == nil,
+                isDropTarget: dropTarget == index,
+                canExchange: inClimateFolder && !fixed && tile != nil,
+                hasDraft: model.hasDraft(at: index),
+                canDrag: !model.readOnly && !fixed,
+                payload: model.dragPayload(for: index),
+                onSelect: {
+                    isGridFocused = true
+                    model.select(index)
+                    if model.preview { model.follow(index) }
+                }
+            )
+        }
         .contextMenu { SlotLinks(model: model, index: index) }
         .dropDestination(for: String.self) { items, _ in
             model.acceptDrop(items, at: index)
@@ -435,9 +442,39 @@ private struct PanelBackground: View {
     }
 }
 
+/// Passes on the current text of a display, or nil without one. Values can also expire without an event.
+private struct LiveValue<Content: View>: View {
+    let home: HomeAssistant
+    let display: KeyDisplay?
+    @ViewBuilder let content: (String?) -> Content
+
+    var body: some View {
+        if let display {
+            ObservedValue(home: home, display: display, content: content)
+        } else {
+            content(nil)
+        }
+    }
+}
+
+private struct ObservedValue<Content: View>: View {
+    @ObservedObject var home: HomeAssistant
+    let display: KeyDisplay
+    let content: (String?) -> Content
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: DisplayRefresh.interval)) { _ in
+            content(home.displayText(display))
+        }
+    }
+}
+
 private struct SlotView: View {
     let index: Int
     let tile: Tile?
+    let value: String?
+    /// The device keeps the microphone or recording state in the usual place of the value.
+    let valueReplacesTitle: Bool
     let size: CGFloat
     let isSelected: Bool
     let blank: Bool
@@ -468,14 +505,16 @@ private struct SlotView: View {
             RoundedRectangle(cornerRadius: size * 0.2).fill(.black)
                 .frame(width: size, height: size)
         } else if let tile, canDrag {
-            KeyFace(tile: tile, size: size)
+            face(tile)
                 .contentShape(Rectangle())
-                .draggable(payload) {
-                    KeyFace(tile: tile, size: size)
-                }
+                .draggable(payload) { face(tile) }
         } else {
-            KeyFace(tile: tile, size: size)
+            face(tile)
         }
+    }
+
+    private func face(_ tile: Tile?) -> some View {
+        KeyFace(tile: tile, size: size, value: value, valueReplacesTitle: valueReplacesTitle)
     }
 
     private var ring: some View {
@@ -512,7 +551,7 @@ private struct SlotView: View {
     }
 
     private var accessibilityText: String {
-        let base = helpText
+        let base = [helpText, value].compactMap { $0 }.joined(separator: ", ")
         return hasDraft ? "\(base), 저장 안 된 변경 있음" : base
     }
 }
@@ -520,6 +559,8 @@ private struct SlotView: View {
 private struct KeyFace: View {
     let tile: Tile?
     let size: CGFloat
+    var value: String?
+    var valueReplacesTitle = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.2, style: .continuous)
@@ -551,12 +592,22 @@ private struct KeyFace: View {
     }
 
     private func content(_ tile: Tile) -> some View {
-        VStack(spacing: size * 0.07) {
+        let row = valueReplacesTitle ? nil : value
+        let title = valueReplacesTitle ? value ?? tile.title : tile.title
+        return VStack(spacing: size * (row == nil ? 0.07 : 0.03)) {
             Image(systemName: tile.symbol)
-                .font(.system(size: size * 0.32, weight: .semibold))
+                .font(.system(size: size * (row == nil ? 0.32 : 0.25), weight: .semibold))
                 .foregroundStyle(Palette.accent(tile.colorIndex))
-                .frame(width: size * 0.7, height: size * 0.42)
-            Text(tile.title)
+                .frame(width: size * 0.7, height: size * (row == nil ? 0.42 : 0.31))
+            if let row {
+                Text(row)
+                    .font(.system(size: size * 0.21, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .frame(width: size * 0.9)
+            }
+            Text(title)
                 .font(.system(size: max(9, size * 0.125), weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.88))
                 .lineLimit(1)
@@ -595,14 +646,17 @@ private struct InspectorView: View {
 
     private var modeScope: ModeScope {
         ModeScope(page: model.page, index: model.selection, kind: model.draft.kind,
-                  profile: model.profile, isProtected: model.isProtected)
+                  isReadout: model.draft.isClimateReadout, profile: model.profile, isProtected: model.isProtected)
     }
 
     private var editingSections: some View {
         VStack(alignment: .leading, spacing: 18) {
             InspectorSummary(model: model)
+            if model.canAddClimateReadout { ClimateReadoutChooser(model: model) }
             keyType
-            if model.draft.kind == .regular && !model.preview {
+            if model.draft.isClimateReadout {
+                ClimateReadoutEditor(home: home, model: model)
+            } else if model.draft.kind == .regular && !model.preview {
                 KeyActionsEditor(home: home, model: model, modeSwitch: $modeSwitch)
             }
             titleSection
@@ -615,6 +669,8 @@ private struct InspectorView: View {
         VStack(alignment: .leading, spacing: 9) {
             if model.selectedEntry?.kind == .back {
                 Label("상위 폴더로 이동", systemImage: "arrow.uturn.backward")
+            } else if model.draft.isClimateReadout {
+                Label("에어컨 정보 · 읽기 전용", systemImage: "info.circle")
             } else {
                 Picker("키 유형", selection: Binding(get: { model.draft.kind }, set: model.chooseKind)) {
                     Text("일반 키").tag(KeyKind.regular)
@@ -670,12 +726,36 @@ private struct InspectorView: View {
 
     private var iconSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            SectionLabel(text: "아이콘")
+            if !model.draft.isClimateReadout {
+                DisplaySection(home: home, model: model, actionText: actionText)
+                    .padding(.bottom, 6)
+            }
+            SectionLabel(text: model.draft.display == nil ? "아이콘" : "대체 아이콘")
+            if model.draft.display != nil {
+                ActionNote(text: "값을 숨길 때 이 아이콘을 표시합니다.")
+            }
             IconGrid(
                 selection: $model.draft.symbol,
                 accent: Palette.accent(model.draft.colorIndex)
             )
         }
+    }
+
+    /// What the key does, shown next to the display choice that leaves it alone.
+    private var actionText: String {
+        let draft = model.draft
+        switch draft.kind {
+        case .folder: return "폴더 열기"
+        case .previous: return "이전 페이지"
+        case .next: return "다음 페이지"
+        case .back: return "상위 폴더로 이동"
+        case .regular: break
+        }
+        let tap = draft.action.map { model.summary(of: $0) } ?? "없음"
+        if draft.isHoldKey { return "누르는 동안 \(tap)" }
+        let usesDefault = model.offersDefaultLong && !draft.suppressDefaultLong
+        let long = draft.longAction.map { model.summary(of: $0) } ?? (usesDefault ? "기본 동작" : "없음")
+        return "짧게 \(tap) · 길게 \(long)"
     }
 
     private var accentSection: some View {
@@ -699,6 +779,7 @@ private struct ModeScope: Hashable {
     let page: UUID
     let index: Int
     let kind: KeyKind
+    let isReadout: Bool
     let profile: Profile
     let isProtected: Bool
 }

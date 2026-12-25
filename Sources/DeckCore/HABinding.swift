@@ -73,7 +73,7 @@ public extension HAEntity {
         }
     }
 
-    private static func singleLine(_ text: String) -> String {
+    internal static func singleLine(_ text: String) -> String {
         text.components(separatedBy: CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
             .filter { !$0.isEmpty }
             .joined(separator: " ")

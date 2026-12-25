@@ -32,6 +32,9 @@ public struct Entry: Codable, Equatable, Sendable {
     /// Whether holding too long cancels the long press; nil inherits `Board.timing`.
     /// Regular keys only, and without effect while `Board.usesCommonTiming` is false.
     public var cancelOverride: Bool?
+    /// A live value to show. `.sensor` fits every key; the other kinds need a regular key
+    /// without actions in a climate folder of the same server.
+    public var display: KeyDisplay? = nil
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -401,6 +404,7 @@ public struct Board: Codable, Equatable, Sendable {
                 location = place
                 entry.tile = try entry.tile.validated()
                 try Self.validateActions(of: &entry, in: panel.source)
+                try Self.validateDisplay(of: entry, in: panel.source)
                 if entry.kind != .regular { entry.visible = entry.kind != .folder }
                 for target in entry.links {
                     location = place
@@ -489,6 +493,16 @@ public struct Board: Codable, Equatable, Sendable {
         }
     }
 
+    private static func validateDisplay(of entry: Entry, in source: HABinding?) throws {
+        guard let display = entry.display else { return }
+        guard display.isValid else { throw BoardError.invalidStructure }
+        guard display.kind != .sensor else { return }
+        guard entry.kind == .regular, entry.action == nil, entry.longAction == nil,
+              !entry.suppressDefaultLong, entry.cancelOverride == nil,
+              source?.serverID == display.serverID
+        else { throw BoardError.invalidStructure }
+    }
+
     private static func validName(_ name: String) throws -> String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...maxNameLength).contains(trimmed.count), trimmed.utf8.count <= Tile.maxTitleBytes else {
@@ -561,7 +575,7 @@ public struct Board: Codable, Equatable, Sendable {
                 entry.tile = try entry.tile.validated()
                 guard entry.action == nil || entry.kind == .regular,
                       entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
-                      (entry.child != nil) == (entry.kind == .folder)
+                      entry.display == nil, (entry.child != nil) == (entry.kind == .folder)
                 else { throw BoardError.invalidStructure }
                 switch entry.action {
                 case nil, .obs?:

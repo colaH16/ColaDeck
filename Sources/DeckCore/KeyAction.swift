@@ -40,6 +40,7 @@ struct UnknownEntryField: Error {
 
 private enum EntryField: String, CodingKey {
     case tile, kind, visible, child, action, longAction, suppressDefaultLong, cancelOverride
+    case display
 }
 
 /// Matches every key. A container keyed by `EntryField` would hide unknown ones.
@@ -70,6 +71,14 @@ extension Entry {
         suppressDefaultLong = try fields.decodeIfPresent(Bool.self, forKey: .suppressDefaultLong) ?? false
         // Absent for keys that inherit the board's setting, and in v5 files from before it existed.
         cancelOverride = try fields.decodeIfPresent(Bool.self, forKey: .cancelOverride)
+        // Absent for keys without a live value, and in v5 files from before they existed.
+        do {
+            display = try fields.decodeIfPresent(KeyDisplay.self, forKey: .display)
+        } catch {
+            // Foundation reports a fractional number for an integer without its position, and quotes
+            // the number. Only the position of the display is kept.
+            throw DecodingError.dataCorruptedError(forKey: .display, in: fields, debugDescription: "Invalid display")
+        }
     }
 
     public var ha: HABinding? {

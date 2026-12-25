@@ -8,8 +8,37 @@ public struct HAIndex: Sendable {
     private var pending: [String: HAEntity] = [:]
     private var pendingRemovals: Set<String> = []
     private var tombstones: Set<String> = []
+    private var temperatureUnit: String?
 
     public init() {}
+
+    /// Applies the unit from the server's settings to every row without its own, now and later.
+    /// Returns true if `rows` changed.
+    @discardableResult
+    public mutating func setTemperatureUnit(_ unit: String) -> Bool {
+        guard unit != temperatureUnit else { return false }
+        temperatureUnit = unit
+        let affected = rows.values.filter(\.lacksTemperatureUnit)
+        for row in affected { rows[row.id] = resolved(row) }
+        return !affected.isEmpty
+    }
+
+    /// Takes only newer dates from a list read in the background, and only for rows that are otherwise
+    /// unchanged. Everything else is left to the events. Returns the IDs of the updated rows.
+    @discardableResult
+    public mutating func refreshDates(_ entities: [HAEntity]) -> [String] {
+        guard ready else { return [] }
+        var refreshed: [String] = []
+        for entity in entities {
+            let new = resolved(entity)
+            guard let old = rows[new.id], new.hasSameContent(as: old), Self.supersedes(new, old),
+                  let date = new.reported ?? new.updated else { continue }
+            if let oldDate = old.reported ?? old.updated, date <= oldDate { continue }
+            rows[new.id] = new
+            refreshed.append(new.id)
+        }
+        return refreshed
+    }
 
     /// Existing rows stay visible, but `ready` is false until the snapshot finishes.
     public mutating func beginSnapshot() {
@@ -29,7 +58,7 @@ public struct HAIndex: Sendable {
             buffer(id, entity)
             return false
         }
-        guard let entity else {
+        guard let entity = entity.map(resolved) else {
             tombstones.insert(id)
             return rows.removeValue(forKey: id) != nil
         }
@@ -49,7 +78,7 @@ public struct HAIndex: Sendable {
             if Self.supersedes(entity, merged[id]) { merged[id] = entity }
         }
         for id in pendingRemovals { merged[id] = nil }
-        rows = merged
+        rows = temperatureUnit == nil ? merged : merged.mapValues(resolved)
         tombstones = pendingRemovals
         pending.removeAll()
         pendingRemovals.removeAll()
@@ -64,6 +93,13 @@ public struct HAIndex: Sendable {
         }
         guard !pendingRemovals.contains(id), Self.supersedes(entity, pending[id]) else { return }
         pending[id] = entity
+    }
+
+    private func resolved(_ entity: HAEntity) -> HAEntity {
+        guard let temperatureUnit, entity.lacksTemperatureUnit else { return entity }
+        var entity = entity
+        entity.serverTemperatureUnit = temperatureUnit
+        return entity
     }
 
     /// Equal timestamps favor the later arrival; undated data never replaces dated data.

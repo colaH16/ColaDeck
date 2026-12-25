@@ -33,6 +33,7 @@ struct StatusLine {
     var text: String {
         didSet { request = nil }
     }
+    /// The local request whose message, sent or failed, is shown now.
     private var request: UUID?
 
     init(_ text: String) { self.text = text }
@@ -44,6 +45,12 @@ struct StatusLine {
 
     mutating func fail(_ request: UUID, with text: String) {
         guard self.request == request else { return }
-        self.text = text
+        show(text, for: request)
+    }
+
+    /// A redraw of nothing but live values keeps the message of a local request, unless an image failed.
+    mutating func showPage(_ text: String, valuesOnly: Bool, imageFailed: Bool) {
+        if valuesOnly, !imageFailed, request != nil { return }
+        self.text = imageFailed ? text + " · 이미지 오류" : text
     }
 }

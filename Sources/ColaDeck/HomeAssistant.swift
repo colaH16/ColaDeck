@@ -43,6 +43,15 @@ final class HomeAssistant: ObservableObject {
     private var deadline: TimeInterval = 0
     private var retryDelay: TimeInterval = 1
     private var ping: Int?
+    /// No event says that an unchanged state was reported again, so the report dates are read this
+    /// often. Far below the day after which a value counts as stale, so that some reads may fail.
+    static let refreshInterval: TimeInterval = 60 * 60
+    static let refreshTimeout: TimeInterval = 30
+    /// The background read in progress. Takes the place of a ping, so never both at once.
+    private var refresh: Int?
+    private var refreshDue: TimeInterval = 0
+    /// The last `get_config`, answered or not. Asked at most once per refresh interval.
+    private var unitRequest: Int?
     private var pending: [String: Pending] = [:]
     private var cooldown: [String: TimeInterval] = [:]
     @Published private(set) var vaultBusy = false
@@ -99,6 +108,8 @@ final class HomeAssistant: ObservableObject {
         socket?.cancel()
         socket = nil
         ping = nil
+        refresh = nil
+        unitRequest = nil
         pending.removeAll()
         cooldown.removeAll()
         nextID = 0
@@ -158,6 +169,7 @@ final class HomeAssistant: ObservableObject {
     private func sync() {
         let id = allocate()
         ping = nil
+        refresh = nil
         index.beginSnapshot()
         ready = false
         status = "상태 확인 중"
@@ -165,6 +177,14 @@ final class HomeAssistant: ObservableObject {
         deadline = now() + 12
         onDisplayChange?()
         send(["id": id, "type": "get_states"])
+    }
+
+    /// Asks for the unit in the server's settings. Without an answer, the temperature stays unavailable.
+    private func requestUnit() {
+        guard unitRequest == nil else { return }
+        let id = allocate()
+        unitRequest = id
+        send(["id": id, "type": "get_config"])
     }
 
     private func rebuildCatalog() {
@@ -179,10 +199,14 @@ final class HomeAssistant: ObservableObject {
             let old = entities[position]
             entities[position] = row
             if old.name != row.name { catalogRevision &+= 1 }
-            if old.name == row.name && old.state == row.state && old.unit == row.unit { return }
+            if old.hasSameContent(as: row) { return }
         } else {
             rebuildCatalog()
         }
+        scheduleDisplayUpdate()
+    }
+
+    private func scheduleDisplayUpdate() {
         // The command path reads index immediately. Coalesce only the UI/USB work.
         guard displayUpdate == nil else { return }
         displayUpdate = Task { [weak self] in
@@ -218,9 +242,29 @@ final class HomeAssistant: ObservableObject {
             phase = .online
             retryDelay = 1
             deadline = now() + 15
+            refreshDue = now() + Self.refreshInterval
             ready = true
+            if index.rows.values.contains(where: \.lacksTemperatureUnit) { requestUnit() }
             rebuildCatalog()
             onDisplayChange?()
+        case .snapshot(let id, let rows) where refresh == id:
+            refresh = nil
+            deadline = now() + 15
+            // A row with a request in progress is left to the event that confirms it.
+            let refreshed = index.refreshDates(rows.filter { pending[$0.id] == nil })
+            for id in refreshed {
+                if let position = offsets[id], let row = index.rows[id] { entities[position] = row }
+            }
+            if !refreshed.isEmpty { scheduleDisplayUpdate() }
+        case .result(let id, _) where refresh == id:
+            // Refused. The values expire on their own if no later read succeeds.
+            refresh = nil
+            deadline = now() + 15
+        case .temperatureUnit(let id, let unit) where unitRequest == id:
+            // While the states are being read again, the snapshot publishes the change.
+            guard index.setTemperatureUnit(unit), ready else { return }
+            rebuildCatalog()
+            scheduleDisplayUpdate()
         case .changed(1, let id, let entity):
             guard index.update(id, entity: entity) else {
                 if ready && entity != nil && index.rows[id] == nil { sync() }
@@ -230,6 +274,7 @@ final class HomeAssistant: ObservableObject {
                 pending[id] = nil
                 notice = "기기 상태 확인됨"
             }
+            if entity?.lacksTemperatureUnit == true { requestUnit() }
             updateCatalog(id)
         case .result(let id, let success) where pending.values.contains(where: { $0.request == id }):
             guard let pair = pending.first(where: { $0.value.request == id }) else { return }
@@ -264,7 +309,18 @@ final class HomeAssistant: ObservableObject {
         switch phase {
         case .offline: return
         case .retry: start()
+        case .online where ping == nil && refresh == nil && t >= refreshDue && pending.isEmpty:
+            let id = allocate()
+            refresh = id
+            refreshDue = t + Self.refreshInterval
+            deadline = t + Self.refreshTimeout
+            send(["id": id, "type": "get_states"])
+            // The unit may have been refused or changed since.
+            unitRequest = nil
+            if index.rows.values.contains(where: \.lacksTemperatureUnit) { requestUnit() }
         case .online where ping == nil:
+            // An unanswered refresh is only dropped. This ping tells whether the connection is lost.
+            refresh = nil
             let id = allocate()
             ping = id
             deadline = t + 10

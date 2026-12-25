@@ -155,6 +155,27 @@ extension HAWireTests {
     }
 }
 
+// The server's settings supply the unit that climates leave out. Nothing else in them is kept.
+extension HAWireTests {
+    func testServerTemperatureUnit() throws {
+        for unit in ["°C", "°F"] {
+            let message = try parse(#"""
+            {"id":3,"type":"result","success":true,"result":{"latitude":1.5,"location_name":"PRIVATE_MARKER",
+             "unit_system":{"length":"km","temperature":"\#(unit)"}}}
+            """#)
+            XCTAssertEqual(message, .temperatureUnit(3, unit))
+        }
+        for units in ["null", "{}", "[]", #""°C""#, #"{"temperature":null}"#, #"{"temperature":1}"#,
+                      #"{"temperature":"K"}"#, #"{"temperature":""}"#] {
+            XCTAssertEqual(try parse(#"{"id":3,"type":"result","success":true,"result":{"unit_system":\#(units)}}"#),
+                           .result(3, true), units)
+        }
+        XCTAssertEqual(try parse(#"""
+        {"id":3,"type":"result","success":false,"result":{"unit_system":{"temperature":"°C"}}}
+        """#), .result(3, false))
+    }
+}
+
 // AC-015: sensitive states must be masked before they enter the entity catalog.
 extension HAWireTests {
     func testPasswordModesAreRedactedInSnapshotAndEvent() throws {

@@ -201,6 +201,51 @@ struct LocalKeyTests {
         }
     }
 
+    @Test func valueRedrawKeepsTheLocalStatus() {
+        func face(_ value: String, state: String? = nil) -> [DeviceFace?] {
+            [DeviceFace(tile: Tile(title: "온도", symbol: "star", colorIndex: 0), state: state, value: value)]
+        }
+        func valuesOnly(_ new: [DeviceFace?], onlyIfChanged: Bool = true) -> Bool {
+            RepaintPlan(from: face("20 °C"), to: new, onlyIfChanged: onlyIfChanged, holding: false,
+                        deferred: false, screen: DeviceScreen()).valuesOnly
+        }
+        let request = UUID()
+        let values = valuesOnly(face("21 °C"))
+        #expect(values)
+
+        // Both the request and its late failure outlive changing values.
+        var line = StatusLine("대기")
+        line.show("요청함", for: request)
+        line.showPage("페이지 1", valuesOnly: values, imageFailed: false)
+        #expect(line.text == "요청함")
+        line.fail(request, with: "실패")
+        #expect(line.text == "실패")
+        line.showPage("페이지 1", valuesOnly: values, imageFailed: false)
+        #expect(line.text == "실패")
+
+        // A full redraw, as for a new page or session, and a changed state take the line for good.
+        for other in [valuesOnly(face("21 °C"), onlyIfChanged: false), valuesOnly(face("21 °C", state: "켜짐"))] {
+            line.show("요청함", for: request)
+            line.showPage("페이지 2", valuesOnly: other, imageFailed: false)
+            line.fail(request, with: "실패")
+            #expect(line.text == "페이지 2")
+        }
+
+        // So does an image error, which goes away once the images are fine again.
+        line.show("요청함", for: request)
+        line.showPage("페이지 1", valuesOnly: values, imageFailed: true)
+        line.fail(request, with: "실패")
+        #expect(line.text == "페이지 1 · 이미지 오류")
+        line.showPage("페이지 1", valuesOnly: values, imageFailed: false)
+        #expect(line.text == "페이지 1")
+
+        // Any other status is no local message, so the page may replace it.
+        line.show("요청함", for: request)
+        line.text = "다른 상태"
+        line.showPage("페이지 1", valuesOnly: values, imageFailed: false)
+        #expect(line.text == "페이지 1")
+    }
+
     @Test func mediaNoticesNameTheRightCause() {
         for media in MediaAction.allCases {
             let isTransport = [.playPause, .previous, .next].contains(media)
