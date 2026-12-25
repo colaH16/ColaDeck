@@ -236,6 +236,7 @@ enum TimingComparison {
         case .preset(let preset): "프리셋 ‘\(preset.item.title)’"
         case .previousPage: "이전 페이지"
         case .nextPage: "다음 페이지"
+        case .local(let action): action.label
         }
     }
 

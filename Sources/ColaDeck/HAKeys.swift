@@ -130,6 +130,8 @@ struct HAKeys {
             return .run(new, longPress: false)
         case .obs?:
             return entry.integratedOBS == nil && physical == down ? .run(new, longPress: false) : .none
+        case .local?:
+            return physical == down ? .run(new, longPress: false) : .none
         case .discord?, .folder?, .previousPage?, .nextPage?, nil:
             return .none
         }

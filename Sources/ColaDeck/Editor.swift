@@ -727,6 +727,7 @@ private struct PreviewLinks: View {
 
 private enum ActionService: Hashable {
     case unassigned, standard, ha, discord, obs, folder, previousPage, nextPage
+    case local(LocalKind)
 }
 
 private extension KeyAction {
@@ -738,6 +739,7 @@ private extension KeyAction {
         case .folder: return .folder
         case .previousPage: return .previousPage
         case .nextPage: return .nextPage
+        case .local(let action): return .local(action.kind)
         }
     }
 }
@@ -761,6 +763,7 @@ private extension EditorModel {
         case .folder(let id): return "폴더 ‘\(layout.folderName(id) ?? "없음")’"
         case .previousPage: return "이전 페이지"
         case .nextPage: return "다음 페이지"
+        case .local(let action): return action.label
         }
     }
 }
@@ -933,6 +936,7 @@ private struct ActionSlotEditor: View {
             option("ColaDeck 폴더 열기", .folder)
             option("이전 페이지", .previousPage)
             option("다음 페이지", .nextPage)
+            ForEach(LocalKind.allCases, id: \.self) { option($0.title, .local($0)) }
         }
     }
 
@@ -942,6 +946,7 @@ private struct ActionSlotEditor: View {
         case .discord: DiscordEditor(model: model, longPress: longPress, mode: mode, onSwitch: onSwitch)
         case .obs: OBSEditor(model: model, longPress: longPress)
         case .folder: FolderTargetEditor(model: model, longPress: longPress)
+        case .local(let kind): LocalActionEditor(model: model, kind: kind, longPress: longPress).id(kind)
         case .unassigned, .standard, .previousPage, .nextPage: EmptyView()
         }
     }
@@ -985,7 +990,7 @@ private struct ActionSlotEditor: View {
             pending = nil
             draft.bind(.nextPage, longPress: longPress)
             draft.suggest(title: "다음", symbol: "chevron.right")
-        case .ha, .discord, .obs, .folder:
+        case .ha, .discord, .obs, .folder, .local:
             pending = service
             return
         }

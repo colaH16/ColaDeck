@@ -138,7 +138,11 @@ struct DeviceScreen {
 
 @MainActor
 final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
-    @Published private(set) var status = "USB 연결 안 됨"
+    @Published private var line = StatusLine("USB 연결 안 됨")
+    private(set) var status: String {
+        get { line.text }
+        set { line.text = newValue }
+    }
     @Published private(set) var isConnected = false
     @Published private(set) var stopping = false
     /// The last brightness change failed. Outlives the connection, because the final restore can fail, too.
@@ -150,6 +154,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     let discord = DiscordClient()
     let obs = OBSClient()
     private let launcher = ServiceLauncher()
+    private let local = LocalDispatch()
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
     /// The latest question to the worker and what to do once it confirms the hold.
@@ -583,6 +588,20 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             guard !launcher.consume(action, screen: screen.session) else { return }
             discord.run(binding, key: press.key, visible: press.entry.visible, screen: screen.session,
                         pressed: press.started, time: time)
+        case .local(let action):
+            let request = UUID()
+            let outcome = local.run(action, screen: screen.session) { [weak self] in
+                self?.line.fail(request, with: action.failureNotice)
+            }
+            switch outcome {
+            case .sent:
+                line.show("\(action.label) 요청함", for: request)
+                feedback.mark(.stopRequested, key: press.key, started: press.started)
+            case .failed:
+                status = action.failureNotice
+                feedback.mark(.cancelled, key: press.key, started: press.started)
+            case .ignored: break
+            }
         }
     }
 
@@ -642,6 +661,12 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             }
             let state = home.label(preset.item.entityID, server: preset.serverID, preset: true)
             return Face(tile: tile, state: state.isEmpty ? nil : state)
+        case .local?:
+            if locked {
+                tile.symbol = "lock.fill"
+                tile.colorIndex = 0
+            }
+            return Face(tile: tile)
         case .folder?, .previousPage?, .nextPage?, nil:
             if screen.isFolderBlocked(index, board: board) {
                 tile.symbol = "lock.fill"

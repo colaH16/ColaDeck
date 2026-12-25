@@ -28,6 +28,8 @@ public enum KeyAction: Codable, Equatable, Sendable {
     case preset(ClimatePreset)
     case previousPage
     case nextPage
+    /// Opens something on this Mac or sends a media key. Never runs while locked.
+    case local(LocalAction)
 }
 
 /// An entry inside a larger file has a field this version does not know.

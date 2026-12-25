@@ -64,6 +64,7 @@ struct TileDraft: Equatable, Sendable {
         let titleLength = trimmedTitle.count
         guard titleLength >= 1, titleLength <= DeckSpec.maxTitleLength else { return false }
         guard colorIndex >= 0, colorIndex < DeckSpec.colorCount else { return false }
+        guard hasValidLocalActions else { return false }
         return !symbol.isEmpty && symbol.count <= DeckSpec.maxSymbolLength
     }
 

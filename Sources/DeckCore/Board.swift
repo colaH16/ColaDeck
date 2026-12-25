@@ -468,6 +468,9 @@ public struct Board: Codable, Equatable, Sendable {
                 guard !binding.muteWhileLocked || binding.permits(locked: true, visible: entry.visible),
                       !binding.action.temporary || entry.longAction == nil
                 else { throw BoardError.invalidStructure }
+            case .local(let action)?:
+                // Syntax only: a target that is missing right now must not block the whole board.
+                guard action.isValid else { throw BoardError.invalidStructure }
             default:
                 break
             }
