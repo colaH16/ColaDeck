@@ -361,6 +361,17 @@ private func climate(_ temperature: Double?, id: String = "climate.a", humidity:
         }
     }
 
+    @Test func aClimateUnitWithoutCurrentTemperatureDoesNotOfferAReading() throws {
+        let rig = try Rig { [climate(nil, unit: "°C", at: $0)] }
+        let display = KeyDisplay(kind: .temperature, serverID: rig.credentials.id, entityID: "")
+        #expect(rig.home.entities.compactMap { display.reading($0) }.isEmpty)
+        #expect(try refreshesPicker(rig) { climate(0, unit: "°C", at: $0) })
+        #expect(rig.home.entities.compactMap { display.reading($0) }.count == 1)
+        #expect(try !refreshesPicker(rig) { climate(21, unit: "°C", at: $0) })
+        #expect(try refreshesPicker(rig) { climate(nil, unit: "°C", at: $0) })
+        #expect(rig.home.entities.compactMap { display.reading($0) }.isEmpty)
+    }
+
     @Test func unitAndDeviceClassRefreshThePicker() throws {
         func sensor(_ state: String, _ unit: String?, _ deviceClass: String?, _ date: Date) -> HAEntity {
             HAEntity(id: "sensor.a", name: "Sensor", state: state, updated: date, unit: unit, deviceClass: deviceClass)

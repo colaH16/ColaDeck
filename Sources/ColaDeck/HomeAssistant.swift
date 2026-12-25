@@ -202,6 +202,7 @@ final class HomeAssistant: ObservableObject {
             if old.name != row.name || old.unit != row.unit || old.deviceClass != row.deviceClass
                 || old.temperatureUnit != row.temperatureUnit
                 || old.serverTemperatureUnit != row.serverTemperatureUnit
+                || (old.currentTemperature == nil) != (row.currentTemperature == nil)
                 || (old.currentHumidity == nil) != (row.currentHumidity == nil) { catalogRevision &+= 1 }
             if old.hasSameContent(as: row) { return }
         } else {

@@ -36,7 +36,8 @@ extension KeyDisplay {
         case .sensor, .filterHours, .filterAlert: attributes = [nil]
         }
         for attribute in attributes {
-            // Many climates never report a humidity. Without this, all of them would be offered.
+            // A climate can declare units even when it supplies no current reading.
+            if attribute == "current_temperature", entity.currentTemperature == nil { continue }
             if attribute == "current_humidity", entity.currentHumidity == nil { continue }
             var candidate = self
             candidate.entityID = entity.id
