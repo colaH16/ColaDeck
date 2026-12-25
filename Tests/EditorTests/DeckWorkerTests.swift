@@ -40,8 +40,15 @@ private final class EventLog: @unchecked Sendable {
             switch event {
             case let .input(_, _, _, _, physical, _, _): return "\(physical.sorted())"
             case let .holding(hold): return "holding \(hold.key)"
-            case .session, .ended: return nil
+            case .session, .physical, .ended: return nil
             }
+        }
+    }
+    /// Reports that were not input.
+    var ignored: [Set<Int>] {
+        lock.withLock { events }.compactMap {
+            guard case let .physical(keys, _) = $0 else { return nil }
+            return keys
         }
     }
     var generations: [UInt64] {
@@ -287,6 +294,114 @@ extension DeckWorkerTests {
     }
 }
 
+// The pressed key itself carries feedback, tied to one physical press.
+extension DeckWorkerTests {
+    func testOnlyTheOverlayOfTheSamePressReplacesAHeldKey() throws {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        let base = frame(1, 1)
+        var started: TimeInterval = 0
+        worker.present(base)
+        XCTAssertNil(run(worker, device, steps: 7) { step in
+            var overlay = base
+            switch step {
+            case 1:
+                started = HIDReport.now
+                device.press([0], at: started)
+            case 2: // Left over from an earlier press of the same key.
+                overlay.pressed = [0: PressedOverlay(started: started - 1, image: self.image(42))]
+                worker.present(overlay)
+            case 3:
+                overlay.pressed = [0: PressedOverlay(started: started, image: self.image(43))]
+                overlay.feedback = [0: self.image(44)]
+                worker.present(overlay)
+            case 4: device.press([])
+            case 5: worker.present(base)
+            default: break
+            }
+        })
+        var expected = [wipe]
+        for byte: UInt8 in [1, 101, 43, 1] { expected += try imageWrites(key: 0, byte: byte) }
+        XCTAssertEqual(device.writes, expected + [reset])
+        XCTAssertEqual(log.inputs.map(\.down), [[0], []])
+    }
+
+    func testQuickTapStaysPressedUntilAFrameKnowsAboutIt() throws {
+        let device = FakeTransport(), worker = DeckWorker(notify: { _ in })
+        var base = frame(1, 1)
+        base.seen = 0
+        var started: TimeInterval = 0
+        worker.present(base)
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            var next = base
+            next.seen = started
+            switch step {
+            case 1: // Both reports arrive before anything can be painted.
+                started = HIDReport.now
+                device.press([0], at: started)
+                device.press([])
+            case 2:
+                next.pressed = [0: PressedOverlay(started: started, image: self.image(43))]
+                worker.present(next)
+            case 3: worker.present(next)
+            default: break
+            }
+        })
+        var expected = [wipe]
+        for byte: UInt8 in [1, 101, 43, 1] { expected += try imageWrites(key: 0, byte: byte) }
+        XCTAssertEqual(device.writes, expected + [reset])
+    }
+
+    func testLockedHiddenKeyStaysBlackUnderAnyOverlay() throws {
+        let device = FakeTransport(), log = EventLog()
+        device.console = .locked
+        let worker = DeckWorker(notify: log.append)
+        var overlay = frame(1, 1)
+        overlay.feedback = [1: image(42)]
+        overlay.pressed = [1: PressedOverlay(started: 1, image: image(43))]
+        worker.present(overlay)
+        XCTAssertNil(run(worker, device) { step in if step == 1 { device.press([1]) } })
+        XCTAssertEqual(device.writes, try [wipe] + imageWrites(key: 0, byte: 1) + [reset])
+        XCTAssertTrue(log.inputs.allSatisfy(\.down.isEmpty))
+    }
+
+    func testReleaseDuringATransitionIsReportedWithoutBecomingInput() {
+        for locks in [false, true] {
+            let device = FakeTransport(), log = EventLog()
+            let worker = DeckWorker(notify: log.append)
+            worker.present(frame(1, 1))
+            XCTAssertNil(run(worker, device, steps: 5) { step in
+                if step == 1 { device.press([0]) }
+                if step == 2 {
+                    if locks { device.console = .locked } else { worker.present(self.frame(1, 2, byte: 2)) }
+                    device.press([])
+                }
+            })
+            XCTAssertEqual(log.inputs.map(\.down), [[0]], "locks: \(locks)")
+            XCTAssertEqual(log.ignored, [[]], "locks: \(locks)")
+        }
+    }
+
+    func testOverlaySurvivesANewRevisionWhileHeld() throws {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            if step == 1 { device.press([0]) }
+            if step == 2 {
+                var next = self.frame(1, 2, byte: 2)
+                next.pressed = [0: PressedOverlay(started: 1, image: self.image(43))]
+                worker.present(next)
+            }
+            if step == 3 { worker.present(self.frame(1, 2, byte: 2)) }
+        })
+        var expected = [wipe]
+        for byte: UInt8 in [1, 101, 43, 2] { expected += try imageWrites(key: 0, byte: byte) }
+        XCTAssertEqual(device.writes, expected + [reset])
+        XCTAssertEqual(log.inputs.map(\.down), [[0]])
+    }
+}
+
 // A held key may act only after every waiting report has been read.
 extension DeckWorkerTests {
     /// Presses key 0, asks about it after `change`, and gives the worker two more ticks.
@@ -357,6 +472,109 @@ extension DeckWorkerTests {
             XCTAssertEqual(order.first, "[0]", name)
             XCTAssertFalse(order.contains { $0.hasPrefix("holding") }, name)
         }
+    }
+}
+
+// AC-024: decorations never hold up input, but a new layout still does.
+extension DeckWorkerTests {
+    /// Keys 0 and 14 with faces that depend on `byte`, and decorations on the empty slots 1 to 8.
+    private func decorated(_ revision: UInt64, byte: UInt8 = 1, feedback: Bool = true) -> DeckFrame {
+        var keys = [KeyBitmaps?](repeating: nil, count: 15)
+        keys[0] = KeyBitmaps(up: image(byte), down: image(byte + 100))
+        keys[14] = KeyBitmaps(up: image(byte + 10), down: image(byte + 110))
+        var frame = DeckFrame(generation: 1, revision: revision, keys: keys)
+        if feedback { for key in 1...8 { frame.feedback[key] = image(UInt8(40 + key)) } }
+        return frame
+    }
+
+    /// The slot of each completed image, in order.
+    private func slots(_ device: FakeTransport) -> [Int] {
+        device.writes.filter { !$0.feature && $0.bytes[3] == 1 }.map { Int($0.bytes[2]) }
+    }
+
+    /// `onImage` gets the number of completed images. The keys it returns are reported at that moment,
+    /// but only `poll` delivers them, like a report waiting in the run loop.
+    private func paint(_ worker: DeckWorker, _ device: FakeTransport,
+                       onImage: @escaping (Int) -> Set<Int>?, onPump: (Int) -> Void) {
+        var waiting = [(keys: Set<Int>, time: TimeInterval)]()
+        var images = 0, step = 0
+        device.afterWrite = { write in
+            guard !write.feature, write.bytes[3] == 1 else { return }
+            images += 1
+            if let keys = onImage(images) { waiting.append((keys, HIDReport.now)) }
+        }
+        XCTAssertNil(worker.run(device, session: { device.console }, poll: {
+            for report in waiting { device.press(report.keys, at: report.time) }
+            waiting.removeAll()
+        }, pump: {
+            step += 1
+            if step >= 4 { worker.stop() } else { onPump(step) }
+        }))
+        XCTAssertTrue(waiting.isEmpty)
+    }
+
+    func testPressDuringDecorationsOfANewRevisionIsInput() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(decorated(1, feedback: false))
+        var beforeWaiting = [Int]()
+        paint(worker, device, onImage: { $0 == 5 ? [14] : nil }, onPump: { step in
+            if step == 1 { worker.present(self.decorated(2, byte: 2)) }
+            if step == 2 { beforeWaiting = self.slots(device) }
+        })
+        // Changed faces, one decoration, the new press, then the rest without a single wait.
+        XCTAssertEqual(beforeWaiting, [0, 14, 0, 14, 1, 14, 2, 3, 4, 5, 6, 7, 8])
+        XCTAssertEqual(slots(device), beforeWaiting)
+        XCTAssertEqual(log.inputs, [Input(generation: 1, revision: 2, down: [14], highlighted: [14])])
+        XCTAssertTrue(log.ignored.isEmpty)
+        // No brightness or other feature report.
+        XCTAssertEqual(device.writes.filter(\.feature), [wipe, reset])
+    }
+
+    func testReleaseIsReportedBeforeTheRemainingDecorations() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(decorated(1, feedback: false))
+        var orderAfterRelease = [String]()
+        paint(worker, device, onImage: { count in
+            if count == 7 { orderAfterRelease = log.order }
+            return count == 6 ? [] : nil
+        }, onPump: { step in
+            if step == 1 { device.press([0]) }
+            if step == 2 { worker.present(self.decorated(1)) }
+        })
+        XCTAssertEqual(orderAfterRelease, ["[0]", "[]"])
+        XCTAssertEqual(slots(device), [0, 14, 0, 1, 2, 3, 0, 4, 5, 6, 7, 8])
+        XCTAssertTrue(log.ignored.isEmpty)
+    }
+
+    func testPressBeforeEveryChangedFaceIsPaintedIsNotInput() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(decorated(1, feedback: false))
+        paint(worker, device, onImage: { $0 == 3 ? [14] : nil }, onPump: { step in
+            guard step == 1 else { return }
+            var next = self.decorated(2, byte: 2)
+            next.feedback[14] = self.image(60) // A decorated key with a new face is still a new face.
+            worker.present(next)
+        })
+        XCTAssertEqual(slots(device), [0, 14, 0, 14, 1, 2, 3, 4, 5, 6, 7, 8])
+        XCTAssertTrue(log.inputs.isEmpty)
+        XCTAssertEqual(log.ignored, [[14]])
+    }
+
+    func testClearedFeedbackStopsTheRemainingDecorations() throws {
+        let device = FakeTransport(), worker = DeckWorker(notify: { _ in })
+        worker.present(decorated(1, feedback: false))
+        paint(worker, device, onImage: { count in
+            if count == 5 { worker.present(self.decorated(1, feedback: false)) }
+            return nil
+        }, onPump: { step in
+            if step == 1 { worker.present(self.decorated(1)) }
+        })
+        XCTAssertEqual(slots(device), [0, 14, 1, 2, 3])
+        let black = try (1...3).map { Write(bytes: try XCTUnwrap(MK2Codec.fill(key: $0)), feature: true) }
+        XCTAssertEqual(device.writes.filter(\.feature), [wipe] + black + [reset])
     }
 }
 

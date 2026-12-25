@@ -88,6 +88,8 @@ final class HomeAssistant: ObservableObject {
             guard let message else { self.retry(); return }
             self.receive(message)
         }
+        // The generation changed, so a press held since the retry wait must lose its feedback now.
+        onDisplayChange?()
     }
 
     private func invalidate() {

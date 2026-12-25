@@ -169,6 +169,22 @@ private func isValid(_ binding: HABinding, visible: Bool = true) -> Bool {
         let wrongServer = rig.press(rig.binding())
         #expect(!wrongServer && fresh.calls.isEmpty)
     }
+    @Test func retryReportsNewGenerationBeforeLogin() throws {
+        let rig = try Rig(), old = try rig.open()
+        rig.handshake(old, [entity("fan.desk", "off")])
+        old.emit(nil)
+        let waiting = rig.home.generation
+        var heard: [UInt64] = []
+        rig.home.onDisplayChange = { [weak home = rig.home] in
+            if let home { heard.append(home.generation) }
+        }
+        rig.world.time += 1
+        rig.home.tick()
+        let fresh = try #require(rig.world.sockets.last)
+        #expect(fresh !== old && fresh.sent.isEmpty && !rig.home.ready)
+        #expect(rig.home.generation != waiting)
+        #expect(heard == [rig.home.generation])
+    }
     @Test func presetRequiresOwnPermissionAndTargetsExactly() throws {
         let rig = try Rig(), socket = try rig.open()
         rig.handshake(socket, [entity("climate.room", "off"), entity("scene.movie", "unknown")])

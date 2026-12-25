@@ -155,9 +155,21 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private struct Face: Hashable {
         var tile: Tile
         var state: String? = nil
+        /// No neighbor may show feedback, so the key has to carry it alone.
+        var isolated = false
     }
-    private var feedback: NeighborFeedback?
-    private var feedbackTimer: Task<Void, Never>?
+    private struct Overlay: Hashable {
+        let face: Face?
+        let phase: NeighborFeedback.Phase
+        let pressed: Bool
+    }
+    private let feedback = FeedbackLifecycle()
+    private var overlays: [Overlay: Data] = [:]
+    /// The latest key-down handled here.
+    private var lastDown: TimeInterval = 0
+    /// While an event is handled, only the final frame is drawn.
+    private var batching = false
+    private var needsPresent = false
     private var baseFrame: DeckFrame?
     private var visibleTiles: [Face?] = []
     private var returnedToElgato = false
@@ -185,21 +197,30 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 self.status = "배치를 불러왔습니다. MK.2를 다시 연결하세요."
             }
         }
+        feedback.onChange = { [weak self] in self?.presentFrame() }
+        NotificationCenter.default.addObserver(self, selector: #selector(feedbackStrengthChanged),
+                                               name: FeedbackStrength.changed, object: nil)
         obs.onFeedback = { [weak self] value in
             // A held custom key owns the hint around it.
             guard let self, self.keys.press == nil else { return }
-            self.showFeedback(value)
+            self.feedback.followOBS(value)
+        }
+        obs.onRequestSent = { [weak self] key, started in
+            self?.feedback.mark(.stopRequested, key: key, started: started, service: .obs)
+        }
+        discord.onRequestSent = { [weak self] key, started in
+            self?.feedback.mark(.stopRequested, key: key, started: started, service: .discord)
         }
         obs.confirmHold = { [weak self] key, started, confirmed in
             self?.confirmHold(key, started: started, then: confirmed)
         }
-        obs.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
+        obs.onDisplayChange = { [weak self] in self?.serviceChanged() }
         if UserDefaults.standard.bool(forKey: "restoreOBSOnLaunch") { obs.restore() }
-        discord.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
+        discord.onDisplayChange = { [weak self] in self?.serviceChanged() }
         if UserDefaults.standard.bool(forKey: "restoreDiscordOnLaunch") {
             discord.restore()
         }
-        home.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
+        home.onDisplayChange = { [weak self] in self?.serviceChanged() }
         let center = NSWorkspace.shared.notificationCenter
         applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
             DispatchQueue.main.async { self?.checkOwnership() }
@@ -222,6 +243,22 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    private func serviceChanged() {
+        batch {
+            checkConnections()
+            render(onlyIfChanged: true)
+        }
+    }
+
+    /// Also called before a key-down is recorded, so that a change from before it cannot affect it.
+    private func checkConnections() {
+        // `ready` also drops while Home Assistant rereads its states on the same connection.
+        feedback.follow(.home, connection: home.generation)
+        // Discord and OBS always report a loss before they can connect again.
+        feedback.follow(.discord, connection: discord.voice == nil ? nil : 0)
+        feedback.follow(.obs, connection: obs.ready ? 0 : nil)
+    }
+
     private var officialAppRunning: Bool {
         NSWorkspace.shared.runningApplications.contains {
             $0.bundleIdentifier?.lowercased() == "com.elgato.streamdeck"
@@ -241,7 +278,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     @objc private func sleeping() {
         worker?.suspend(true)
-        showFeedback(nil)
+        feedback.clear()
         resetKeys()
         launcher.cancel()
         obs.sleep(true)
@@ -293,8 +330,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         obs.cancelInput()
         discord.cancelInput()
         resetKeys()
-        clearFeedback()
         baseFrame = nil
+        feedback.clear()
         pressed = []
         board = Board(first: [])
         screen.refresh(board)
@@ -331,6 +368,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             // New timing applies only to presses that start after this.
             self.board = layout
             self.screen.refresh(layout)
+            self.baseFrame = nil
+            self.feedback.clear()
             self.render()
         }
         activity = ProcessInfo.processInfo.beginActivity(
@@ -352,6 +391,10 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
         guard !stopping, editor.diagnostic == nil else { return }
+        batch { handle(event) }
+    }
+
+    private func handle(_ event: DeckEvent) {
         switch event {
         case .holding(let query):
             guard let check = holdCheck, check.query == query else { return }
@@ -363,12 +406,22 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             launcher.cancel()
             obs.cancelInput()
             discord.cancelInput()
+            feedback.clear()
             generation = id
             screen.transition(to: state, board: board)
             render()
+        case .physical(let physical, let time):
+            feedback.observe(physical, at: time)
         case .input(let id, let version, let down, let held, let physical, let wasClear, let time):
+            // A release counts for the decoration even if it belongs to an older frame.
+            feedback.observe(physical, at: time)
             guard id == generation, version == revision else { return }
             pressed = held
+            if !down.isEmpty {
+                lastDown = time
+                checkConnections()
+                feedback.press(down, at: time)
+            }
             guard HIDReport.now - time < 0.5 else {
                 let interrupted = keys.press != nil
                 resetKeys()
@@ -391,8 +444,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                               settings: board.timing)
                 }
                 discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time)
-                if screen.press(down, physical: physical, board: board) {
-                    render()
+                let depth = screen.path.count
+                if let key = down.first, screen.press(down, physical: physical, board: board) {
+                    showPage(openedBy: key, started: time, from: depth)
                     return
                 }
                 outputs = obs.targets(at: time)
@@ -459,17 +513,31 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func follow(_ outcome: HAKeys.Outcome, time: TimeInterval) {
-        switch outcome {
-        case .none: return
-        case .armed(let key): showFeedback(NeighborFeedback(key: key, phase: .warning))
-        case .cancelled(let key): showFeedback(NeighborFeedback(key: key, phase: .cancelled))
-        case .interrupted: showFeedback(nil)
-        case .run(let press, let longPress):
-            if press.entry.longAction != nil { showFeedback(nil) }
-            perform(press, longPress: longPress, time: time)
+        if case .none = outcome { return }
+        batch {
+            switch outcome {
+            case .none: break
+            case .armed(let key):
+                // The warning means the threshold was reached, not that the service is ready.
+                // Home Assistant may be resyncing on the same connection and be ready again by the release.
+                // A press that outlived its connection is refused by `feedback` itself.
+                let service = FeedbackService(keys.press?.action(longPress: true))
+                feedback.mark(.warning, key: key, started: keys.press?.started, service: service)
+            case .cancelled(let key): feedback.mark(.cancelled, key: key)
+            case .interrupted: feedback.disarm()
+            case .run(let press, let longPress):
+                feedback.disarm()
+                perform(press, longPress: longPress, time: time)
+            }
+            // Paint a frame that was put off to keep the key-up of this press.
+            if keys.press == nil && deferredRevision { render(onlyIfChanged: true) }
         }
-        // Paint a frame that was put off to keep the key-up of this press.
-        if keys.press == nil && deferredRevision { render(onlyIfChanged: true) }
+    }
+
+    /// Draws the new page. Of all feedback, only that of the press that led here stays.
+    private func showPage(openedBy key: Int, started: TimeInterval, from depth: Int) {
+        feedback.carry(key, started: started, as: screen.path.count > depth ? .folderOpened : .pressed)
+        render()
     }
 
     /// Carries out only the chosen action. The other one never launches or changes anything.
@@ -477,21 +545,24 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         guard !stopping, editor.diagnostic == nil, let action = press.action(longPress: longPress) else { return }
         switch action {
         case .folder, .previousPage, .nextPage:
+            let depth = screen.path.count
             guard screen.open(press.key, longPress: longPress, board: board) else { return }
-            render()
-            if case .folder = action {
-                showFeedback(NeighborFeedback(key: press.key, phase: .folderOpened))
-            }
+            showPage(openedBy: press.key, started: press.started, from: depth)
         case .ha(let binding):
-            guard press.generation == home.generation else { return }
-            home.invoke(binding, visible: press.entry.visible, preset: nil, session: screen.session)
+            guard press.generation == home.generation,
+                  home.invoke(binding, visible: press.entry.visible, preset: nil, session: screen.session)
+            else { return }
+            feedback.mark(.stopRequested, key: press.key, started: press.started, service: .home)
         case .preset:
             guard press.generation == home.generation,
-                  let route = screen.presetBinding(at: press.key, board: board) else { return }
-            home.invoke(route.binding, visible: route.visible, preset: 0, session: screen.session)
+                  let route = screen.presetBinding(at: press.key, board: board),
+                  home.invoke(route.binding, visible: route.visible, preset: 0, session: screen.session)
+            else { return }
+            feedback.mark(.stopRequested, key: press.key, started: press.started, service: .home)
         case .obs(let output):
             if let target = press.outputs[output] {
-                obs.runShort(output, expecting: target)
+                // The client reports the request once it is really sent.
+                _ = obs.runShort(output, expecting: target, key: press.key, started: press.started)
             } else {
                 _ = launcher.consume(action, screen: screen.session)
             }
@@ -503,9 +574,35 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func displayTiles() -> [Face?] {
-        screen.entries.enumerated().map { index, entry in
+        var faces = screen.entries.enumerated().map { index, entry in
             entry.map { face($0, at: index) }
         }
+        let visible = Set(faces.indices.filter { faces[$0] != nil })
+        for index in visible {
+            faces[index]?.isolated = NeighborFeedback(key: index, phase: .pressed)
+                .positions(session: screen.session, visible: visible).isEmpty
+        }
+        return faces
+    }
+
+    private func bitmaps(_ tiles: [Face?]) -> [KeyBitmaps?] {
+        let strength = FeedbackStrength.current
+        var next: [Face: KeyBitmaps] = [:]
+        let result: [KeyBitmaps?] = tiles.map { tile in
+            guard let tile else { return nil }
+            if let cached = images[tile] ?? next[tile] {
+                next[tile] = cached
+                return cached
+            }
+            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state),
+                  let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.state, feedback: .pressed,
+                                              strength: strength, isolated: tile.isolated) else { return nil }
+            let pair = KeyBitmaps(up: up, down: down)
+            next[tile] = pair
+            return pair
+        }
+        images = next
+        return result
     }
 
     /// Shows the state of the tap action, or of the long one on a key without a tap.
@@ -543,7 +640,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func render(onlyIfChanged: Bool = false) {
         guard worker != nil, generation != 0, !stopping, editor.diagnostic == nil else { return }
-        if !onlyIfChanged { clearFeedback(); baseFrame = nil }
+        if !onlyIfChanged { baseFrame = nil }
         let tiles = displayTiles()
         let holding = discord.hasPress || obs.hasPress || keys.press != nil
         let flush = deferredRevision && !holding
@@ -562,21 +659,10 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             holdTimer?.cancel()
             pressed = []
             revision &+= 1
+            // The cancelled press can no longer run its long action.
+            feedback.disarm()
         }
-        var next: [Face: KeyBitmaps] = [:]
-        let keys: [KeyBitmaps?] = tiles.map { tile in
-            guard let tile else { return nil }
-            if let cached = images[tile] ?? next[tile] {
-                next[tile] = cached
-                return cached
-            }
-            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state),
-                  let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.state) else { return nil }
-            let pair = KeyBitmaps(up: up, down: down)
-            next[tile] = pair
-            return pair
-        }
-        images = next
+        let keys = bitmaps(tiles)
         baseFrame = DeckFrame(generation: generation, revision: revision, keys: keys)
         presentFrame()
         guard let page = screen.page else {
@@ -594,41 +680,68 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     // Keep feedback out of render(): changing a decoration must not replace
     // the input revision, reset key gates, or cancel an in-flight service action.
     private func presentFrame() {
+        guard !batching else {
+            needsPresent = true
+            return
+        }
         guard let worker, var frame = baseFrame, !stopping,
               frame.generation == generation, frame.revision == revision, visibleTiles.count == 15 else { return }
-        if let feedback {
-            let visible = Set(frame.keys.indices.filter { frame.keys[$0] != nil })
-            for index in feedback.positions(session: screen.session, visible: visible) {
-                let face = visibleTiles[index]
-                frame.feedback[index] = KeyRenderer.jpeg(face?.tile, pressed: false, state: face?.state,
-                                                         feedback: feedback.phase)
+        let visible = Set(frame.keys.indices.filter { frame.keys[$0] != nil })
+        let presses = feedback.state.presses
+        let mains = Set(presses.map(\.key))
+        for press in presses {
+            if press.neighbors {
+                let cue = NeighborFeedback(key: press.key, phase: press.phase)
+                for index in cue.positions(session: screen.session, visible: visible) where !mains.contains(index) {
+                    frame.feedback[index] = overlay(at: index, phase: press.phase, pressed: false)
+                }
+            }
+            // A hidden key on the lock screen stays black even while it is held.
+            guard screen.session == .unlocked || visible.contains(press.key) else { continue }
+            let neutral = press.phase == .pressed ? frame.keys[press.key]?.down : nil
+            if let image = neutral ?? overlay(at: press.key, phase: press.phase, pressed: true) {
+                frame.pressed[press.key] = PressedOverlay(started: press.started, image: image)
             }
         }
+        frame.seen = lastDown
         worker.present(frame)
     }
 
-    private func clearFeedback() {
-        feedbackTimer?.cancel()
-        feedbackTimer = nil
-        feedback = nil
+    private func overlay(at index: Int, phase: NeighborFeedback.Phase, pressed: Bool) -> Data? {
+        let face = visibleTiles[index]
+        let key = Overlay(face: face, phase: phase, pressed: pressed)
+        if let cached = overlays[key] { return cached }
+        if overlays.count >= 128 { overlays.removeAll() }
+        let image = KeyRenderer.jpeg(face?.tile, pressed: pressed, state: face?.state, feedback: phase,
+                                     strength: FeedbackStrength.current, isolated: pressed && face?.isolated == true)
+        overlays[key] = image
+        return image
     }
 
-    private func showFeedback(_ value: NeighborFeedback?) {
-        guard feedback != value else { return }
-        clearFeedback()
-        feedback = value
+    private func batch(_ body: () -> Void) {
+        guard !batching else { return body() }
+        batching = true
+        body()
+        batching = false
+        guard needsPresent else { return }
+        needsPresent = false
         presentFrame()
-        guard let value, value.phase != .warning else { return }
-        feedbackTimer = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
-            guard let self, !Task.isCancelled, self.feedback == value else { return }
-            self.showFeedback(nil)
-        }
+    }
+
+    /// Redraws the same frame, so held keys and running actions are not affected.
+    @objc private func feedbackStrengthChanged() {
+        images.removeAll()
+        overlays.removeAll()
+        guard let frame = baseFrame else { return }
+        baseFrame = DeckFrame(generation: frame.generation, revision: frame.revision, keys: bitmaps(visibleTiles))
+        presentFrame()
     }
 
     private func finish() {
-        clearFeedback()
         baseFrame = nil
+        feedback.clear()
+        overlays.removeAll()
+        lastDown = 0
         launcher.cancel()
         obs.cancelInput()
         discord.cancelInput()

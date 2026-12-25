@@ -382,6 +382,44 @@ extension OBSHoldTests {
         #expect(host.wire.controls.isEmpty)
     }
 
+    // AC-024. The label expires on its own; the overlay around the held key is left alone.
+    @Test func expiredLabelDoesNotClearTheCancelledFeedback() async throws {
+        #expect(OBSClient.hintDuration <= 0.45)
+        let host = HoldHost()
+        host.wire.recording = false
+        try await host.connect()
+        defer { host.client.disconnect() }
+        var events: [NeighborFeedback?] = []
+        host.client.onFeedback = { events.append($0) }
+        try await host.press()
+        host.time.now += 0.71
+        try await host.waitUntil { host.time.pauses.last == OBSClient.hintDuration }
+        host.time.now += OBSClient.hintDuration + 0.01
+        try await host.waitUntil { self.hint(host) != "취소" }
+        host.time.now += 1
+        host.release()
+        try await host.settle()
+        let cancelled: NeighborFeedback? = NeighborFeedback(key: 0, phase: .cancelled)
+        #expect(events == [cancelled])
+        #expect(host.wire.controls.isEmpty)
+    }
+
+    @Test func heldStopReportsTheOriginalKeyDown() async throws {
+        let host = HoldHost()
+        try await host.connect()
+        defer { host.client.disconnect() }
+        var keys: [Int] = [], times: [TimeInterval] = []
+        host.client.onRequestSent = { keys.append($0); times.append($1) }
+        try await host.press()
+        let started = host.time.now
+        host.time.now += 0.72
+        try await host.waitUntil { host.client.state.recording == .idle && !host.client.state.recordBusy }
+        host.release()
+        try await host.settle()
+        #expect(keys == [0] && times == [started])
+        #expect(host.wire.controls == [.stopRecord])
+    }
+
     @Test func warningOfAHeldKeyDoesNotExpire() async throws {
         let host = HoldHost()
         host.settings = LongPressSettings(recognition: 20, cancellation: 300)

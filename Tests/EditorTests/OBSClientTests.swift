@@ -589,6 +589,143 @@ struct OBSClientTests {
         #expect(!client.state.recordBusy && !client.state.bufferBusy && host.first.controls.isEmpty)
     }
 
+    // MARK: Request feedback
+
+    private struct Sent: Equatable {
+        let key: Int
+        let started: TimeInterval
+    }
+
+    @Test(arguments: [0, 1], [false, true])
+    func sentCommandReportsItsKeyDown(key: Int, active: Bool) async throws {
+        try await checkReport(key: key, active: active, held: 0.1)
+        try await checkReport(key: key, active: active, held: 1.6)
+    }
+
+    private func checkReport(key: Int, active: Bool, held: TimeInterval) async throws {
+        let host = ClientTestHost()
+        host.first.recording = active
+        host.first.buffer = active
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        var sent: [Sent] = []
+        client.onRequestSent = { sent.append(Sent(key: $0, started: $1)) }
+        host.first.deferredStatus = key == 0 ? .recordStatus : .bufferStatus
+        let start = HIDReport.now
+        input(client, key: key, time: start)
+        input(client, time: start + held)
+        guard active || held < 1.5 else {
+            // A long press on an idle output has no command.
+            try await Task.sleep(for: .milliseconds(40))
+            #expect(sent.isEmpty && host.first.controls.isEmpty)
+            return
+        }
+        try await waitUntil { host.first.deferredResponse != nil }
+        #expect(sent.isEmpty && host.first.controls.isEmpty)
+        let reply = try #require(host.first.deferredResponse)
+        host.first.emit(reply)
+        try await waitUntil { !sent.isEmpty && !client.state.recordBusy && !client.state.bufferBusy }
+        let expected: OBSRequest
+        if !active { expected = key == 0 ? .startRecord : .startBuffer }
+        else if held < 1.5 { expected = key == 0 ? .split : .saveReplay }
+        else { expected = key == 0 ? .stopRecord : .stopBuffer }
+        #expect(host.first.controls == [expected])
+        #expect(sent == [Sent(key: key, started: start)])
+    }
+
+    @Test func lateCommandKeepsItsOwnPress() async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        var sent: [Sent] = []
+        client.onRequestSent = { sent.append(Sent(key: $0, started: $1)) }
+        host.first.deferredStatus = .bufferStatus
+        let start = HIDReport.now
+        input(client, key: 1, time: start)
+        input(client, time: start + 0.1)
+        try await waitUntil { host.first.deferredResponse != nil }
+        let reply = try #require(host.first.deferredResponse)
+        input(client, key: 0, time: start + 0.2)
+        input(client, time: start + 0.3)
+        let second = Sent(key: 0, started: start + 0.2)
+        try await waitUntil { !sent.isEmpty }
+        #expect(sent == [second])
+        host.first.emit(reply)
+        try await waitUntil { sent.count == 2 && !client.state.bufferBusy }
+        #expect(sent == [second, Sent(key: 1, started: start)])
+        #expect(host.first.controls == [.split, .saveReplay])
+    }
+
+    enum Unsent: CaseIterable, Sendable { case cancelled, changed, locked, disconnected, sendFailure }
+
+    @Test(arguments: Unsent.allCases)
+    func commandThatWasNotSentIsNotReported(_ reason: Unsent) async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        var sent: [Sent] = []
+        client.onRequestSent = { sent.append(Sent(key: $0, started: $1)) }
+        host.first.deferredStatus = .bufferStatus
+        let start = HIDReport.now
+        input(client, key: 1, time: start)
+        input(client, time: start + 1.6)
+        try await waitUntil { host.first.deferredResponse != nil }
+        let reply = try #require(host.first.deferredResponse)
+        switch reason {
+        case .cancelled: client.cancelInput()
+        case .changed:
+            host.first.buffer = false
+            host.first.emit(.buffer(false))
+            try await waitUntil { client.state.buffer == false }
+        case .locked: host.session = .locked
+        case .disconnected: client.disconnect()
+        case .sendFailure: host.first.failStopSend = true
+        }
+        host.first.emit(reply)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(sent.isEmpty && host.first.controls.isEmpty && host.second.controls.isEmpty)
+    }
+
+    @Test func customShortCommandReportsOnlyItsOwnPress() async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        var sent: [Sent] = []
+        client.onRequestSent = { sent.append(Sent(key: $0, started: $1)) }
+        let pressed = HIDReport.now
+        let targets = client.targets(at: pressed)
+        let target = try #require(targets.record)
+
+        // A cancelled press must not lend its key to a later command without one.
+        host.first.deferredStatus = .recordStatus
+        let first = client.runShort(.record, expecting: target, key: 4, started: pressed)
+        #expect(first)
+        try await waitUntil { host.first.deferredResponse != nil }
+        let reply = try #require(host.first.deferredResponse)
+        client.cancelInput()
+        host.first.deferredStatus = nil
+        host.first.emit(reply)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(sent.isEmpty && host.first.controls.isEmpty)
+        let second = client.runShort(.record, expecting: target)
+        #expect(second)
+        try await waitUntil { host.first.controls == [.split] && !client.state.recordBusy }
+        #expect(sent.isEmpty)
+
+        let third = client.runShort(.record, expecting: target, key: 4, started: pressed)
+        #expect(third)
+        try await waitUntil { host.first.controls.count == 2 && !client.state.recordBusy }
+        #expect(sent == [Sent(key: 4, started: pressed)])
+    }
+
     enum HoldEnd: CaseIterable, Sendable { case timeout, cancelled, externalChange }
 
     @Test(arguments: [OBSAction.record, .buffer], HoldEnd.allCases)

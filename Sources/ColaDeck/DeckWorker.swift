@@ -6,11 +6,23 @@ struct KeyBitmaps: Equatable, Sendable {
     let down: Data
 }
 
+/// The image of a pressed key, valid only for the press that went down at `started`.
+struct PressedOverlay: Equatable, Sendable {
+    let started: TimeInterval
+    let image: Data
+}
+
 struct DeckFrame: Sendable {
     let generation: UInt64
     let revision: UInt64
     let keys: [KeyBitmaps?]
+    /// Decorations around a pressed key. Any real press outranks them.
     var feedback: [Int: Data] = [:]
+    /// Pressed keys, including those released a moment ago.
+    var pressed: [Int: PressedOverlay] = [:]
+    /// The latest key-down this frame knows about. A newer one keeps its pressed image after the
+    /// key-up until a frame catches up, so a quick tap does not blink.
+    var seen: TimeInterval = .infinity
 }
 
 /// Asks whether the press reported at `started` is still down, alone, on the same layout.
@@ -26,6 +38,8 @@ enum DeckEvent: Sendable {
     case holding(HoldQuery)
     case session(ConsoleSession, UInt64)
     case input(UInt64, UInt64, Set<Int>, Set<Int>, physical: Set<Int>, wasClear: Bool, TimeInterval)
+    /// All keys down in a report that is not input, for example during a repaint. For feedback only.
+    case physical(Set<Int>, TimeInterval)
     case ended(USBError?)
 }
 
@@ -64,6 +78,11 @@ final class DeckWorker: @unchecked Sendable {
                     if CFRunLoopRunInMode(.defaultMode, 0.005, true) != .handledSource { return true }
                 }
                 return false
+            }, poll: {
+                // Together with `drain` this stays below the 32 reports the transport can hold.
+                for _ in 0..<8 {
+                    if CFRunLoopRunInMode(.defaultMode, 0, true) != .handledSource { return }
+                }
             }, pump: {
                 CFRunLoopRunInMode(.defaultMode, 0.04, true)
             })
@@ -74,13 +93,15 @@ final class DeckWorker: @unchecked Sendable {
 
     // Tests supply a synthetic transport, console and deterministic run loop.
     // `drain` delivers all waiting reports and returns false if there may be more.
+    // `poll` delivers reports that are already there, without waiting. It replaces `pump` while
+    // images are left to paint.
     func run(_ device: DeckTransport, session: () -> ConsoleSession, drain: () -> Bool = { true },
-             pump: () -> Void) -> USBError? {
+             poll: () -> Void = {}, pump: () -> Void) -> USBError? {
         do { try device.open() }
         catch { return error as? USBError ?? .connection }
         var failure: USBError?
         do {
-            try drive(device, session: session, drain: drain, pump: pump)
+            try drive(device, session: session, drain: drain, poll: poll, pump: pump)
         } catch {
             failure = error as? USBError ?? .output
         }
@@ -102,24 +123,39 @@ final class DeckWorker: @unchecked Sendable {
         return request
     }
 
+    /// Each tick reads input, then paints. A new revision first paints every key whose own face changed.
+    /// Only then does it accept input, so no press can act on a layout that was not visible yet.
+    /// All other images are painted one per tick, pressed keys first, so a report waits for one image at most.
     private func drive(_ device: DeckTransport, session: () -> ConsoleSession, drain: () -> Bool,
-                       pump: () -> Void) throws {
+                       poll: () -> Void, pump: () -> Void) throws {
         var observed: ConsoleSession?
         var generation: UInt64 = 0
         var revision: UInt64?
         var gate = KeyGate()
         var accepted: (key: Int, time: TimeInterval)?
         var painted = [Data?](repeating: nil, count: 15)
+        /// The plain face behind each painted image, to tell a new layout from a decoration.
+        var faces = [Data?](repeating: nil, count: 15)
+        /// Images are left to paint, so the next tick must not wait.
+        var unfinished = false
         var paintedFeedback = [Int: Data]()
+        var paintedPressed = [Int: PressedOverlay]()
+        /// Key-downs accepted by the current frame.
+        var downs = [Int: TimeInterval]()
         var paintedAt: TimeInterval = 0
         var lastProbe: TimeInterval = -1
+
+        func ignore(_ keys: Set<Int>, _ time: TimeInterval) {
+            _ = gate.accept(keys, visible: [])
+            notify(.physical(keys, time))
+        }
 
         func console() -> ConsoleSession {
             lock.withLock { pending.suspended } ? .unknown : session()
         }
 
         func tick() throws {
-            defer { pump() }
+            defer { if unfinished { poll() } else { pump() } }
             let request = takeRequest()
             // A release from before the threshold may still wait in the run loop, for example after a paint.
             let hold = request.hold.flatMap { drain() ? $0 : nil }
@@ -131,8 +167,8 @@ final class DeckWorker: @unchecked Sendable {
             let frameChanged = observed != .unknown && request.frame?.generation == generation &&
                 request.frame?.revision != revision
             let feedbackChanged = observed != .unknown && request.frame?.generation == generation &&
-                request.frame?.feedback != paintedFeedback
-            guard !reports.isEmpty || hold != nil || feedbackChanged || now - lastProbe >= 0.2 || frameChanged ||
+                (request.frame?.feedback != paintedFeedback || request.frame?.pressed != paintedPressed)
+            guard unfinished || !reports.isEmpty || hold != nil || feedbackChanged || now - lastProbe >= 0.2 || frameChanged ||
                     (request.suspended && observed != .unknown) || observed == nil else { return }
             lastProbe = now
             let current = console()
@@ -143,32 +179,36 @@ final class DeckWorker: @unchecked Sendable {
                 revision = nil
                 try device.write(Self.feature(5), feature: true)
                 painted = Array(repeating: nil, count: 15)
+                faces = painted
                 notify(.session(current, generation))
             }
 
             guard current != .unknown, let frame = request.frame, frame.generation == generation,
                   frame.keys.count == 15 else {
-                for (keys, _) in reports { _ = gate.accept(keys, visible: []) }
+                for (keys, time) in reports { ignore(keys, time) }
                 gate.transition()
+                unfinished = false
                 return
             }
             let visible = Set(frame.keys.indices.filter { frame.keys[$0] != nil })
             let replacing = revision != frame.revision
             if replacing {
                 // Reports queued before the new layout was painted belong to the old page.
-                for (keys, _) in reports { _ = gate.accept(keys, visible: []) }
+                for (keys, time) in reports { ignore(keys, time) }
                 reports.removeAll()
                 gate.transition()
+                downs.removeAll()
             }
             for (keys, time) in reports {
                 // An old report delivered after the paint still belongs to the previous layout.
                 guard time > paintedAt, time <= HIDReport.now else {
-                    _ = gate.accept(keys, visible: [])
+                    ignore(keys, time)
                     gate.transition()
                     continue
                 }
                 let wasClear = gate.held.isEmpty
                 let down = gate.accept(keys, visible: visible)
+                for key in down { downs[key] = time }
                 if let key = down.first {
                     accepted = keys == [key] ? (key: key, time: time) : nil
                 } else if let key = accepted?.key, keys != [key] {
@@ -185,12 +225,25 @@ final class DeckWorker: @unchecked Sendable {
                 }
             }
 
-            for index in 0..<15 {
+            // Decorations never enter the input mask.
+            func target(_ index: Int) -> (image: Data?, pressed: Bool) {
                 let key = frame.keys[index]
-                // A real press takes precedence. Decorations never enter the input mask.
-                let decorated = current == .locked && key == nil ? nil : frame.feedback[index]
-                let image = gate.highlighted.contains(index) && key != nil ? key?.down : (decorated ?? key?.up)
-                guard painted[index] != image else { continue }
+                let overlay = frame.pressed[index]
+                if current == .locked && key == nil { return (nil, false) }
+                if let key, let down = downs[index], down > frame.seen, HIDReport.now - down < 0.5 {
+                    // The frame predates this press, so its overlays do too.
+                    return (key.down, true)
+                }
+                if gate.highlighted.contains(index), let key {
+                    if let overlay, overlay.started == downs[index] { return (overlay.image, true) }
+                    return (key.down, true)
+                }
+                if let overlay { return (overlay.image, true) }
+                return (frame.feedback[index] ?? key?.up, false)
+            }
+
+            /// Returns false if the frame or the console changed before the image was complete.
+            func paint(_ index: Int, _ image: Data?) throws -> Bool {
                 let packets: [[UInt8]]
                 if let image {
                     guard let chunks = MK2Codec.packets(key: index, jpeg: image) else { throw USBError.output }
@@ -201,20 +254,38 @@ final class DeckWorker: @unchecked Sendable {
                 }
                 for packet in packets {
                     let latest = lock.withLock { pending }
-                    guard !latest.stop else { return }
-                    guard latest.frame?.revision == frame.revision, console() == current else {
-                        lastProbe = -1
-                        return
+                    guard !latest.stop, latest.frame?.revision == frame.revision, console() == current else {
+                        return false
                     }
                     try device.write(packet, feature: image == nil)
                 }
                 painted[index] = image
+                faces[index] = frame.keys[index]?.up
+                return true
             }
-            paintedFeedback = frame.feedback
+
+            // Stays set if painting is interrupted, so the next tick starts over at once.
+            unfinished = true
+            let targets = (0..<15).map(target)
+            var stale = targets.indices.filter { painted[$0] != targets[$0].image }
             if replacing {
+                // A changed key gets its final image right away, even if that is a decoration.
+                for index in stale where faces[index] != frame.keys[index]?.up {
+                    guard try paint(index, targets[index].image) else { return }
+                }
+                stale.removeAll { painted[$0] == targets[$0].image }
                 paintedAt = HIDReport.now
                 revision = frame.revision
             }
+            func rank(_ index: Int) -> Int {
+                targets[index].pressed ? 0 : faces[index] != frame.keys[index]?.up ? 1 : 2
+            }
+            if let next = stale.min(by: { rank($0) < rank($1) }) {
+                guard try paint(next, targets[next].image) else { return }
+            }
+            paintedFeedback = frame.feedback
+            paintedPressed = frame.pressed
+            unfinished = stale.count > 1
         }
 
         while !lock.withLock({ pending.stop }) {

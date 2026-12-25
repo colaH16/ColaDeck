@@ -12,6 +12,18 @@ final class DiscordClient: ObservableObject {
     var needsShutdown: Bool { writing || keys.sent }
     var ready: Bool { voice != nil && !warning }
     var onDisplayChange: (() -> Void)?
+    /// Called at most once per press with its key and key-down time, after the first voice command
+    /// of that press was sent. Reads, releases and cleanup never call it. A refusal by Discord may follow.
+    var onRequestSent: ((Int, TimeInterval) -> Void)?
+
+    private struct Origin {
+        let key: Int
+        let started: TimeInterval
+    }
+    /// The current press, until its first command.
+    private var origin: Origin?
+    /// The press whose command is being sent right now.
+    private var sending: Origin?
     private var job: Task<Void, Never>?
     private var keys = DiscordKeys()
     private var checking = false
@@ -179,6 +191,8 @@ final class DiscordClient: ObservableObject {
     private func loseConnection() {
         if writing || (keys.sent && keys.press?.action.temporary == true) { warning = true }
         keys = DiscordKeys()
+        origin = nil
+        sending = nil
         writing = false
         checking = false
         voice = nil
@@ -196,6 +210,7 @@ final class DiscordClient: ObservableObject {
               let entry = entries[index], entry.kind == .regular, let binding = entry.discord,
               entry.longAction == nil, screen != .unknown, screen == session() else { return }
         keys.begin(binding, key: index, visible: entry.visible, session: screen, voice: voice, time: time)
+        origin = keys.busy ? Origin(key: index, started: time) : nil
     }
 
     /// Runs the chosen action of a key that also has a long press. Any voice change or
@@ -206,13 +221,34 @@ final class DiscordClient: ObservableObject {
         guard !keys.busy, !binding.action.temporary, !checking, !warning, !stopping, !sleeping,
               let voice, pressed > connectedAt, screen != .unknown, screen == session() else { return false }
         keys.begin(binding, key: key, visible: visible, session: screen, voice: voice, time: time)
+        // `time` limits how old the command may be. Feedback belongs to the key-down.
+        origin = keys.busy ? Origin(key: key, started: pressed) : nil
         return keys.busy
+    }
+
+    /// Call directly before a voice command. Only the first command of a press has an origin.
+    private func markSending() {
+        sending = origin
+        origin = nil
+    }
+
+    /// The RPC layer polls only after a command was written, and before it handles the reply.
+    private func reportSent() {
+        guard let sent = sending else { return }
+        sending = nil
+        // Drawing must not delay a push-to-talk release that is decided in this same turn.
+        Task { [weak self] in
+            guard let self, self.voice != nil else { return }
+            self.onRequestSent?(sent.key, sent.started)
+        }
     }
 
     private func control(_ rpc: DiscordRPC, until expiry: Date) async throws {
         defer { emergencyStop(rpc) }
         rpc.shouldReleasePTT = { [weak self] in
-            guard let self, self.pttDown else { return false }
+            guard let self else { return false }
+            self.reportSent()
+            guard self.pttDown else { return false }
             if self.sleeping || self.stopping || self.session() != .unlocked { self.keys.cancel() }
             return self.keys.finishing
         }
@@ -272,6 +308,8 @@ final class DiscordClient: ObservableObject {
         guard let press = keys.press else { return }
         do {
             if keys.sent {
+                // A press that needed no command must not be reported for its cleanup.
+                origin = nil
                 // Release first, before waiting for a settings read. Never repeat a down.
                 if pttDown {
                     try await rpc.pushToTalk(false)
@@ -312,6 +350,7 @@ final class DiscordClient: ObservableObject {
                 }
                 if mayOpen(press) {
                     pttDown = true
+                    markSending()
                     try await rpc.pushToTalk(true)
                     if current.mute && mayOpen(press) {
                         current = try await rpc.settings()
@@ -354,6 +393,7 @@ final class DiscordClient: ObservableObject {
     private func select(_ mode: String, from voice: DiscordVoice, rpc: DiscordRPC) async throws -> DiscordVoice {
         writing = true
         keys.expect(voice.changingMode(to: mode))
+        markSending()
         try await rpc.setMode(mode)
         let confirmed = try await rpc.settings()
         keys.observe(confirmed)
@@ -365,6 +405,7 @@ final class DiscordClient: ObservableObject {
     private func write(_ change: DiscordChange, from voice: DiscordVoice, rpc: DiscordRPC) async throws -> DiscordVoice {
         writing = true
         if case .mute(let mute) = change { keys.expect(voice.changingMute(to: mute)) }
+        markSending()
         try await rpc.change(change)
         let confirmed = try await rpc.settings()
         keys.observe(confirmed)

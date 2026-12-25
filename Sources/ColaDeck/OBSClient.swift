@@ -17,8 +17,21 @@ final class OBSClient: ObservableObject {
     /// Asks the USB worker whether the press of this key at this time is still held, and calls back
     /// only if it is. Without it, the timer decides alone.
     var confirmHold: ((Int, TimeInterval, @escaping @MainActor () -> Void) -> Void)?
-    static let hintDuration: TimeInterval = 0.65
+    /// Limits only the label under a cancelled key. The owner of `onFeedback` keeps its own overlay,
+    /// which this expiry never clears.
+    static let hintDuration: TimeInterval = 0.45
     private var pendingStops: [OBSRequest: Int] = [:]
+
+    /// The key that asked for a command and the HID time at which it went down.
+    private struct Origin {
+        let key: Int
+        let started: TimeInterval
+    }
+    /// Presses whose command still waits for its status check. An output has one action at a time.
+    private var origins: [OBSRequest: Origin] = [:]
+    /// Called once per press after its command was written to the socket, never for a status read.
+    /// Two outputs may report out of order, so compare the time with the current press.
+    var onRequestSent: ((Int, TimeInterval) -> Void)?
     var onDisplayChange: (() -> Void)?
 
     private let wireFactory: () -> any OBSWire
@@ -216,6 +229,8 @@ final class OBSClient: ObservableObject {
                 guard unlocked else { throw OBSFailure.offline }
             }
             let stopKey = pendingStops[request]
+            // Taken before the wait, so a later press cannot be mistaken for this one.
+            let origin = origins.removeValue(forKey: request)
             try await wire.send(request, id: id)
             if let stopKey, pendingStops[request] == stopKey, connection === wire, unlocked {
                 pendingStops[request] = nil
@@ -224,6 +239,7 @@ final class OBSClient: ObservableObject {
                     onFeedback?(NeighborFeedback(key: stopKey, phase: .stopRequested))
                 }
             }
+            if let origin, connection === wire, unlocked { onRequestSent?(origin.key, origin.started) }
         }
     }
 
@@ -269,6 +285,7 @@ final class OBSClient: ObservableObject {
         hold?.cancel()
         hold = nil
         pendingStops.removeAll()
+        origins.removeAll()
         keys.cancel()
         onFeedback?(nil)
         state.cancelPendingActions()
@@ -291,25 +308,32 @@ final class OBSClient: ObservableObject {
         if !hasPress, let index = down.first, entries.indices.contains(index),
            let action = entries[index]?.integratedOBS,
            time < latestChange(of: action) { return }
-        let origin = keys.pressedKey
+        let origin = pressOrigin
         let wasHeld = hasPress
         let previousHint = keys.hint
         let request = keys.input(down: down, held: held, entries: entries, state: state,
                                  commonTiming: commonTiming, settings: settings, now: time)
         if !wasHeld, let timing = keys.pressTiming { scheduleHold(time, timing: timing, through: wire) }
         if let origin, previousHint != keys.hint || !hasPress {
-            updateFeedback(origin)
+            updateFeedback(origin.key)
         }
         if wasHeld && !hasPress { hold?.cancel(); hold = nil; expireHint() }
         if let request { perform(request, origin: origin, through: wire) }
         if previousHint != keys.hint || (wasHeld && !hasPress) { scheduleDisplay() }
     }
 
-    private func perform(_ request: OBSRequest, origin: Int?, through wire: any OBSWire) {
+    private var pressOrigin: Origin? {
+        guard let key = keys.pressedKey, let started = keys.pressStarted else { return nil }
+        return Origin(key: key, started: started)
+    }
+
+    private func perform(_ request: OBSRequest, origin: Origin?, through wire: any OBSWire) {
         let previous = state
         let queries = state.perform(request, now: now)
-        if (request == .stopRecord || request == .stopBuffer) && !queries.isEmpty {
-            pendingStops[request] = origin
+        // Without a query the request was refused here and nothing will be sent.
+        if !queries.isEmpty {
+            origins[request] = origin
+            if request == .stopRecord || request == .stopBuffer { pendingStops[request] = origin?.key }
         }
         refresh(previous, duringInput: true)
         // Only a read may be scheduled here. The matching response decides whether to write.
@@ -336,8 +360,11 @@ final class OBSClient: ObservableObject {
     }
 
     /// Runs only the short command, and only if the output has not changed since key-down.
+    /// True means accepted for the status check. `onRequestSent` reports the actual send, and only
+    /// if both `key` and its key-down time `started` are given.
     @discardableResult
-    func runShort(_ action: OBSAction, expecting target: OBSKeys.Target) -> Bool {
+    func runShort(_ action: OBSAction, expecting target: OBSKeys.Target, key: Int? = nil,
+                  started: TimeInterval? = nil) -> Bool {
         guard ready, unlocked, !hasPress, let wire = connection,
               OBSKeys.target(of: action, in: OBSKeys.Snapshot(state)) == target else { return false }
         guard let request = target.output.shortRequest else {
@@ -345,7 +372,9 @@ final class OBSClient: ObservableObject {
             scheduleDisplay()
             return false
         }
-        perform(request, origin: nil, through: wire)
+        var origin: Origin?
+        if let key, let started { origin = Origin(key: key, started: started) }
+        perform(request, origin: origin, through: wire)
         return true
     }
 
@@ -359,7 +388,7 @@ final class OBSClient: ObservableObject {
 
     private func scheduleHold(_ time: TimeInterval, timing: PressTiming, through wire: any OBSWire) {
         hold?.cancel()
-        hold = Task {
+        hold = Task { [self] in
             for delay in timing.steps {
                 let due = time + delay
                 // A sleep can end slightly early on the HID clock.
@@ -403,9 +432,10 @@ final class OBSClient: ObservableObject {
         }
         if timing.actsWhileHeld && now - due >= PressTiming.maxTimerDelay { return }
         let previous = keys.indication
+        let press = pressOrigin
         let request = keys.elapsed(now: now, snapshot: OBSKeys.Snapshot(state))
         if previous != keys.indication { updateFeedback(origin) }
-        if let request { perform(request, origin: origin, through: wire) }
+        if let request { perform(request, origin: press, through: wire) }
         expireHint()
     }
 
@@ -424,8 +454,14 @@ final class OBSClient: ObservableObject {
             if keys.hasPress { onFeedback?(nil) }
             keys.cancel()
         }
-        if !state.recordBusy { pendingStops[.stopRecord] = nil }
-        if !state.bufferBusy { pendingStops[.stopBuffer] = nil }
+        if !state.recordBusy {
+            pendingStops[.stopRecord] = nil
+            for request in [OBSRequest.startRecord, .stopRecord, .split] { origins[request] = nil }
+        }
+        if !state.bufferBusy {
+            pendingStops[.stopBuffer] = nil
+            for request in [OBSRequest.startBuffer, .stopBuffer, .saveReplay] { origins[request] = nil }
+        }
         let badgeChanged = previous.recordBadge != state.recordBadge || previous.bufferBadge != state.bufferBadge
         guard badgeChanged || previous.ready != ready || recordChanged || bufferChanged ||
               previous.recordNotice != state.recordNotice ||

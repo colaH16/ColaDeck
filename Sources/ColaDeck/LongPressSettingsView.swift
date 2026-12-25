@@ -26,6 +26,9 @@ final class LongPressSession: ObservableObject {
             if draft != oldValue { practice.interrupt(at: now()) }
         }
     }
+    /// Kept on this Mac, separate from the board. Has no effect until applied.
+    @Published var strength: FeedbackStrength
+    @Published private(set) var savedStrength: FeedbackStrength
     /// The board the user is looking at. Changes are only applied to this one.
     @Published private(set) var board: Board
     @Published private(set) var transition: Transition?
@@ -35,24 +38,50 @@ final class LongPressSession: ObservableObject {
     @Published var isAskingToClose = false
 
     private let model: EditorModel
+    private let defaults: UserDefaults
+    private let center: NotificationCenter
     private let now: () -> TimeInterval
 
-    init(model: EditorModel, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+    init(model: EditorModel, defaults: UserDefaults = .standard, center: NotificationCenter = .default,
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.model = model
+        self.defaults = defaults
+        self.center = center
         self.now = now
+        let saved = FeedbackStrength.load(from: defaults)
+        strength = saved
+        savedStrength = saved
         board = model.layout
         draft = model.layout.timing
     }
 
     var isLegacy: Bool { !board.usesCommonTiming }
-    var isDirty: Bool { draft != board.timing }
+    var isTimingDirty: Bool { draft != board.timing }
+    var isStrengthDirty: Bool { strength != savedStrength }
+    var isDirty: Bool { isTimingDirty || isStrengthDirty }
+    /// Needs no board change, so it never switches a legacy board to common timing.
+    var changesStrengthOnly: Bool { isStrengthDirty && !isTimingDirty }
     /// A legacy board can switch to common timing without changing any value.
-    var canApply: Bool { !model.readOnly && draft.isValid && (isDirty || isLegacy) }
+    var canApplyTiming: Bool { !model.readOnly && draft.isValid && (isTimingDirty || isLegacy) }
+    var canApply: Bool { changesStrengthOnly || canApplyTiming }
 
     // MARK: Applying
 
     func apply(closing: Bool = false) {
         isAskingToClose = false
+        guard transition == nil else { return }
+        guard changesStrengthOnly else {
+            applyTiming(closing: closing)
+            return
+        }
+        saveStrength()
+        notice = EditorStatus(kind: .success, text: "표시 세기를 적용했습니다.")
+        if closing { isFinished = true }
+    }
+
+    /// Applies the timing, and a changed strength with it. A legacy board is compared first,
+    /// even if no value was changed.
+    func applyTiming(closing: Bool = false) {
         guard transition == nil else { return }
         guard !refresh() else {
             warn("배치가 바뀌어 적용하지 않았습니다. 현재 값을 확인하고 다시 적용하세요.")
@@ -66,7 +95,7 @@ final class LongPressSession: ObservableObject {
             warn("시간 범위가 올바르지 않아 적용하지 않았습니다.")
             return
         }
-        guard canApply else {
+        guard canApplyTiming else {
             if closing { isFinished = true }
             return
         }
@@ -107,8 +136,15 @@ final class LongPressSession: ObservableObject {
         }
         board = model.layout
         draft = board.timing
-        notice = EditorStatus(kind: .success, text: "누르기 시간을 적용했습니다.")
+        notice = EditorStatus(kind: .success, text: isStrengthDirty ? "누르기 시간과 표시 세기를 적용했습니다."
+                              : "누르기 시간을 적용했습니다.")
+        saveStrength()
         if closing { isFinished = true }
+    }
+
+    private func saveStrength() {
+        strength.save(to: defaults, center: center)
+        savedStrength = strength
     }
 
     /// Follows a board changed elsewhere, keeping unsaved input. Returns whether it had changed.
@@ -116,7 +152,7 @@ final class LongPressSession: ObservableObject {
     func refresh() -> Bool {
         let latest = model.layout
         guard latest != board else { return false }
-        let wasDirty = isDirty
+        let wasDirty = isTimingDirty
         board = latest
         if !wasDirty { draft = latest.timing }
         if transition != nil {
@@ -149,6 +185,7 @@ final class LongPressSession: ObservableObject {
             apply(closing: true)
         case .discard:
             draft = board.timing
+            strength = savedStrength
             isFinished = true
         case .keepEditing:
             break
@@ -194,7 +231,7 @@ struct LongPressSettingsView: View {
             Button("버리기", role: .destructive) { session.close(.discard) }
             Button("계속 편집", role: .cancel) { session.close(.keepEditing) }
         } message: {
-            Text(session.draft.isValid ? "바꾼 누르기 시간을 적용할까요?"
+            Text(session.draft.isValid ? "바꾼 설정을 적용할까요?"
                  : "시간 범위가 올바르지 않아 지금 값은 적용할 수 없습니다. 계속 편집하거나 버리세요.")
         }
         .onChange(of: model.layout) { session.refresh() }
@@ -212,6 +249,7 @@ struct LongPressSettingsView: View {
                 .padding([.horizontal, .top], 20)
                 .accessibilityAddTraits(.isHeader)
             Form {
+                strengthSection
                 if session.isLegacy { legacySection }
                 timingSection
                 comparisonSection
@@ -225,12 +263,25 @@ struct LongPressSettingsView: View {
 
     // MARK: Sections
 
+    private var strengthSection: some View {
+        Section("누름 표시") {
+            Picker("표시 세기", selection: $session.strength) {
+                ForEach(FeedbackStrength.allCases, id: \.self) { Text($0.title) }
+            }
+            .pickerStyle(.segmented)
+            Note("손을 떼면 주변 키(최대 8개)는 0.17초 뒤에, 누른 키는 0.45초 뒤에 원래 화면으로 돌아옵니다.")
+            Note("표시 세기는 배경의 대비를 조절합니다. 장치 밝기는 그대로이며 설정은 이 Mac에 저장됩니다.")
+        }
+    }
+
     private var legacySection: some View {
         Section("현재 상태") {
             Label("이 배치는 기존 누르기 시간을 사용합니다", systemImage: "clock.arrow.circlepath")
                 .foregroundStyle(.orange)
             Note("OBS 녹화·버퍼 키는 \(seconds(PressTiming.legacyOBS.long)) 이상 \(seconds(PressTiming.legacyOBS.cancel)) 미만에서 떼면, 에어컨 키는 \(seconds(PressTiming.legacyClimate.long))가 되면 바로 길게 동작합니다.")
             Note("아래 값은 공통 시간으로 바꿔야 적용됩니다. 값을 고치지 않아도 바꿀 수 있으며, 먼저 키마다 달라지는 점을 보여 드립니다.")
+            Button("달라지는 키 비교하고 바꾸기…") { session.applyTiming() }
+                .disabled(!session.canApplyTiming)
         }
     }
 
@@ -319,7 +370,7 @@ struct LongPressSettingsView: View {
                     .foregroundStyle(color(notice.kind))
                     .lineLimit(3)
                     .help(notice.text)
-            } else if model.readOnly {
+            } else if model.readOnly && !session.changesStrengthOnly {
                 Label("지금은 배치를 저장할 수 없습니다.", systemImage: "lock.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
@@ -331,11 +382,16 @@ struct LongPressSettingsView: View {
             Spacer(minLength: 12)
             Button("닫기") { session.requestClose() }
                 .keyboardShortcut(.cancelAction)
-            Button(session.isLegacy ? "공통 시간으로 바꿔 적용…" : "적용") { session.apply() }
+            Button(applyTitle) { session.apply() }
                 .buttonStyle(.borderedProminent)
                 .disabled(!session.canApply)
         }
         .padding(14)
+    }
+
+    private var applyTitle: String {
+        guard session.isLegacy else { return "적용" }
+        return session.changesStrengthOnly ? "표시 세기만 적용" : "공통 시간으로 바꿔 적용…"
     }
 
     private func symbol(_ kind: EditorStatus.Kind) -> String {
@@ -374,6 +430,9 @@ private struct TransitionReview: View {
                 Label("기본 취소를 껐습니다. 인식 시간이 되면 떼지 않아도 바로 실행됩니다.",
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
+            }
+            if session.isStrengthDirty {
+                Label("표시 세기도 함께 적용됩니다 (\(session.strength.title))", systemImage: "circle.lefthalf.filled")
             }
             ScrollView(.vertical) {
                 Text(transition.text)

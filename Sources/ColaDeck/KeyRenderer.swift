@@ -1,20 +1,137 @@
 import AppKit
 import DeckCore
 
+/// An opaque sRGB color with the arithmetic needed to keep icons legible.
+struct KeyColor: Equatable, Sendable {
+    let red, green, blue: Double
+
+    static let white = KeyColor(red: 1, green: 1, blue: 1)
+
+    init(red: Double, green: Double, blue: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+
+    init(_ hex: Int) {
+        self.init(red: Double((hex >> 16) & 0xff) / 255,
+                  green: Double((hex >> 8) & 0xff) / 255,
+                  blue: Double(hex & 0xff) / 255)
+    }
+
+    var nsColor: NSColor { NSColor(srgbRed: red, green: green, blue: blue, alpha: 1) }
+
+    private var luminance: Double {
+        func linear(_ value: Double) -> Double {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+    }
+
+    /// WCAG contrast ratio, 1...21.
+    func contrast(with other: KeyColor) -> Double {
+        let pair = (luminance, other.luminance)
+        return (max(pair.0, pair.1) + 0.05) / (min(pair.0, pair.1) + 0.05)
+    }
+
+    /// Keeps the hue where possible, adding only as much white as the contrast needs.
+    func legible(on background: KeyColor, ratio: Double = 3.5) -> KeyColor {
+        for step in 0..<20 {
+            let mix = Double(step) / 20
+            let color = KeyColor(red: red + (1 - red) * mix, green: green + (1 - green) * mix,
+                                 blue: blue + (1 - blue) * mix)
+            if color.contrast(with: background) >= ratio { return color }
+        }
+        return .white
+    }
+}
+
+extension NeighborFeedback.Phase {
+    func background(_ strength: FeedbackStrength) -> KeyColor {
+        let shades: (subtle: Int, standard: Int, strong: Int)
+        switch self {
+        case .pressed: shades = (0x214569, 0x1d6391, 0x2678ac)
+        case .warning: shades = (0x674313, 0xaa5a09, 0xc15b00)
+        case .cancelled: shades = (0x83232c, 0xbd202d, 0xde1425)
+        case .stopRequested: shades = (0x1e406b, 0x165ca8, 0x006bd4)
+        case .folderOpened: shades = (0x174c40, 0x087255, 0x00825c)
+        }
+        switch strength {
+        case .subtle: return KeyColor(shades.subtle)
+        case .standard: return KeyColor(shades.standard)
+        case .strong: return KeyColor(shades.strong)
+        }
+    }
+
+    var badge: KeyColor {
+        switch self {
+        case .pressed: KeyColor(0x8dd6ff)
+        case .warning: KeyColor(0xffb144)
+        case .cancelled: KeyColor(0xff756d)
+        case .stopRequested: KeyColor(0x80baff)
+        case .folderOpened: KeyColor(0x64dda8)
+        }
+    }
+}
+
+/// Upright 72pt key geometry with the origin at the bottom left.
+enum KeyLayout {
+    enum Badge: CaseIterable, Sendable { case none, small, large }
+
+    /// Clear ring between a badge and everything around it.
+    static let badgeGap: CGFloat = 1.5
+    static let state = NSRect(x: 3, y: 21, width: 66, height: 20)
+
+    static func badge(_ badge: Badge) -> NSRect? {
+        let size: CGFloat
+        switch badge {
+        case .none: return nil
+        case .small: size = 16
+        case .large: size = 26
+        }
+        return NSRect(x: 70 - size, y: 70 - size, width: size, height: size)
+    }
+
+    static func icon(hasState: Bool, badge: Badge) -> NSRect {
+        switch badge {
+        case .none:
+            hasState ? NSRect(x: 22, y: 43, width: 28, height: 24) : NSRect(x: 14, y: 27, width: 44, height: 36)
+        case .small:
+            hasState ? NSRect(x: 22, y: 43, width: 28, height: 24) : NSRect(x: 20, y: 27, width: 32, height: 34)
+        case .large:
+            hasState ? NSRect(x: 9, y: 43, width: 31, height: 23) : NSRect(x: 9, y: 27, width: 31, height: 36)
+        }
+    }
+
+    static func title(hasState: Bool) -> NSRect {
+        hasState ? NSRect(x: 4, y: 3, width: 64, height: 16) : NSRect(x: 5, y: 6, width: 62, height: 18)
+    }
+}
+
 enum KeyRenderer {
     private static let side = 72
 
-    @MainActor private static let tints: [NSColor] = [
-        NSColor(srgbRed: 0.25, green: 0.65, blue: 1.00, alpha: 1), // blue
-        NSColor(srgbRed: 0.25, green: 0.90, blue: 0.45, alpha: 1), // green
-        NSColor(srgbRed: 1.00, green: 0.87, blue: 0.20, alpha: 1), // yellow
-        NSColor(srgbRed: 1.00, green: 0.60, blue: 0.15, alpha: 1), // orange
-        NSColor(srgbRed: 1.00, green: 0.35, blue: 0.35, alpha: 1), // red
-        NSColor(srgbRed: 0.76, green: 0.48, blue: 1.00, alpha: 1), // purple
+    static let idleBackground = KeyColor(red: 0.11, green: 0.12, blue: 0.14)
+    /// The pressed key looks the same in every phase; only its badge changes.
+    static let mainBackground = KeyColor(0x4a4e55)
+    static let badgeGlyph = KeyColor(0x10141a)
+
+    static let tints: [KeyColor] = [
+        KeyColor(red: 0.25, green: 0.65, blue: 1.00), // blue
+        KeyColor(red: 0.25, green: 0.90, blue: 0.45), // green
+        KeyColor(red: 1.00, green: 0.87, blue: 0.20), // yellow
+        KeyColor(red: 1.00, green: 0.60, blue: 0.15), // orange
+        KeyColor(red: 1.00, green: 0.35, blue: 0.35), // red
+        KeyColor(red: 0.76, green: 0.48, blue: 1.00), // purple
     ]
 
+    /// `pressed` draws the main key, badged with `feedback ?? .pressed`. Otherwise a
+    /// `feedback` draws a neighbor. `isolated` enlarges the badge of a main key that
+    /// has no neighbor to carry the color.
     @MainActor static func jpeg(_ tile: Tile?, pressed: Bool, state: String? = nil,
-                                feedback: NeighborFeedback.Phase? = nil) -> Data? {
+                                feedback: NeighborFeedback.Phase? = nil,
+                                strength: FeedbackStrength = .standard,
+                                isolated: Bool = false) -> Data? {
         guard let base = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -33,77 +150,86 @@ enum KeyRenderer {
         cg.translateBy(x: CGFloat(side), y: CGFloat(side))
         cg.scaleBy(x: -1, y: -1)
 
-        let bounds = NSRect(x: 0, y: 0, width: side, height: side)
+        let phase = pressed ? (feedback ?? .pressed) : feedback
+        let background = pressed ? mainBackground : phase?.background(strength) ?? idleBackground
+        let badge: KeyLayout.Badge = phase == nil ? .none : pressed && isolated ? .large : .small
 
-        NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1).setFill()
+        let bounds = NSRect(x: 0, y: 0, width: side, height: side)
+        background.nsColor.setFill()
         bounds.fill()
-        if let tile {
-            drawKey(tile, pressed: pressed, state: state, in: bounds, cg: cg)
+        if pressed {
+            let border = NSBezierPath(
+                roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 8, yRadius: 8)
+            border.lineWidth = 3
+            KeyColor.white.nsColor.setStroke()
+            border.stroke()
         }
-        if let feedback { drawFeedback(feedback, in: bounds) }
+        if let tile {
+            let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
+            drawKey(tile, tint: phase == nil ? tint : tint.legible(on: background),
+                    state: state, badge: badge, cg: cg)
+        }
+        if let phase, let rect = KeyLayout.badge(badge) {
+            drawBadge(phase, in: rect, background: background)
+        }
         context.flushGraphics()
         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])
     }
 
-    @MainActor private static func drawKey(_ tile: Tile, pressed: Bool, state: String?, in bounds: NSRect, cg: CGContext) {
-        let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
-        if pressed {
-            tint.withAlphaComponent(0.30).setFill()
-            bounds.fill(using: .sourceOver)
-            let border = NSBezierPath(
-                roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 8, yRadius: 8)
-            border.lineWidth = 3
-            tint.setStroke()
-            border.stroke()
-        }
-
-        if let state {
-            drawSymbol(tile.symbol, tint: tint, in: NSRect(x: 22, y: 43, width: 28, height: 24), cg: cg)
-            drawTitle(state, in: NSRect(x: 3, y: 21, width: 66, height: 20), size: state.count > 8 ? 11 : 14)
-            drawTitle(tile.title, in: NSRect(x: 4, y: 3, width: 64, height: 16), size: 11)
-        } else {
-            drawSymbol(tile.symbol, tint: tint, in: NSRect(x: 14, y: 27, width: 44, height: 36), cg: cg)
-            drawTitle(tile.title, in: NSRect(x: 5, y: 6, width: 62, height: 18))
-        }
+    @MainActor private static func drawKey(
+        _ tile: Tile, tint: KeyColor, state: String?, badge: KeyLayout.Badge, cg: CGContext
+    ) {
+        let hasState = state != nil
+        drawSymbol(tile.symbol, tint: tint.nsColor, in: KeyLayout.icon(hasState: hasState, badge: badge), cg: cg)
+        if let state { drawTitle(state, in: KeyLayout.state, size: state.count > 8 ? 11 : 14) }
+        drawTitle(tile.title, in: KeyLayout.title(hasState: hasState), size: hasState ? 11 : 12)
     }
 
-    @MainActor private static func drawFeedback(_ phase: NeighborFeedback.Phase, in bounds: NSRect) {
-        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+    /// Vector glyphs, so a badge never depends on the installed symbol set.
+    @MainActor private static func drawBadge(
+        _ phase: NeighborFeedback.Phase, in rect: NSRect, background: KeyColor
+    ) {
+        // The gap opens the white border of a main key around the badge.
+        background.nsColor.setFill()
+        NSBezierPath(ovalIn: rect.insetBy(dx: -KeyLayout.badgeGap, dy: -KeyLayout.badgeGap)).fill()
+        phase.badge.nsColor.setFill()
+        NSBezierPath(ovalIn: rect).fill()
 
-        let color: NSColor
-        let glyph: NSColor
-        let symbol: String
-        switch phase {
-        case .warning:
-            color = NSColor(srgbRed: 1.00, green: 0.72, blue: 0.10, alpha: 1)
-            glyph = .black
-            symbol = "exclamationmark"
-        case .cancelled:
-            color = NSColor(srgbRed: 0.72, green: 0.74, blue: 0.77, alpha: 1)
-            glyph = .black
-            symbol = "xmark"
-        case .stopRequested:
-            color = NSColor(srgbRed: 0.90, green: 0.10, blue: 0.12, alpha: 1)
-            glyph = .white
-            symbol = "stop.fill"
-        case .folderOpened:
-            color = NSColor(srgbRed: 0.25, green: 0.90, blue: 0.45, alpha: 1)
-            glyph = .black
-            symbol = "folder.fill"
+        let size = rect.width
+        func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            NSPoint(x: rect.midX + x * size, y: rect.midY + y * size)
+        }
+        func dot(_ center: NSPoint, radius: CGFloat) {
+            let r = radius * size
+            NSBezierPath(ovalIn: NSRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r)).fill()
+        }
+        let path = NSBezierPath()
+        path.lineWidth = 0.13 * size
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        func line(_ points: NSPoint...) {
+            path.move(to: points[0])
+            points.dropFirst().forEach { path.line(to: $0) }
         }
 
-        // The stroke covers only the outer 4pt of the key.
-        let border = NSBezierPath(
-            roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 8, yRadius: 8)
-        border.lineWidth = 4
-        color.setStroke()
-        border.stroke()
-
-        // A 14pt corner tab stays clear of the icon box, which ends at x = 58.
-        let patch = NSRect(x: bounds.maxX - 14, y: bounds.maxY - 14, width: 14, height: 14)
-        color.setFill()
-        NSBezierPath(roundedRect: patch, xRadius: 4, yRadius: 4).fill()
-        drawSymbol(symbol, tint: glyph, in: patch.insetBy(dx: 2.5, dy: 2.5), cg: cg)
+        badgeGlyph.nsColor.setFill()
+        badgeGlyph.nsColor.setStroke()
+        switch phase {
+        case .pressed:
+            dot(point(0, 0), radius: 0.2)
+        case .warning:
+            line(point(0, 0.26), point(0, -0.03))
+            dot(point(0, -0.25), radius: 0.08)
+        case .cancelled:
+            line(point(-0.18, -0.18), point(0.18, 0.18))
+            line(point(-0.18, 0.18), point(0.18, -0.18))
+        case .stopRequested:
+            line(point(-0.18, -0.18), point(0.18, 0.18))
+            line(point(-0.08, 0.18), point(0.18, 0.18), point(0.18, -0.08))
+        case .folderOpened:
+            line(point(-0.22, 0), point(-0.06, -0.16), point(0.22, 0.17))
+        }
+        if !path.isEmpty { path.stroke() }
     }
 
     @MainActor private static func drawSymbol(
@@ -134,14 +260,14 @@ enum KeyRenderer {
         cg.restoreGState()
     }
 
-    @MainActor private static func drawTitle(_ title: String, in rect: NSRect, size: CGFloat = 12) {
+    @MainActor private static func drawTitle(_ title: String, in rect: NSRect, size: CGFloat) {
         let style = NSMutableParagraphStyle()
         style.alignment = .center
         style.lineBreakMode = .byTruncatingTail
         let line = title.components(separatedBy: .newlines).joined(separator: " ")
         NSAttributedString(string: line, attributes: [
             .font: NSFont.systemFont(ofSize: size, weight: .semibold),
-            .foregroundColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
+            .foregroundColor: KeyColor.white.nsColor,
             .paragraphStyle: style,
         ]).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
