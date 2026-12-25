@@ -8,6 +8,8 @@ final class DiscordClient: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var warning = false
     @Published private(set) var voice: DiscordVoice?
+    @Published private(set) var vaultBusy = false
+    @Published private(set) var vaultNotice = ""
     var hasPress: Bool { keys.busy }
     var needsShutdown: Bool { writing || keys.sent }
     var ready: Bool { voice != nil && !warning }
@@ -39,14 +41,17 @@ final class DiscordClient: ObservableObject {
 
     private let renew: @Sendable (DiscordGrant) async throws -> DiscordGrant
     private let saveGrant: @Sendable (DiscordGrant) throws -> Void
+    private let deleteGrant: @Sendable () throws -> Void
 
     init(session: @escaping () -> ConsoleSession = ConsoleSession.current,
          open: @escaping () async throws -> DiscordRPC = DiscordRPC.open,
          load: @escaping @Sendable () throws -> DiscordGrant = DiscordVault.load,
          renew: @escaping @Sendable (DiscordGrant) async throws -> DiscordGrant = DiscordAuth.renew,
-         saveGrant: @escaping @Sendable (DiscordGrant) throws -> Void = DiscordVault.save) {
+         saveGrant: @escaping @Sendable (DiscordGrant) throws -> Void = DiscordVault.save,
+         deleteGrant: @escaping @Sendable () throws -> Void = DiscordVault.delete) {
         self.renew = renew
         self.saveGrant = saveGrant
+        self.deleteGrant = deleteGrant
         self.session = session
         self.open = open
         self.load = load
@@ -60,9 +65,10 @@ final class DiscordClient: ObservableObject {
     func restore() { start(appID: nil, save: true) }
 
     private func start(appID: String?, save: Bool) {
-        guard !active, !sleeping, session() == .unlocked else { return }
+        guard !active, !vaultBusy, !sleeping, session() == .unlocked else { return }
         stopping = false
         active = true
+        vaultNotice = ""
         status = "Discord 연결 준비 중"
         job = Task {
             defer {
@@ -77,8 +83,9 @@ final class DiscordClient: ObservableObject {
                 try Task.checkCancellation()
                 var grant: DiscordGrant?
                 if appID == nil {
+                    try await waitForVault()
                     guard session() == .unlocked else { return }
-                    grant = try await DiscordRPC.background(load)
+                    grant = try await useVault(load)
                 }
                 guard let id = appID ?? grant?.appID else { return }
                 var retry = 1
@@ -117,10 +124,10 @@ final class DiscordClient: ObservableObject {
                         guard !sleeping, session() == .unlocked else { continue }
                         try await rpc.authenticate(current)
                         if dirty && save {
-                            try Task.checkCancellation()
+                            try await waitForVault()
                             guard !sleeping, session() == .unlocked else { continue }
                             let stored = current
-                            try await DiscordRPC.background { [saveGrant] in try saveGrant(stored) }
+                            try await useVault { [saveGrant] in try saveGrant(stored) }
                             dirty = false
                         }
                         try Task.checkCancellation()
@@ -157,16 +164,32 @@ final class DiscordClient: ObservableObject {
         guard !sleeping, session() == .unlocked else { throw DiscordAuthError.rejected }
     }
 
-    func forget() {
-        guard !active, session() == .unlocked else { return }
-        active = true
-        job = Task {
-            defer { active = false; job = nil }
-            do {
-                try requireUnlocked()
-                try await DiscordRPC.background { try DiscordVault.delete() }
-                status = "저장된 로그인 삭제됨"
-            } catch { status = "키체인 삭제 실패" }
+    /// A successful deletion cancels the job that waits here, so it cannot write the login back.
+    private func waitForVault() async throws {
+        while vaultBusy { try await Task.sleep(for: .milliseconds(20)) }
+        try Task.checkCancellation()
+    }
+
+    /// Call directly after `waitForVault`.
+    private func useVault<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        vaultBusy = true
+        defer { vaultBusy = false }
+        return try await DiscordRPC.background(work)
+    }
+
+    /// Only a confirmed deletion ends the connection and calls `onDeleted`.
+    func forget(onDeleted: @escaping @MainActor () -> Void = {}) {
+        guard !vaultBusy, !sleeping, session() == .unlocked else { return }
+        vaultBusy = true
+        Task {
+            defer { vaultBusy = false }
+            do { try await DiscordRPC.background(deleteGrant) } catch {
+                vaultNotice = "저장된 로그인을 삭제하지 못했습니다. 연결과 시작 설정은 그대로입니다."
+                return
+            }
+            disconnect()
+            onDeleted()
+            vaultNotice = "저장된 로그인을 삭제하고 연결을 끊었습니다."
         }
     }
 

@@ -175,13 +175,13 @@ private struct TimingComparisonSheet: View {
 
 // MARK: - Header
 
+private enum SettingsSheet: String, Identifiable {
+    case general, deck, startup, connections
+    var id: Self { self }
+}
+
 private struct EditorHeader: View {
-    @State private var showingOBS = false
-    @State private var showingDiscord = false
-    @State private var showingHA = false
-    @State private var showingStartup = false
-    @State private var showingGeneral = false
-    @State private var showingDeck = false
+    @State private var settings: SettingsSheet?
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
@@ -203,13 +203,7 @@ private struct EditorHeader: View {
                 .disabled(device.stopping || (!device.isConnected && model.diagnostic != nil))
                 .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크, OBS 녹화를 제어합니다.")
             Spacer()
-            Button("OBS") { showingOBS = true }
-                .sheet(isPresented: $showingOBS) { OBSSettings(obs: device.obs) }
-            Button { showingDiscord = true } label: { Text("Discord") }
-                .sheet(isPresented: $showingDiscord) { DiscordSettings(discord: device.discord) }
             settingsMenu
-            Button { showingHA = true } label: { Label("HA 설정", systemImage: "house") }
-                .sheet(isPresented: $showingHA) { HASettings(home: device.home) }
             Picker("보기", selection: $model.activeProfile) {
                 Text("배치 편집").tag(Profile.normal)
                 Text("잠금 미리보기").tag(Profile.locked)
@@ -221,28 +215,35 @@ private struct EditorHeader: View {
         }
         .padding(.horizontal, 18)
         .frame(height: 54)
-        .sheet(isPresented: $showingGeneral) { LongPressSettingsView(model: model) }
-        .sheet(isPresented: $showingDeck) { deckSettings }
+        .sheet(item: $settings) { sheet in
+            switch sheet {
+            case .general: LongPressSettingsView(model: model)
+            case .deck: deckSettings
+            case .startup: StartupSettings()
+            case .connections: ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs)
+            }
+        }
     }
 
-    /// One menu for the app's own settings keeps the header within the minimum window width.
+    /// One menu for all settings keeps the header within the minimum window width.
     private var settingsMenu: some View {
         Menu {
             Button("일반 설정…") {
-                if !model.readOnly { showingGeneral = true }
+                if !model.readOnly { settings = .general }
             }
             .disabled(model.readOnly)
             Button("Stream Deck 설정…") {
-                if !model.readOnly { showingDeck = true }
+                if !model.readOnly { settings = .deck }
             }
             .disabled(model.readOnly)
-            Button("시작 설정…") { showingStartup = true }
+            Divider()
+            Button("시작 설정…") { settings = .startup }
+            Button("연결 설정…") { settings = .connections }
         } label: {
             Label("설정", systemImage: "gearshape")
         }
         .fixedSize()
-        .help("일반 설정에서 롱클릭 타이밍을, Stream Deck 설정에서 화면 밝기를 바꿉니다. 두 설정은 ‘배치 편집’에서만 열 수 있습니다.")
-        .sheet(isPresented: $showingStartup) { StartupSettings() }
+        .help("롱클릭 타이밍, 기기 화면, 자동 시작과 Home Assistant·Discord·OBS 연결을 설정합니다. 일반 설정과 Stream Deck 설정은 ‘배치 편집’에서만 열 수 있습니다.")
     }
 
     private var deckSettings: some View {

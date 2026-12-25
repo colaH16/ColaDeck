@@ -219,11 +219,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             self?.confirmHold(key, started: started, then: confirmed)
         }
         obs.onDisplayChange = { [weak self] in self?.serviceChanged() }
-        if UserDefaults.standard.bool(forKey: "restoreOBSOnLaunch") { obs.restore() }
         discord.onDisplayChange = { [weak self] in self?.serviceChanged() }
-        if UserDefaults.standard.bool(forKey: "restoreDiscordOnLaunch") {
-            discord.restore()
-        }
         home.onDisplayChange = { [weak self] in self?.serviceChanged() }
         let center = NSWorkspace.shared.notificationCenter
         applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
@@ -239,12 +235,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         case .occupied: if editor.diagnostic == nil { status = StartupPolicy.elgatoNotice }
         case .connect: if worker == nil { toggle(editor: editor) }
         }
-        if policy.restoreHA {
-            Task { [weak self] in
-                guard let self, self.home.generation == 0 else { return }
-                await self.home.restore()
-            }
-        }
+        policy.restoreServices(home: home, discord: discord, obs: obs)
     }
 
     private func serviceChanged() {

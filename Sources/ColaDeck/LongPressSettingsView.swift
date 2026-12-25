@@ -249,7 +249,6 @@ struct LongPressSettingsView: View {
                 .padding([.horizontal, .top], 20)
                 .accessibilityAddTraits(.isHeader)
             Form {
-                strengthSection
                 if session.isLegacy { legacySection }
                 timingSection
                 comparisonSection
@@ -262,17 +261,6 @@ struct LongPressSettingsView: View {
     }
 
     // MARK: Sections
-
-    private var strengthSection: some View {
-        Section("누름 표시") {
-            Picker("표시 세기", selection: $session.strength) {
-                ForEach(FeedbackStrength.allCases, id: \.self) { Text($0.title) }
-            }
-            .pickerStyle(.segmented)
-            Note("손을 떼면 주변 키(최대 8개)는 0.17초 뒤에, 누른 키는 0.45초 뒤에 원래 화면으로 돌아옵니다.")
-            Note("표시 세기는 배경의 대비를 조절합니다. 장치 밝기는 그대로이며 설정은 이 Mac에 저장됩니다.")
-        }
-    }
 
     private var legacySection: some View {
         Section("현재 상태") {
@@ -370,7 +358,7 @@ struct LongPressSettingsView: View {
                     .foregroundStyle(color(notice.kind))
                     .lineLimit(3)
                     .help(notice.text)
-            } else if model.readOnly && !session.changesStrengthOnly {
+            } else if model.readOnly {
                 Label("지금은 배치를 저장할 수 없습니다.", systemImage: "lock.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
@@ -389,10 +377,7 @@ struct LongPressSettingsView: View {
         .padding(14)
     }
 
-    private var applyTitle: String {
-        guard session.isLegacy else { return "적용" }
-        return session.changesStrengthOnly ? "표시 세기만 적용" : "공통 시간으로 바꿔 적용…"
-    }
+    private var applyTitle: String { session.isLegacy ? "공통 시간으로 바꿔 적용…" : "적용" }
 
     private func symbol(_ kind: EditorStatus.Kind) -> String {
         switch kind {
@@ -430,9 +415,6 @@ private struct TransitionReview: View {
                 Label("기본 취소를 껐습니다. 인식 시간이 되면 떼지 않아도 바로 실행됩니다.",
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-            }
-            if session.isStrengthDirty {
-                Label("표시 세기도 함께 적용됩니다 (\(session.strength.title))", systemImage: "circle.lefthalf.filled")
             }
             ScrollView(.vertical) {
                 Text(transition.text)

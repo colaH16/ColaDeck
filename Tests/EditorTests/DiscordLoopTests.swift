@@ -1,6 +1,7 @@
 import Darwin
 import DeckCore
 import Foundation
+import os
 import Testing
 @testable import ColaDeck
 
@@ -176,6 +177,11 @@ private final class FakePTB {
         try send(["cmd": cmd, "nonce": nonce, "data": data])
         if cmd == "SET_VOICE_SETTINGS" { try announceSettings() }
     }
+}
+
+@MainActor
+private final class Deletion {
+    var isDone = false
 }
 
 @MainActor
@@ -366,6 +372,55 @@ struct DiscordLoopTests {
         #expect(first?.refresh == "rotated")
         #expect(second == nil)
         #expect(ptb.handshakes == 2 && ptb.writes.isEmpty)
+    }
+
+    // Only a confirmed deletion ends a live connection.
+    @Test(arguments: [false, true])
+    func deletingTheLoginOfALiveConnection(fails: Bool) async throws {
+        let ptb = FakePTB()
+        let client = DiscordClient(session: { .unlocked }, open: { try ptb.open() }, load: {
+            DiscordGrant(appID: "12345678901234567", access: "synthetic", refresh: nil,
+                         expires: Date().addingTimeInterval(3600))
+        }, saveGrant: { _ in }, deleteGrant: { if fails { throw DiscordAuthError.storage } })
+        defer { client.disconnect(); ptb.stop() }
+        client.restore()
+        try await eventually("connection") { client.ready }
+        let deletion = Deletion()
+        client.forget { deletion.isDone = true }
+        #expect(client.vaultBusy && client.ready)
+        try await eventually("deletion") { !client.vaultBusy }
+        #expect(deletion.isDone == !fails && !client.vaultNotice.isEmpty)
+        if fails {
+            try await settle(ptb)
+            #expect(client.ready)
+        } else {
+            try await eventually("disconnect") { !client.active }
+        }
+        #expect(ptb.handshakes == 1 && ptb.writes.isEmpty)
+    }
+
+    // A renewed token must not bring back a login that is being deleted.
+    @Test func renewalDoesNotUndoADeletion() async throws {
+        let ptb = FakePTB(), gate = DispatchSemaphore(value: 0)
+        let saves = OSAllocatedUnfairLock(initialState: 0)
+        ptb.available = false
+        let client = DiscordClient(session: { .unlocked }, open: { try ptb.open() }, load: {
+            DiscordGrant(appID: "12345678901234567", access: "expired", refresh: "mock", expires: .distantPast)
+        }, renew: { old in
+            DiscordGrant(appID: old.appID, access: "synthetic", refresh: "rotated",
+                         expires: Date().addingTimeInterval(3600))
+        }, saveGrant: { _ in saves.withLock { $0 += 1 } }, deleteGrant: { gate.wait() })
+        defer { gate.signal(); client.disconnect(); ptb.stop() }
+        client.restore()
+        try await eventually("first attempt") { ptb.attempts > 0 }
+        client.forget()
+        ptb.available = true
+        try await eventually("authentication") { ptb.trace.contains("SUBSCRIBE:VOICE_CHANNEL_SELECT") }
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(client.vaultBusy && client.active && saves.withLock { $0 } == 0)
+        gate.signal()
+        try await eventually("stopped") { !client.active }
+        #expect(!client.vaultBusy && saves.withLock { $0 } == 0)
     }
 
     // AC-010, AC-011: no channel is different from a closed connection.

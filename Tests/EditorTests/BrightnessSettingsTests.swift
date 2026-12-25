@@ -146,6 +146,32 @@ struct BrightnessSettingsTests {
         }
     }
 
+    // The session knows no board, so applying the strength cannot change any timing.
+    @Test func strengthIsAppliedWithoutTheBrightness() throws {
+        try using { defaults, device in
+            let session = BrightnessSession(defaults: defaults, center: NotificationCenter()) { device.send($0) }
+            session.strength = .strong
+            #expect(session.canApply && !session.isBrightnessDirty)
+            session.requestClose()
+            #expect(session.isAskingToClose && FeedbackStrength.load(from: defaults) == .standard)
+            session.close(.apply)
+            #expect(session.isFinished && !session.isDirty && FeedbackStrength.load(from: defaults) == .strong)
+            #expect(isUntouched(defaults) && device.received.isEmpty)
+        }
+        try using { defaults, device in
+            let session = BrightnessSession(defaults: defaults, center: NotificationCenter()) { device.send($0) }
+            session.strength = .subtle
+            session.close(.discard)
+            #expect(session.strength == .standard && defaults.object(forKey: FeedbackStrength.key) == nil)
+
+            session.strength = .subtle
+            session.draft = custom
+            session.apply()
+            #expect(FeedbackStrength.load(from: defaults) == .subtle && device.received == [custom])
+            #expect(BrightnessSettings.load(from: defaults) == custom && session.notice?.kind == .success)
+        }
+    }
+
     @Test func creatingTheSheetChangesNothing() throws {
         try using { defaults, device in
             _ = StreamDeckSettings(status: "USB 연결 안 됨", brightnessFailed: true, defaults: defaults) {

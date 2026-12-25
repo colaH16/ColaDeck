@@ -2,20 +2,74 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
+/// The registration that opens ColaDeck when the user logs in to the Mac. macOS keeps it.
+@MainActor
+final class LoginItem: ObservableObject {
+    @Published private(set) var status: SMAppService.Status
+    @Published private(set) var isBusy = false
+    @Published private(set) var errorMessage: String?
+
+    private let readStatus: @MainActor () -> SMAppService.Status
+    private let update: @Sendable (Bool) async throws -> Void
+
+    init(readStatus: @escaping @MainActor () -> SMAppService.Status = { SMAppService.mainApp.status },
+         update: @escaping @Sendable (Bool) async throws -> Void = { try await LoginItem.updateMainApp($0) }) {
+        self.readStatus = readStatus
+        self.update = update
+        status = readStatus()
+    }
+
+    // 승인 대기도 '등록됨'으로 표시해 사용자가 바로 해제할 수 있게 합니다.
+    var isRegistered: Bool { status == .enabled || status == .requiresApproval }
+
+    func refresh() {
+        guard !isBusy else { return }
+        let latest = readStatus()
+        if latest != status { errorMessage = nil }
+        status = latest
+    }
+
+    func set(_ enable: Bool) async {
+        guard !isBusy, enable != isRegistered else { return }
+        isBusy = true
+        errorMessage = nil
+        var failure: String?
+        do {
+            try await update(enable)
+        } catch {
+            failure = error.localizedDescription
+        }
+        status = readStatus()
+        // 등록 직후의 승인 대기는 오류가 아니라 상태 안내로 표시합니다.
+        if let failure, !(enable && isRegistered) {
+            errorMessage = "로그인 항목을 \(enable ? "등록" : "해제")하지 못했습니다. \(failure)"
+        }
+        isBusy = false
+    }
+
+    // SMAppService 인스턴스가 액터 경계를 넘지 않도록 내부에서 가져옵니다.
+    nonisolated static func updateMainApp(_ enable: Bool) async throws {
+        if enable {
+            try SMAppService.mainApp.register()
+        } else {
+            try await SMAppService.mainApp.unregister()
+        }
+    }
+}
+
+/// The only place for startup choices. They are read once when ColaDeck opens,
+/// so changing one here never touches a live connection.
 @MainActor
 struct StartupSettings: View {
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(StartupPolicy.haKey) private var connectHA = false
     @AppStorage(StartupPolicy.usbKey) private var connectUSB = false
-    @State private var status: SMAppService.Status = SMAppService.mainApp.status
-    @State private var isBusy = false
-    @State private var errorMessage: String?
-
-    // 승인 대기도 '등록됨'으로 표시해 사용자가 바로 해제할 수 있게 합니다.
-    private var isRegistered: Bool { status == .enabled || status == .requiresApproval }
+    @AppStorage(StartupPolicy.haKey) private var connectHA = false
+    @AppStorage(StartupPolicy.discordKey) private var connectDiscord = false
+    @AppStorage(StartupPolicy.obsKey) private var connectOBS = false
+    @StateObject private var login = LoginItem()
 
     private var statusText: String {
-        switch status {
+        switch login.status {
         case .enabled: "로그인 시 자동으로 실행됩니다."
         case .requiresApproval: "등록되었지만 시스템 설정의 승인이 필요합니다. 승인 전에는 자동 실행되지 않습니다."
         case .notRegistered: "로그인 항목에 등록되어 있지 않습니다."
@@ -26,55 +80,74 @@ struct StartupSettings: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Text("시작 설정")
+                .font(.title2.bold())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding([.horizontal, .top], 20)
+                .accessibilityAddTraits(.isHeader)
             Form {
-                Section("로그인") {
-                    Toggle("로그인 시 ColaDeck 실행", isOn: Binding(
-                        get: { isRegistered },
-                        set: { setLoginItem($0) }
-                    ))
-                    .disabled(isBusy)
-                    HStack {
-                        note(statusText)
-                        if isBusy { ProgressView().controlSize(.small) }
-                    }
-                    if let errorMessage {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
-                    }
-                    if status == .requiresApproval || errorMessage != nil {
-                        Button("시스템 설정에서 로그인 항목 열기") {
-                            SMAppService.openSystemSettingsLoginItems()
-                        }
-                    }
-                }
-                Section("Home Assistant") {
-                    Toggle("앱 시작 시 저장된 HA 연결 사용", isOn: $connectHA)
-                    note("시작할 때 키체인에 저장된 토큰을 읽으므로 macOS가 접근 허용을 요청할 수 있습니다.")
-                    Label("저장된 주소가 HTTP이면 토큰이 암호화되지 않은 채 전송되어 같은 네트워크에서 노출될 수 있습니다. 가능하면 HTTPS를 사용하세요.",
-                          systemImage: "lock.open.trianglebadge.exclamationmark")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                }
-                Section("Stream Deck MK.2") {
-                    Toggle("앱 시작 시 MK.2 연결", isOn: $connectUSB)
-                    note("Elgato가 실행 중이면 USB 연결을 건너뜁니다. Elgato 앱을 종료한 후 ‘MK.2 연결’을 다시 누르세요.")
+                loginSection
+                launchSection
+                Section("알아 두기") {
+                    note("여기서 켜거나 꺼도 지금 연결은 바뀌지 않습니다. 다음에 ColaDeck을 열 때부터 적용됩니다.")
+                    note("서비스는 키체인에 저장된 로그인이 있을 때만 연결합니다. macOS가 키체인 접근 허용을 요청할 수 있습니다. 로그인은 ‘설정 > 연결 설정’에서 저장하거나 삭제하세요.")
+                    note("Discord PTB나 OBS를 대신 실행하지는 않습니다. 꺼져 있으면 켜질 때까지 연결을 다시 시도합니다.")
+                    note("ColaDeck을 열 때 Mac이 잠겨 있으면 MK.2, Home Assistant, Discord는 자동으로 연결하지 않습니다. OBS는 잠금을 푼 뒤 연결합니다.")
                 }
             }
             .formStyle(.grouped)
-
+            Divider()
             HStack {
                 Spacer()
                 Button("닫기") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
-            .padding()
+            .padding(14)
         }
-        .frame(width: 480, height: 540)
-        .onAppear { refresh() }
+        .frame(width: 520, height: 620)
+        .onAppear { login.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refresh()
+            login.refresh()
+        }
+    }
+
+    private var loginSection: some View {
+        Section("Mac에 로그인할 때") {
+            Toggle("ColaDeck 실행", isOn: Binding(
+                get: { login.isRegistered },
+                set: { enable in Task { await login.set(enable) } }
+            ))
+            .disabled(login.isBusy)
+            HStack {
+                note(statusText)
+                if login.isBusy { ProgressView().controlSize(.small) }
+            }
+            if let errorMessage = login.errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+            if login.status == .requiresApproval || login.errorMessage != nil {
+                Button("시스템 설정에서 로그인 항목 열기") {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            }
+        }
+    }
+
+    private var launchSection: some View {
+        Section("ColaDeck을 열 때") {
+            note("직접 열거나 로그인할 때 실행되면, 켜 둔 항목만 각각 따로 연결합니다.")
+            Toggle("Stream Deck MK.2 자동 연결", isOn: $connectUSB)
+            note("Elgato가 실행 중이면 USB 연결을 건너뜁니다. Elgato 앱을 종료한 후 ‘MK.2 연결’을 다시 누르세요.")
+            Toggle("Home Assistant 자동 연결", isOn: $connectHA)
+            Label("저장된 주소가 HTTP이면 토큰이 암호화되지 않은 채 전송되어 같은 네트워크에서 노출될 수 있습니다. 가능하면 HTTPS를 사용하세요.",
+                  systemImage: "lock.open.trianglebadge.exclamationmark")
+                .font(.callout)
+                .foregroundStyle(.orange)
+            Toggle("Discord 자동 연결", isOn: $connectDiscord)
+            Toggle("OBS 자동 연결", isOn: $connectOBS)
         }
     }
 
@@ -83,41 +156,5 @@ struct StartupSettings: View {
             .font(.callout)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func refresh() {
-        guard !isBusy else { return }
-        let latest = SMAppService.mainApp.status
-        if latest != status { errorMessage = nil }
-        status = latest
-    }
-
-    private func setLoginItem(_ enable: Bool) {
-        guard !isBusy, enable != isRegistered else { return }
-        isBusy = true
-        errorMessage = nil
-        Task {
-            var failure: String?
-            do {
-                try await Self.updateLoginItem(enable)
-            } catch {
-                failure = error.localizedDescription
-            }
-            status = SMAppService.mainApp.status
-            // 등록 직후의 승인 대기는 오류가 아니라 상태 안내로 표시합니다.
-            if let failure, !(enable && isRegistered) {
-                errorMessage = "로그인 항목을 \(enable ? "등록" : "해제")하지 못했습니다. \(failure)"
-            }
-            isBusy = false
-        }
-    }
-
-    // SMAppService 인스턴스가 액터 경계를 넘지 않도록 내부에서 가져옵니다.
-    private nonisolated static func updateLoginItem(_ enable: Bool) async throws {
-        if enable {
-            try SMAppService.mainApp.register()
-        } else {
-            try await SMAppService.mainApp.unregister()
-        }
     }
 }

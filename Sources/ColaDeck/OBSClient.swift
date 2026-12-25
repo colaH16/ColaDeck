@@ -94,15 +94,19 @@ final class OBSClient: ObservableObject {
         begin(nil, remember: false)
     }
 
-    func forget() {
-        guard !active, !vaultBusy, unlocked else { return }
+    /// Only a confirmed deletion ends the connection and calls `onDeleted`.
+    func forget(onDeleted: @escaping @MainActor () -> Void = {}) {
+        guard !vaultBusy, unlocked else { return }
         vaultBusy = true
         Task {
             defer { vaultBusy = false }
-            do {
-                try await vault.remove()
-                vaultNotice = "저장된 로그인을 삭제했습니다."
-            } catch { vaultNotice = "저장된 로그인을 삭제하지 못했습니다." }
+            do { try await vault.remove() } catch {
+                vaultNotice = "저장된 로그인을 삭제하지 못했습니다. 연결과 시작 설정은 그대로입니다."
+                return
+            }
+            disconnect()
+            onDeleted()
+            vaultNotice = "저장된 로그인을 삭제하고 연결을 끊었습니다."
         }
     }
 
@@ -118,6 +122,9 @@ final class OBSClient: ObservableObject {
                 let login: OBSLogin
                 if let credentials { login = credentials }
                 else {
+                    // A deletion that is already running ends this attempt if it succeeds.
+                    while vaultBusy { try await Task.sleep(for: .milliseconds(20)) }
+                    try Task.checkCancellation()
                     vaultBusy = true
                     defer { vaultBusy = false }
                     login = try await vault.read()
@@ -156,7 +163,7 @@ final class OBSClient: ObservableObject {
                 guard unlocked else { throw OBSFailure.offline }
                 if saveAfterAuth {
                     saveAfterAuth = false
-                    saveLogin(login)
+                    saveLogin(login, token: token)
                 }
                 startTimer(wire)
                 try await send(state.start(now: now), through: wire)
@@ -190,15 +197,27 @@ final class OBSClient: ObservableObject {
         }
     }
 
-    private func saveLogin(_ login: OBSLogin) {
-        vaultBusy = true
+    /// Waits for a running deletion, whose success ends this connection, so it cannot write the login
+    /// back. A failed deletion does not lose the save.
+    private func saveLogin(_ login: OBSLogin, token: UInt64) {
+        let afterDeletion = vaultBusy
+        if !afterDeletion { vaultBusy = true }
         Task {
+            if afterDeletion {
+                while vaultBusy, token == generation {
+                    do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                }
+                guard token == generation else { return }
+                vaultBusy = true
+            }
             defer { vaultBusy = false }
-            guard unlocked, active else { vaultNotice = "저장하지 않았습니다."; return }
+            // The result must not hide that the deletion failed.
+            let prefix = afterDeletion ? "이전 로그인을 삭제하지 못했습니다. 새 로그인은 " : ""
+            guard unlocked, active else { vaultNotice = prefix + "저장하지 않았습니다."; return }
             do {
                 try await vault.save(login)
-                vaultNotice = "키체인에 저장했습니다."
-            } catch { vaultNotice = "키체인에 저장하지 못했습니다." }
+                vaultNotice = prefix + "키체인에 저장했습니다."
+            } catch { vaultNotice = prefix + "키체인에 저장하지 못했습니다." }
         }
     }
 

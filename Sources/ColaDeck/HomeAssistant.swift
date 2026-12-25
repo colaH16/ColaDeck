@@ -29,7 +29,7 @@ final class HomeAssistant: ObservableObject {
     var onDisplayChange: (() -> Void)?
     var usingLocalHTTP: Bool { credentials?.isLocalHTTP == true }
     private var credentials: HACredentials?
-    private let vault = HAVault()
+    private let vault: any HACredentialStore
     private let makeSocket: (URL) -> any HASocket
     private let console: () -> ConsoleSession
     private let now: () -> TimeInterval
@@ -45,12 +45,14 @@ final class HomeAssistant: ObservableObject {
     private var ping: Int?
     private var pending: [String: Pending] = [:]
     private var cooldown: [String: TimeInterval] = [:]
-    private var vaultBusy = false
+    @Published private(set) var vaultBusy = false
 
     init(makeSocket: @escaping (URL) -> any HASocket = { LiveSocket(endpoint: $0) },
          console: @escaping () -> ConsoleSession = ConsoleSession.current,
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         automaticTimer: Bool = true) {
+         automaticTimer: Bool = true,
+         vault: any HACredentialStore = HAVault()) {
+        self.vault = vault
         self.makeSocket = makeSocket
         self.console = console
         self.now = now
@@ -133,7 +135,12 @@ final class HomeAssistant: ObservableObject {
         if credentials != nil { retry() }
     }
 
-    func systemDidWake() {
+    func systemDidWake() { retryNow() }
+
+    var isWaitingToRetry: Bool { phase == .retry }
+
+    /// Skips the rest of the wait, which can last a minute. Uses only the login already in memory.
+    func retryNow() {
         if phase == .retry { start() }
     }
 
@@ -317,14 +324,19 @@ final class HomeAssistant: ObservableObject {
         } catch { notice = "키체인 저장 실패" }
     }
 
-    func forget() async {
+    /// Only a confirmed deletion ends the connection and calls `onDeleted`.
+    func forget(onDeleted: @escaping @MainActor () -> Void = {}) {
         guard !vaultBusy, console() == .unlocked else { return }
         vaultBusy = true
-        defer { vaultBusy = false }
-        disconnect()
-        do {
-            try await vault.remove()
-            notice = "저장된 연결을 삭제했습니다."
-        } catch { notice = "키체인 삭제 실패" }
+        Task {
+            defer { vaultBusy = false }
+            do { try await vault.remove() } catch {
+                notice = "저장된 로그인을 삭제하지 못했습니다. 연결과 시작 설정은 그대로입니다."
+                return
+            }
+            disconnect()
+            onDeleted()
+            notice = "저장된 로그인을 삭제하고 연결을 끊었습니다."
+        }
     }
 }

@@ -9,6 +9,8 @@ private actor ClientTestVault: OBSCredentialStore {
     private(set) var saves = 0
     private(set) var removals = 0
     private let denySave: Bool
+    private var holdsRemoval = false
+    private var deniesRemoval = false
 
     init(denySave: Bool = false) { self.denySave = denySave }
 
@@ -23,10 +25,19 @@ private actor ClientTestVault: OBSCredentialStore {
         self.login = login
     }
 
-    func remove() {
+    func remove() async throws {
         removals += 1
+        while holdsRemoval { try await Task.sleep(for: .milliseconds(3)) }
+        if deniesRemoval { throw OBSVaultError.denied }
         login = nil
     }
+
+    func holdRemoval(denied: Bool) {
+        holdsRemoval = true
+        deniesRemoval = denied
+    }
+
+    func finishRemoval() { holdsRemoval = false }
 
     var port: UInt16? { login?.port }
 }
@@ -340,6 +351,60 @@ struct OBSClientTests {
         #expect(port == nil)
         #expect(!client.vaultNotice.contains("mock-obs-login"))
         #expect(client.ready && host.attempts == 1)
+    }
+
+    enum DeletionEnd: CaseIterable, Sendable { case failed, succeeded, locked, disconnected, reconnected }
+
+    // Authentication succeeds while the deletion of the older login is still running.
+    @Test(arguments: DeletionEnd.allCases)
+    func requestedSaveWaitsForARunningDeletion(_ end: DeletionEnd) async throws {
+        let host = ClientTestHost()
+        try await host.vault.save(OBSLogin(port: 4000, password: "mock-old-login"))
+        await host.vault.holdRemoval(denied: end != .succeeded)
+        host.first.holdAuthentication = true
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client, remember: true)
+        try await waitUntil { host.first.opening }
+        client.forget()
+        host.first.holdAuthentication = false
+        try await waitForOutputs(client)
+        let savesDuringDeletion = await host.vault.saves
+        #expect(client.vaultBusy && savesDuringDeletion == 1)
+
+        if end == .locked { host.session = .locked }
+        if end == .disconnected || end == .reconnected { client.disconnect() }
+        await host.vault.finishRemoval()
+        switch end {
+        case .failed, .locked:
+            try await waitUntil { !client.vaultBusy && client.vaultNotice.contains("새 로그인") }
+            // A save that was refused while locked must not follow after the unlock.
+            host.session = .unlocked
+        case .succeeded, .disconnected:
+            try await waitUntil { !client.vaultBusy && !client.active }
+        case .reconnected:
+            try await waitUntil { !client.vaultBusy }
+            connect(client)
+            try await waitForOutputs(client)
+        }
+        try await Task.sleep(for: .milliseconds(60))
+
+        let saves = await host.vault.saves
+        let port = await host.vault.port
+        let removals = await host.vault.removals
+        #expect(saves == (end == .failed ? 2 : 1) && removals == 1)
+        switch end {
+        case .failed: #expect(port == 4556)
+        case .succeeded: #expect(port == nil)
+        case .locked, .disconnected, .reconnected: #expect(port == 4000)
+        }
+        #expect(client.active == (end != .succeeded && end != .disconnected))
+        #expect(host.attempts == (end == .reconnected ? 2 : 1))
+        #expect(!client.vaultBusy)
+        if end == .failed || end == .locked {
+            #expect(client.vaultNotice.contains("삭제하지 못했습니다"))
+            #expect(client.vaultNotice.contains(end == .failed ? "저장했습니다" : "저장하지 않았습니다"))
+        }
     }
 
     @Test func blockedInputAndCancelledHoldCannotSend() async throws {

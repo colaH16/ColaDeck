@@ -169,7 +169,13 @@ internal struct HACredentials: Codable, Sendable, CustomStringConvertible,
     }
 }
 
-internal actor HAVault {
+internal protocol HACredentialStore: Sendable {
+    func read() async throws -> HACredentials
+    func save(_ credentials: HACredentials) async throws
+    func remove() async throws
+}
+
+internal actor HAVault: HACredentialStore {
     // Omitting kSecUseDataProtectionKeychain selects the file-based keychain (no entitlements).
     private var query: [CFString: Any] {
         [kSecClass: kSecClassGenericPassword,
