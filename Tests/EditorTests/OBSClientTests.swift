@@ -766,12 +766,12 @@ struct OBSClientTests {
         var sent: [Sent] = []
         client.onRequestSent = { sent.append(Sent(key: $0, started: $1)) }
         let pressed = HIDReport.now
-        let targets = client.targets(at: pressed)
+        let targets = client.targets(at: pressed, screen: .unlocked)
         let target = try #require(targets.record)
 
         // A cancelled press must not lend its key to a later command without one.
         host.first.deferredStatus = .recordStatus
-        let first = client.runShort(.record, expecting: target, key: 4, started: pressed)
+        let first = client.runShort(.record, expecting: target, screen: .unlocked, key: 4, started: pressed)
         #expect(first)
         try await waitUntil { host.first.deferredResponse != nil }
         let reply = try #require(host.first.deferredResponse)
@@ -780,12 +780,12 @@ struct OBSClientTests {
         host.first.emit(reply)
         try await Task.sleep(for: .milliseconds(40))
         #expect(sent.isEmpty && host.first.controls.isEmpty)
-        let second = client.runShort(.record, expecting: target)
+        let second = client.runShort(.record, expecting: target, screen: .unlocked)
         #expect(second)
         try await waitUntil { host.first.controls == [.split] && !client.state.recordBusy }
         #expect(sent.isEmpty)
 
-        let third = client.runShort(.record, expecting: target, key: 4, started: pressed)
+        let third = client.runShort(.record, expecting: target, screen: .unlocked, key: 4, started: pressed)
         #expect(third)
         try await waitUntil { host.first.controls.count == 2 && !client.state.recordBusy }
         #expect(sent == [Sent(key: 4, started: pressed)])

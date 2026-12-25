@@ -475,7 +475,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                     showPage(openedBy: key, started: time, from: depth)
                     return
                 }
-                outputs = obs.targets(at: time)
+                outputs = obs.targets(at: time, screen: screen.session)
             }
             let outcome = keys.input(down: down, held: held, physical: physical, entries: screen.entries,
                                      commonTiming: board.usesCommonTiming, settings: board.timing,
@@ -588,8 +588,10 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         case .obs(let output):
             if let target = press.outputs[output] {
                 // The client reports the request once it is really sent.
-                _ = obs.runShort(output, expecting: target, key: press.key, started: press.started)
+                _ = obs.runShort(output, expecting: target, screen: screen.session, key: press.key,
+                                 started: press.started)
             } else {
+                // Also requires both the frame and the console to be unlocked.
                 _ = launcher.consume(action, screen: screen.session)
             }
         case .discord(let binding):

@@ -369,8 +369,10 @@ final class OBSClient: ObservableObject {
     }
 
     /// What a key pressed at `time` may control. Taken at key-down and required by `runShort`.
-    func targets(at time: TimeInterval) -> OBSKeys.Targets {
-        guard connection != nil, unlocked else { return OBSKeys.Targets() }
+    /// `screen` is the session of the pressed frame. It can lag behind the console after an unlock,
+    /// so both must be unlocked.
+    func targets(at time: TimeInterval, screen: ConsoleSession) -> OBSKeys.Targets {
+        guard screen == .unlocked, connection != nil, unlocked else { return OBSKeys.Targets() }
         func target(_ action: OBSAction) -> OBSKeys.Target? {
             guard ready, time >= latestChange(of: action) else { return nil }
             return OBSKeys.target(of: action, in: OBSKeys.Snapshot(state))
@@ -381,10 +383,11 @@ final class OBSClient: ObservableObject {
     /// Runs only the short command, and only if the output has not changed since key-down.
     /// True means accepted for the status check. `onRequestSent` reports the actual send, and only
     /// if both `key` and its key-down time `started` are given.
+    /// Refused unless both the frame's session `screen` and the console are unlocked.
     @discardableResult
-    func runShort(_ action: OBSAction, expecting target: OBSKeys.Target, key: Int? = nil,
-                  started: TimeInterval? = nil) -> Bool {
-        guard ready, unlocked, !hasPress, let wire = connection,
+    func runShort(_ action: OBSAction, expecting target: OBSKeys.Target, screen: ConsoleSession,
+                  key: Int? = nil, started: TimeInterval? = nil) -> Bool {
+        guard screen == .unlocked, ready, unlocked, !hasPress, let wire = connection,
               OBSKeys.target(of: action, in: OBSKeys.Snapshot(state)) == target else { return false }
         guard let request = target.output.shortRequest else {
             keys.showPaused()

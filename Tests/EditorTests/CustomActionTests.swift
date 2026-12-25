@@ -79,13 +79,69 @@ struct CustomActionTests {
         let wire = CustomActionWire()
         let client = try await connected(wire)
         defer { client.disconnect() }
-        let targets = client.targets(at: HIDReport.now)
+        let targets = client.targets(at: HIDReport.now, screen: .unlocked)
         let record = try #require(targets.record), buffer = try #require(targets.buffer)
-        #expect(client.runShort(.record, expecting: record))
+        #expect(client.runShort(.record, expecting: record, screen: .unlocked))
         try await waitUntil { !client.state.recordBusy }
-        #expect(client.runShort(.buffer, expecting: buffer))
+        #expect(client.runShort(.buffer, expecting: buffer, screen: .unlocked))
         try await waitUntil { !client.state.bufferBusy }
         #expect(wire.controls == [.split, .saveReplay])
+    }
+
+    /// Presses and releases a key with two OBS actions and returns the press that was decided.
+    private func decide(_ client: OBSClient, longPress: Bool, screen: ConsoleSession) throws -> HAKeys.Press {
+        var entry = Entry(tile: Tile(title: "OBS", symbol: "video", colorIndex: 0))
+        entry.action = .obs(.record)
+        entry.longAction = .obs(.buffer)
+        var keys = HAKeys()
+        let start = HIDReport.now
+        let down = keys.input(down: [0], held: [0], physical: [0], entries: [entry], commonTiming: false,
+                              generation: 0, outputs: client.targets(at: start, screen: screen), now: start)
+        #expect(down == .none)
+        let up = keys.input(down: [], held: [], physical: [], entries: [entry], commonTiming: false,
+                            generation: 0, outputs: OBSKeys.Targets(), now: start + (longPress ? 2 : 0.1))
+        guard case .run(let press, let long) = up else {
+            throw OBSFailure.offline
+        }
+        #expect(long == longPress)
+        return press
+    }
+
+    // The console can already be unlocked while the deck still shows the locked frame.
+    @Test(arguments: [ConsoleSession.locked, .unknown], [false, true])
+    func lockedFrameNeverRunsCustomOBSAction(screen: ConsoleSession, longPress: Bool) async throws {
+        let wire = CustomActionWire()
+        let client = try await connected(wire)
+        defer { client.disconnect() }
+        let output: OBSAction = longPress ? .buffer : .record
+        let press = try decide(client, longPress: longPress, screen: screen)
+        #expect(press.outputs == OBSKeys.Targets())
+
+        // Without a target the controller falls back to the launcher.
+        let launcher = ServiceLauncher(running: { _ in false },
+                                       locate: { _ in Issue.record("Unexpected launch"); return nil },
+                                       verify: { _, _ in false },
+                                       launch: { _ in Issue.record("Unexpected launch") }, session: { .unlocked })
+        #expect(launcher.consume(press.action(longPress: longPress), screen: screen))
+
+        // Even a valid target must not be used from such a frame.
+        let target = try #require(client.targets(at: HIDReport.now, screen: .unlocked)[output])
+        #expect(!client.runShort(output, expecting: target, screen: screen))
+        #expect(!client.state.recordBusy && !client.state.bufferBusy)
+        #expect(wire.controls.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func unlockedFrameRunsTheChosenCustomOBSAction(longPress: Bool) async throws {
+        let wire = CustomActionWire()
+        let client = try await connected(wire)
+        defer { client.disconnect() }
+        let output: OBSAction = longPress ? .buffer : .record
+        let press = try decide(client, longPress: longPress, screen: .unlocked)
+        let target = try #require(press.outputs[output])
+        #expect(client.runShort(output, expecting: target, screen: .unlocked, key: press.key, started: press.started))
+        try await waitUntil { !client.state.recordBusy && !client.state.bufferBusy }
+        #expect(wire.controls == [longPress ? .saveReplay : .split])
     }
 
     @Test func changedOrLostOutputIsNotControlled() async throws {
@@ -93,18 +149,18 @@ struct CustomActionTests {
         let client = try await connected(wire)
         defer { client.disconnect() }
         let pressed = HIDReport.now
-        let targets = client.targets(at: pressed)
+        let targets = client.targets(at: pressed, screen: .unlocked)
         let record = try #require(targets.record), buffer = try #require(targets.buffer)
         // Stopped and restarted: the state looks the same but is a different recording.
         let revision = client.state.recordRevision
         wire.emit(.recording(active: false, paused: false))
         wire.emit(.recording(active: true, paused: false))
         try await waitUntil { client.state.recordRevision >= revision + 2 && client.state.recording == .recording }
-        #expect(!client.runShort(.record, expecting: record))
-        #expect(client.targets(at: pressed).record == nil)
+        #expect(!client.runShort(.record, expecting: record, screen: .unlocked))
+        #expect(client.targets(at: pressed, screen: .unlocked).record == nil)
         client.disconnect()
-        #expect(!client.runShort(.buffer, expecting: buffer))
-        #expect(client.targets(at: HIDReport.now) == OBSKeys.Targets())
+        #expect(!client.runShort(.buffer, expecting: buffer, screen: .unlocked))
+        #expect(client.targets(at: HIDReport.now, screen: .unlocked) == OBSKeys.Targets())
         #expect(wire.controls.isEmpty)
     }
 
