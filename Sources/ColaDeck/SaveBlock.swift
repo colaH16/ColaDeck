@@ -29,6 +29,8 @@ enum SaveBlock: Equatable, Sendable {
     case missingSensor
     case invalidThreshold
     case invalidTarget(LocalKind, longPress: Bool)
+    /// The multi-action is not in the library anymore.
+    case missingMulti(longPress: Bool)
     case invalidIcon
     /// The draft is invalid for a reason that has no message of its own.
     case other
@@ -36,7 +38,7 @@ enum SaveBlock: Equatable, Sendable {
     var place: Place? {
         switch self {
         case .conflict, .unavailable, .preview, .unchanged, .other: return nil
-        case .awaitsAction, .awaitsTarget, .invalidTarget: return .input
+        case .awaitsAction, .awaitsTarget, .invalidTarget, .missingMulti: return .input
         case .missingTitle, .whitespaceTitle, .titleTooLong, .titleTooLarge, .subtitleTooLong, .subtitleTooLarge,
              .missingSensor, .invalidThreshold, .invalidIcon: return .display
         }
@@ -84,6 +86,8 @@ enum SaveBlock: Equatable, Sendable {
             case .media: return "‘\(slot)’의 미디어 동작을 다시 고르세요."
             case .shortcut: return "‘\(slot)’의 단축키와 받는 앱을 다시 고르세요."
             }
+        case .missingMulti(let longPress):
+            return "‘\(longPress ? "길게 누르기" : "짧게 누르기")’의 다중 동작을 찾을 수 없습니다. 다시 고르세요."
         case .invalidIcon: return "아이콘과 강조 색을 다시 고르세요."
         case .other: return "저장할 수 없는 설정이 있습니다. 표시와 입력 설정을 확인하세요."
         }
@@ -101,6 +105,10 @@ extension EditorModel {
         guard isDirty else {
             guard isSelectionOccupied else { return .missingTitle(isNew: true) }
             return awaitsTarget ? .awaitsTarget : .unchanged
+        }
+        // Only the board knows its multi-actions, so the draft is valid without them.
+        if draft.isValid, let longPress = [false, true].first(where: { runsMissingMulti(longPress: $0) }) {
+            return .missingMulti(longPress: longPress)
         }
         return draft.firstProblem(isNew: !isSelectionOccupied)
     }

@@ -34,31 +34,46 @@ struct LocalExecutor {
     /// Checks the console again right before dispatch, since the lookups before it take time.
     /// `onFailure` runs later if macOS accepts the request but then cannot open the target.
     func perform(_ action: LocalAction, onFailure: @escaping @MainActor () -> Void = {}) -> Bool {
-        guard unlocked, action.isValid else { return false }
-        switch action {
-        case .app(let path):
-            guard let app = system.resolve(path, as: .app), unlocked else { return false }
+        switch request(for: action) {
+        case .launch(let app)?:
             system.launch(app, onFailure: onFailure)
             return true
+        case .open(let item, with: let app)?:
+            system.open(item, with: app, onFailure: onFailure)
+            return true
+        case .media(let media)?:
+            return perform(media)
+        case nil:
+            return false
+        }
+    }
+
+    /// Applies every rule of a key press but sends nothing. Nil if the action must not run.
+    /// The console was checked last, so the caller has to use the result at once.
+    func request(for action: LocalAction) -> LocalRequest? {
+        guard unlocked, action.isValid, let request = lookUp(action), unlocked else { return nil }
+        return request
+    }
+
+    private func lookUp(_ action: LocalAction) -> LocalRequest? {
+        switch action {
+        case .app(let path):
+            return system.resolve(path, as: .app).map { .launch($0) }
         case .file(let path):
             guard let file = system.resolve(path, as: .file), let handler = system.handler(for: file),
-                  let id = handler.id?.lowercased(), !Self.runners.contains(id), unlocked else { return false }
-            system.open(file, with: handler.url, onFailure: onFailure)
-            return true
+                  let id = handler.id?.lowercased(), !Self.runners.contains(id) else { return nil }
+            return .open(file, with: handler.url)
         case .folder(let path):
-            guard let folder = system.resolve(path, as: .folder), let finder = system.finder(),
-                  unlocked else { return false }
-            system.open(folder, with: finder, onFailure: onFailure)
-            return true
+            guard let folder = system.resolve(path, as: .folder), let finder = system.finder() else { return nil }
+            return .open(folder, with: finder)
         case .url(let text):
-            guard let url = URL(string: text), let browser = system.browser(), unlocked else { return false }
-            system.open(url, with: browser, onFailure: onFailure)
-            return true
+            guard let url = URL(string: text), let browser = system.browser() else { return nil }
+            return .open(url, with: browser)
         case .media(let media):
-            return perform(media)
+            return .media(media)
         case .shortcut:
-            // Needs the recipient from the key-down, which only `ShortcutKeys` has.
-            return false
+            // Needs the recipient from the key-down, which only `ShortcutKeys` and `MultiLocal` have.
+            return nil
         }
     }
 
@@ -100,6 +115,13 @@ struct LocalExecutor {
         guard let output = system.output(), let muted = output.muted, unlocked else { return false }
         return output.setMuted(!muted)
     }
+}
+
+/// A checked action with its real target.
+enum LocalRequest: Equatable {
+    case launch(URL)
+    case open(URL, with: URL)
+    case media(MediaAction)
 }
 
 /// Everything that touches macOS, replaced by a fake in tests.
@@ -248,7 +270,10 @@ final class PathProbe: Sendable {
     }
 }
 
-private struct MacSystem: LocalSystem {
+struct MacSystem: LocalSystem {
+    /// What macOS calls on a background queue once opening has ended.
+    typealias Completion = @Sendable (NSRunningApplication?, (any Error)?) -> Void
+
     func resolve(_ path: String, as kind: LocalPath.Kind) -> URL? {
         PathProbe.shared.check(path, as: kind)
     }
@@ -269,17 +294,24 @@ private struct MacSystem: LocalSystem {
     }
 
     func launch(_ app: URL, onFailure: @escaping @MainActor () -> Void) {
+        start(app, handler: LocalExecutor.completion(onFailure))
+    }
+
+    func open(_ item: URL, with app: URL, onFailure: @escaping @MainActor () -> Void) {
+        start(item, with: app, handler: LocalExecutor.completion(onFailure))
+    }
+
+    func start(_ app: URL, handler: @escaping Completion) {
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = false
         // Only the chosen app, not another copy with the same identifier.
         config.allowsRunningApplicationSubstitution = false
-        NSWorkspace.shared.openApplication(at: app, configuration: config,
-                                           completionHandler: LocalExecutor.completion(onFailure))
+        NSWorkspace.shared.openApplication(at: app, configuration: config, completionHandler: handler)
     }
 
-    func open(_ item: URL, with app: URL, onFailure: @escaping @MainActor () -> Void) {
+    func start(_ item: URL, with app: URL, handler: @escaping Completion) {
         NSWorkspace.shared.open([item], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration(),
-                                completionHandler: LocalExecutor.completion(onFailure))
+                                completionHandler: handler)
     }
 
     /// Only reads the permission. Never prompts for it.

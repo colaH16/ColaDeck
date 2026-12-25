@@ -295,7 +295,8 @@ struct StoredBoard {
 
     /// Keeps only positions and known list names from a coding path.
     private static func location(at path: [any CodingKey]) -> String? {
-        let lists: Set = ["pages", "panels", "slots", "presets", "presetPositions", "normal", "locked"]
+        let lists: Set = ["pages", "panels", "slots", "presets", "presetPositions", "normal", "locked",
+                          "multis", "steps"]
         var parts: [String] = []
         var name = "item"
         for key in path {

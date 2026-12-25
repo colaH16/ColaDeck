@@ -1,6 +1,20 @@
 import Combine
 import DeckCore
 import Foundation
+import os
+
+extension OBSRequest {
+    init(_ command: MultiOutput) {
+        switch command {
+        case .startRecord: self = .startRecord
+        case .splitRecord: self = .split
+        case .stopRecord: self = .stopRecord
+        case .startBuffer: self = .startBuffer
+        case .saveBuffer: self = .saveReplay
+        case .stopBuffer: self = .stopBuffer
+        }
+    }
+}
 
 /// Owns one authenticated connection. No user action is queued across connections.
 @MainActor
@@ -33,6 +47,20 @@ final class OBSClient: ObservableObject {
     /// Two outputs may report out of order, so compare the time with the current press.
     var onRequestSent: ((Int, TimeInterval) -> Void)?
     var onDisplayChange: (() -> Void)?
+
+    /// A list command that waits for its result.
+    private struct ListCommand {
+        /// Whether it may still be sent.
+        let isValid: @MainActor () -> Bool
+        var isSent = false
+        /// What was known when the connection ended after the command had been sent.
+        var interrupted: MultiResult?
+    }
+    /// The running list commands by their ticket.
+    private var lists: [UUID: ListCommand] = [:]
+    /// Limits a list command as a whole, including the wait for a busy output. The state has shorter
+    /// limits for each response.
+    static let listLimit: TimeInterval = 30
 
     private let wireFactory: () -> any OBSWire
     private let vault: any OBSCredentialStore
@@ -247,7 +275,17 @@ final class OBSClient: ObservableObject {
             switch request {
             case .version, .recordStatus, .bufferStatus: break
             default:
+                // The last check before the write. Nothing suspends between them.
+                let ticket = state.listTicket(for: request)
+                if let ticket, !unlocked || lists[ticket]?.isValid() != true {
+                    let previous = state
+                    state.refuseList(ticket)
+                    refresh(previous, duringInput: true)
+                    continue
+                }
                 guard unlocked else { throw OBSFailure.offline }
+                // Set before the write, because even a failed one may have reached OBS.
+                if let ticket { lists[ticket]?.isSent = true }
             }
             let stopKey = pendingStops[request]
             // Taken before the wait, so a later press cannot be mistaken for this one.
@@ -283,6 +321,7 @@ final class OBSClient: ObservableObject {
     }
 
     private func closeConnection() {
+        interruptLists()
         timer?.cancel()
         timer = nil
         noticeTimer?.cancel()
@@ -357,11 +396,80 @@ final class OBSClient: ObservableObject {
             if request == .stopRecord || request == .stopBuffer { pendingStops[request] = origin?.key }
         }
         refresh(previous, duringInput: true)
-        // Only a read may be scheduled here. The matching response decides whether to write.
+        read(queries, through: wire)
+    }
+
+    /// Only a read may be scheduled here. The matching response decides whether to write.
+    private func read(_ queries: [(OBSRequest, String)], through wire: any OBSWire) {
         Task {
             do { try await send(queries, through: wire) }
             catch { if connection === wire { wire.close() } }
         }
+    }
+
+    // MARK: Multi actions
+
+    /// An authenticated connection has reported both outputs, and the console is unlocked.
+    var multiReady: Bool { connection != nil && ready && unlocked }
+
+    /// Runs one explicit command and waits until OBS has confirmed its result. A state that already
+    /// holds counts as done. Nothing is sent once `isValid` is false or the task is cancelled, and
+    /// nothing is ever sent twice.
+    func multiOutput(_ command: MultiOutput, isValid: @escaping @MainActor () -> Bool) async -> MultiResult {
+        // Set at once by a cancellation, which the main actor may notice only after the next message.
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await runList(OBSRequest(command)) { cancelled.withLock { $0 } ? false : isValid() }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    private func runList(_ request: OBSRequest, isValid: @escaping @MainActor () -> Bool) async -> MultiResult {
+        let stopped = MultiResult.blocked("실행 조건이 바뀌어 OBS 동작을 중단했습니다.")
+        guard isValid(), unlocked else { return stopped }
+        guard multiReady, let wire = connection else { return .blocked("OBS가 연결되어 있지 않습니다.") }
+        let ticket = UUID()
+        let limit = now + Self.listLimit
+        defer { endList(ticket) }
+        while true {
+            // The loss itself may have ended the permission, so `interruptLists` checked it just before.
+            if !Task.isCancelled, let result = lists[ticket]?.interrupted { return result }
+            guard isValid(), unlocked else {
+                if lists[ticket]?.isSent == true {
+                    return .blocked("OBS 요청은 이미 보냈습니다. 다시 누르기 전에 결과를 확인하세요.")
+                }
+                return stopped
+            }
+            if let result = state.listResult(ticket) { return result }
+            guard connection === wire else { return .blocked("OBS 연결이 끊겨 중단했습니다.") }
+            guard now < limit else { return .unknown("OBS 응답을 제시간에 확인하지 못했습니다.") }
+            if lists[ticket] == nil, state.acceptsList(request) {
+                lists[ticket] = ListCommand(isValid: isValid)
+                let previous = state
+                let queries = state.performList(request, ticket: ticket, now: now)
+                refresh(previous, duringInput: true)
+                if !queries.isEmpty { read(queries, through: wire) }
+                continue
+            }
+            // A cancelled sleep returns at once, and then `isValid` is false.
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    /// Runs before the connection ends, while a permission that depends on it still holds. Commands that
+    /// were not sent or are no longer wanted are left to `runList`, which reports them as blocked.
+    private func interruptLists() {
+        for (ticket, list) in lists where list.isSent && session() == .unlocked && list.isValid() {
+            lists[ticket]?.interrupted = state.listResult(ticket) ?? .unknown("결과 확인 전에 OBS 연결이 끊겼습니다.")
+        }
+    }
+
+    private func endList(_ ticket: UUID) {
+        lists[ticket] = nil
+        let previous = state
+        state.abandonList(ticket)
+        refresh(previous, duringInput: true)
     }
 
     // MARK: Custom keys

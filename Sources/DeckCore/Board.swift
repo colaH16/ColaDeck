@@ -8,8 +8,11 @@ public enum BoardError: Error, Equatable, Sendable {
     case unknownPage
     case invalidIndex
     case protectedBackKey
-    /// Keys still open the folder; see `Board.references(to:)`.
+    /// Keys or multi-actions still open the folder; see `Board.references(to:)` and `Board.multis(opening:)`.
     case folderInUse
+    case unknownMulti
+    /// Keys still run the multi-action; see `Board.multiReferences(to:)`.
+    case multiInUse
     case panelLimitExceeded
     case depthLimitExceeded
     case invalidStructure
@@ -50,7 +53,7 @@ public struct Entry: Codable, Equatable, Sendable {
     }
 }
 
-/// A key that opens a folder.
+/// A key gesture that opens a folder or runs a multi-action.
 public struct FolderReference: Hashable, Sendable {
     /// The page or folder that holds the key.
     public let page: UUID
@@ -122,11 +125,19 @@ public struct Board: Codable, Equatable, Sendable {
     private var storedTiming: LongPressSettings? = LongPressSettings()
     /// Stored in depth-first order from the pages, followed by folders that no page leads to.
     private var panels: [Panel]
+    /// The shared multi-actions in the order they were added, including those that no key runs.
+    public private(set) var multis: [MultiAction] {
+        get { storedMultis ?? [] }
+        set { storedMultis = newValue.isEmpty ? nil : newValue }
+    }
+    /// Nil instead of empty, so boards without multi-actions are stored as they were before these existed.
+    private var storedMultis: [MultiAction]?
 
     private enum CodingKeys: String, CodingKey {
         case pages, normalStart, lockedStart, usesCommonTiming
         case storedTiming = "timing"
         case panels
+        case storedMultis = "multis"
     }
 
     /// Creates a single root page of hidden regular keys, ignoring tiles past the last slot.
@@ -163,18 +174,40 @@ public struct Board: Codable, Equatable, Sendable {
         panel(id)?.source
     }
 
+    /// The keys that open this folder directly. Multi-actions that end in it are in `multis(opening:)`.
     public func references(to id: UUID) -> [FolderReference] {
-        panels.flatMap { panel in
-            panel.slots.enumerated().flatMap { index, entry in
-                [false, true].filter { entry?.link(longPress: $0) == id }
-                    .map { FolderReference(page: panel.id, index: index, isLong: $0) }
-            }
-        }
+        references { $0.link(longPress: $1) == id }
     }
 
     /// The first panel that opens this folder. Shared folders can have others.
+    /// Keys that open it directly come before multi-actions.
     public func parent(of id: UUID) -> UUID? {
-        panels.first { $0.links.contains(id) }?.id
+        if let panel = panels.first(where: { $0.links.contains(id) }) { return panel.id }
+        let lists = Set(multis(opening: id).map(\.id))
+        return panels.first { panel in
+            panel.slots.contains { entry in entry?.multis.contains(where: lists.contains) == true }
+        }?.id
+    }
+
+    public func multi(_ id: UUID) -> MultiAction? {
+        multis.first { $0.id == id }
+    }
+
+    /// The keys that run this multi-action.
+    public func multiReferences(to id: UUID) -> [FolderReference] {
+        references { $0.multi(longPress: $1) == id }
+    }
+
+    /// The multi-actions that end in this folder, whether or not a key runs them.
+    public func multis(opening folder: UUID) -> [MultiAction] {
+        multis.filter { $0.folder == folder }
+    }
+
+    /// The folder or page that a multi-action ends in, or nil if it has none or no key on `page` runs it.
+    /// Kept apart from `destination`, since only a finished run may go there, and never while locked.
+    public func multiDestination(from page: UUID, action id: UUID) -> UUID? {
+        guard panel(page)?.slots.contains(where: { $0?.multis.contains(id) == true }) == true else { return nil }
+        return multi(id)?.destination
     }
 
     /// Always returns 15 slots; unknown panels, and panels no locked route leads to, are blank.
@@ -242,6 +275,10 @@ public struct Board: Codable, Equatable, Sendable {
                 if isShown, let account = entry.effectiveService?.quotaTarget { accounts.insert(account) }
                 for longPress in [false, true] {
                     if !locked || entry.visible, let step = entry.pageStep(longPress: longPress) { found.insert(step) }
+                    // Multi-actions never run while locked.
+                    if !locked, let folder = entry.multi(longPress: longPress).flatMap(multi)?.folder {
+                        found.formUnion(visit(folder))
+                    }
                     // The rule of `canEnter`, without searching a route to `id` again: the walk is one.
                     guard let target = entry.link(longPress: longPress).flatMap({ known[$0] }),
                           !locked || Self.opensWhileLocked(entry, target, longPress: longPress)
@@ -354,17 +391,18 @@ public struct Board: Codable, Equatable, Sendable {
     }
 
     /// Deletes a folder and its keys, but not the folders they open.
-    /// Throws `folderInUse` while any key still opens it.
+    /// Throws `folderInUse` while any key or multi-action, even an unused one, still opens it.
     public mutating func deleteFolder(_ id: UUID) throws {
         let position = try folderPosition(of: id)
-        guard references(to: id).isEmpty else { throw BoardError.folderInUse }
+        guard references(to: id).isEmpty, multis(opening: id).isEmpty else { throw BoardError.folderInUse }
         var draft = self
         draft.panels.remove(at: position)
         self = try draft.validated()
     }
 
     /// Copies a folder and every folder reachable from it. Nothing opens the copy yet, and
-    /// folders shared within the original are shared within the copy.
+    /// folders shared within the original are shared within the copy. Multi-actions belong to the
+    /// whole board: copied keys run the same ones, which still end in the original folders.
     public mutating func duplicateFolder(_ id: UUID, name: String) throws -> UUID {
         _ = try folderPosition(of: id)
         let copyID = UUID()
@@ -398,6 +436,28 @@ public struct Board: Codable, Equatable, Sendable {
         return copyID
     }
 
+    // MARK: - Multi-action edits
+
+    /// Adds a multi-action, or replaces the one with the same ID for every key that runs it.
+    public mutating func saveMulti(_ list: MultiAction) throws {
+        var draft = self
+        if let index = multis.firstIndex(where: { $0.id == list.id }) {
+            draft.multis[index] = list
+        } else {
+            draft.multis.append(list)
+        }
+        self = try draft.validated()
+    }
+
+    /// Throws `multiInUse` while any key still runs it.
+    public mutating func deleteMulti(_ id: UUID) throws {
+        guard multi(id) != nil else { throw BoardError.unknownMulti }
+        guard multiReferences(to: id).isEmpty else { throw BoardError.multiInUse }
+        var draft = self
+        draft.multis.removeAll { $0.id == id }
+        self = try draft.validated()
+    }
+
     // MARK: - Validation
 
     /// Checks the whole board and returns it in canonical order with derived visibility.
@@ -420,6 +480,20 @@ public struct Board: Codable, Equatable, Sendable {
             guard positions.updateValue(index, forKey: panel.id) == nil else {
                 location = "panels[\(index)]"
                 throw BoardError.invalidStructure
+            }
+        }
+        var lists = multis
+        var knownLists: [UUID: MultiAction] = [:]
+        for (index, list) in lists.enumerated() {
+            location = "multis[\(index)]"
+            lists[index].name = try Self.validName(list.name)
+            guard list.isValid, knownLists.updateValue(list, forKey: list.id) == nil else {
+                throw BoardError.invalidStructure
+            }
+            if let target = list.destination {
+                guard positions[target] != nil, roots.contains(target) == (list.folder == nil) else {
+                    throw BoardError.invalidStructure
+                }
             }
         }
         /// The number of levels at and below each finished panel. Visiting a shared folder only
@@ -459,7 +533,12 @@ public struct Board: Codable, Equatable, Sendable {
                 guard entry.display?.isValid ?? true else { throw BoardError.invalidStructure }
                 if entry.kind != .regular { entry.visible = entry.kind != .folder }
                 guard entry.hasValidService else { throw BoardError.invalidStructure }
-                for target in entry.links {
+                // The folder at the end of a multi-action counts like a direct link.
+                let ends = try entry.multis.compactMap { id -> UUID? in
+                    guard let list = knownLists[id] else { throw BoardError.invalidStructure }
+                    return list.folder
+                }
+                for target in entry.links + ends {
                     location = place
                     guard !roots.contains(target), let targetPosition = positions[target] else {
                         throw BoardError.invalidStructure
@@ -503,6 +582,7 @@ public struct Board: Codable, Equatable, Sendable {
 
         var result = self
         result.timing = timing
+        result.multis = lists
         result.panels = ordered
         return result
     }
@@ -550,7 +630,8 @@ public struct Board: Codable, Equatable, Sendable {
         }
     }
 
-    private static func validName(_ name: String) throws -> String {
+    /// The rule for names of folders and multi-actions.
+    static func validName(_ name: String) throws -> String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...maxNameLength).contains(trimmed.count), trimmed.utf8.count <= Tile.maxTitleBytes else {
             throw DeckError.invalidTitle
@@ -684,6 +765,16 @@ public struct Board: Codable, Equatable, Sendable {
         panels.first { $0.id == id }
     }
 
+    /// Every gesture, given as whether it is the long press, that matches.
+    private func references(where matches: (Entry, Bool) -> Bool) -> [FolderReference] {
+        panels.flatMap { panel in
+            panel.slots.enumerated().flatMap { index, entry in
+                [false, true].filter { isLong in entry.map { matches($0, isLong) } ?? false }
+                    .map { FolderReference(page: panel.id, index: index, isLong: $0) }
+            }
+        }
+    }
+
     private mutating func add(_ added: [Panel]) throws {
         let all = panels + added
         guard all.count <= Self.maxStoredPanels,
@@ -779,6 +870,16 @@ private extension Entry {
 
     var links: [UUID] {
         [false, true].compactMap { link(longPress: $0) }
+    }
+
+    /// The multi-action this key runs with the given gesture. Not a link: where it ends is up to the run.
+    func multi(longPress: Bool) -> UUID? {
+        guard kind == .regular, case .multi(let id)? = longPress ? longAction : action else { return nil }
+        return id
+    }
+
+    var multis: [UUID] {
+        [false, true].compactMap { multi(longPress: $0) }
     }
 
     /// The offset of the root page this key leads to with the given gesture, as in `Board.destination`.

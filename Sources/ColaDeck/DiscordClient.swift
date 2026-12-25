@@ -13,6 +13,10 @@ final class DiscordClient: ObservableObject {
     var hasPress: Bool { keys.busy }
     var needsShutdown: Bool { writing || keys.sent }
     var ready: Bool { voice != nil && !warning }
+    /// The connection can take a voice step. A key or another step may still be using it.
+    var multiReady: Bool { ready && !checking && !stopping && !sleeping && session() == .unlocked }
+    /// The longest wait for one voice step.
+    var multiLimit: Duration = .seconds(6)
     var onDisplayChange: (() -> Void)?
     /// Called at most once per press with its key and key-down time, after the first voice command
     /// of that press was sent. Reads, releases and cleanup never call it. A refusal by Discord may follow.
@@ -28,6 +32,8 @@ final class DiscordClient: ObservableObject {
     private var sending: Origin?
     private var job: Task<Void, Never>?
     private var keys = DiscordKeys()
+    /// Never set together with a press in `keys`.
+    private var multi: DiscordMulti?
     private var checking = false
     private var connectedAt = Double.infinity
     private var sleeping = false
@@ -215,6 +221,8 @@ final class DiscordClient: ObservableObject {
     private func loseConnection() {
         if writing || (keys.sent && keys.press?.action.temporary == true) { warning = true }
         keys = DiscordKeys()
+        multi?.loseConnection()
+        multi = nil
         origin = nil
         sending = nil
         writing = false
@@ -229,7 +237,7 @@ final class DiscordClient: ObservableObject {
             keys.updateHeld(held)
             return
         }
-        guard !checking, !warning, !stopping, !sleeping, let voice, time > connectedAt,
+        guard multi == nil, !checking, !warning, !stopping, !sleeping, let voice, time > connectedAt,
               down.count == 1, held == down, let index = down.first, entries.indices.contains(index),
               let entry = entries[index], entry.kind == .regular, let binding = entry.discord,
               entry.longAction == nil, screen != .unknown, screen == session() else { return }
@@ -242,12 +250,98 @@ final class DiscordClient: ObservableObject {
     @discardableResult
     func run(_ binding: DiscordBinding, key: Int, visible: Bool, screen: ConsoleSession,
              pressed: Double, time: Double) -> Bool {
-        guard !keys.busy, !binding.action.temporary, !checking, !warning, !stopping, !sleeping,
+        guard !keys.busy, multi == nil, !binding.action.temporary, !checking, !warning, !stopping, !sleeping,
               let voice, pressed > connectedAt, screen != .unknown, screen == session() else { return false }
         keys.begin(binding, key: key, visible: visible, session: screen, voice: voice, time: time)
         // `time` limits how old the command may be. Feedback belongs to the key-down.
         origin = keys.busy ? Origin(key: key, started: pressed) : nil
         return keys.busy
+    }
+
+    /// Brings the voice state to exactly what one step of a multi action names, on the current
+    /// connection only. `cancelInput` does not end it, because redrawing keys calls that too.
+    func multiVoice(_ command: MultiVoice, isValid: @escaping @MainActor () -> Bool) async -> MultiResult {
+        guard !Task.isCancelled, isValid(), !sleeping, session() == .unlocked else {
+            return .blocked(DiscordMulti.stopped)
+        }
+        guard !warning else { return .blocked(DiscordMulti.unconfirmed) }
+        guard multiReady, let voice else { return .blocked(DiscordMulti.offline) }
+        guard !keys.busy, multi == nil else { return .blocked(DiscordMulti.busy) }
+        let request = DiscordMulti(command, before: voice, isValid: isValid)
+        multi = request
+        let deadline = ContinuousClock.now + multiLimit
+        return await withTaskCancellationHandler {
+            while true {
+                if let result = request.result { return result }
+                if !request.isWanted {
+                    request.abandon()
+                } else if ContinuousClock.now >= deadline {
+                    request.finish(.unknown(DiscordMulti.unconfirmed))
+                } else {
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+            }
+        } onCancel: {
+            request.cancel()
+        }
+    }
+
+    private func end(_ request: DiscordMulti, _ result: MultiResult) {
+        request.finish(result)
+        if multi === request { multi = nil }
+    }
+
+    private func mayRun(_ request: DiscordMulti) -> Bool {
+        !stopping && !sleeping && !warning && session() == .unlocked && request.isWanted
+    }
+
+    /// Reads, sends at most one explicit change and reads again. A connection failure is thrown
+    /// with the request still pending, and `loseConnection` ends it.
+    private func process(_ request: DiscordMulti, _ rpc: DiscordRPC) async throws {
+        guard mayRun(request) else { return end(request, .blocked(DiscordMulti.stopped)) }
+        do {
+            let fresh = try await rpc.settings()
+            guard mayRun(request) else {
+                show(fresh)
+                return end(request, .blocked(DiscordMulti.stopped))
+            }
+            let changes: [DiscordChange]
+            switch DiscordMultiPlan(request.command, before: request.before, now: fresh) {
+            case .finish(let result):
+                show(fresh)
+                return end(request, result)
+            case .send(let list): changes = list
+            }
+
+            // From here a lost connection leaves the microphone uncertain, as for any other write.
+            writing = true
+            request.markSent(changes)
+            var refused = false
+            do { try await rpc.change(changes) } catch DiscordRPC.Failure.refused { refused = true }
+            var confirmed = try await rpc.settings()
+            if request.keepsMuted && !confirmed.mute {
+                // Runs even if the step is no longer wanted: its own undeafen opened the microphone.
+                try await rpc.change(.mute(true))
+                confirmed = try await rpc.settings()
+            }
+            writing = false
+            if request.keepsMuted && !confirmed.mute {
+                warning = true
+                show(confirmed)
+                return end(request, .unknown(DiscordMulti.unconfirmed))
+            }
+            show(confirmed)
+            if refused {
+                end(request, .failed(DiscordMulti.refused))
+            } else {
+                end(request, request.command.isSatisfied(by: confirmed) ? .done : .blocked(DiscordMulti.changed))
+            }
+        } catch DiscordRPC.Failure.refused {
+            writing = false
+            if request.sent { warning = true }
+            if let voice { show(voice) }
+            end(request, request.sent ? .unknown(DiscordMulti.unconfirmed) : .failed(DiscordMulti.refused))
+        }
     }
 
     /// Call directly before a voice command. Only the first command of a press has an origin.
@@ -290,6 +384,9 @@ final class DiscordClient: ObservableObject {
                 }
             } else if stopping || sleeping || expiry.timeIntervalSinceNow <= 5 {
                 throw DiscordSocketError.closed
+            } else if let multi {
+                try await process(multi, rpc)
+                continue
             }
             if checking || rpc.needsSync || HIDReport.now >= next {
                 try await sync(rpc)
@@ -439,7 +536,8 @@ final class DiscordClient: ObservableObject {
     }
 
     private func emergencyStop(_ rpc: DiscordRPC) {
-        let mute = keys.sent && keys.press?.action == .talk && !keys.external && session() != .unknown
+        let talking = keys.sent && keys.press?.action == .talk && !keys.external
+        let mute = (talking || multi?.keepsMuted == true) && session() != .unknown
         rpc.emergencyStop(releasePTT: pttDown, mute: mute)
         if pttDown { pttDown = false }
     }

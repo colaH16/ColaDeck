@@ -94,7 +94,7 @@ extension EditorModel {
         case .nextPage:
             updated.bind(.nextPage, longPress: longPress)
             updated.suggest(title: "다음", symbol: "chevron.right")
-        case .ha, .discord, .obs, .folder, .local, .quota:
+        case .ha, .discord, .obs, .folder, .local, .quota, .multi:
             pending = service
         }
         modeSwitch.open(pending, longPress: longPress)

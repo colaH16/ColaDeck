@@ -32,6 +32,8 @@ public enum KeyAction: Codable, Equatable, Sendable {
     case local(LocalAction)
     /// Refreshes account usage. Runs while locked only with its own permission.
     case quota(QuotaBinding)
+    /// Runs a list from `Board.multis`. Any number of keys may share it. Never runs while locked.
+    case multi(UUID)
 }
 
 /// An entry inside a larger file has a field this version does not know.

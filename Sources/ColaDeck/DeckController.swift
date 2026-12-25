@@ -68,10 +68,43 @@ struct DeviceScreen {
         guard board.pages.contains(panels[0]) else { return false }
         return path.indices.allSatisfy { index in
             let step = path[index]
+            if isOpenedByList(step, target: panels[index + 1], board: board) { return true }
             return board.canEnter(from: step.page, index: step.index, longPress: step.longPress, locked: locked)
                 && board.destination(from: step.page, index: step.index, locked: locked, longPress: step.longPress,
                                      path: Array(panels[..<index])) == panels[index + 1]
         }
+    }
+
+    /// Whether the key still runs a list that ends in this folder. Lists never run while locked.
+    private func isOpenedByList(_ step: Step, target: UUID, board: Board) -> Bool {
+        let slots = board.slots(step.page)
+        guard session == .unlocked, slots.indices.contains(step.index), let entry = slots[step.index],
+              entry.kind == .regular, case .multi(let id)? = step.longPress ? entry.longAction : entry.action
+        else { return false }
+        return board.folderName(target) != nil && board.multi(id)?.steps.last?.command == .folder(target)
+    }
+
+    /// Takes the last step of the list that this key has just run. Back then returns to the key, as from any
+    /// other folder. A board never lets a list lead back into a panel on the way here.
+    mutating func finish(_ command: MultiCommand, from index: Int, longPress: Bool, board: Board) -> Bool {
+        guard session == .unlocked, let page, isRouteValid(to: page, board: board),
+              entries.indices.contains(index), let entry = entries[index], entry.kind == .regular,
+              case .multi(let id)? = longPress ? entry.longAction : entry.action,
+              board.multi(id)?.steps.last?.command == command else { return false }
+        switch command {
+        case .folder(let target):
+            guard board.folderName(target) != nil else { return false }
+            path.append(Step(page: page, index: index, longPress: longPress))
+            self.page = target
+        case .page(let target):
+            guard board.pages.contains(target) else { return false }
+            path = []
+            self.page = target
+        default:
+            return false
+        }
+        refresh(board)
+        return true
     }
 
     /// Whether the key opens a folder that this session may not enter.
@@ -273,8 +306,95 @@ final class QuotaFollower {
     }
 }
 
+/// The latest list started by a key, as far as the device is concerned. `MultiRunner` carries it out; this
+/// tells whether what it reports still belongs to the screen. Everything of an earlier or cancelled run is ignored.
+struct MultiProgress {
+    /// Where the device is. Leaving it by hand ends the run.
+    struct Place: Equatable {
+        let generation: UInt64
+        let page: UUID?
+        let path: [DeviceScreen.Step]
+    }
+
+    struct Run {
+        let id = UUID()
+        let list: MultiAction
+        let key: Int
+        let longPress: Bool
+        /// The HID time of the key-down.
+        let started: TimeInterval
+        /// The page that holds the key.
+        let origin: UUID?
+        fileprivate(set) var place: Place
+    }
+
+    enum Update: Equatable {
+        case ignored, shown
+        /// Reported after the end, for example by an app that could not be opened after all.
+        case late
+    }
+
+    private(set) var run: Run?
+    /// Such as "2/5". Nil once the list has ended.
+    private(set) var step: String?
+    private var status: String?
+    private var ended = false
+    private var physical = Set<Int>()
+
+    /// Takes every report, even one that the current frame ignores, and returns the keys that went down.
+    mutating func observe(_ keys: Set<Int>) -> Set<Int> {
+        defer { physical = keys }
+        return keys.subtracting(physical)
+    }
+
+    mutating func begin(_ list: MultiAction, key: Int, longPress: Bool, started: TimeInterval, at place: Place) -> UUID {
+        cancel()
+        let new = Run(list: list, key: key, longPress: longPress, started: started, origin: place.page, place: place)
+        run = new
+        return new.id
+    }
+
+    mutating func cancel() {
+        run = nil
+        step = nil
+        status = nil
+        ended = false
+    }
+
+    /// Without a `step`, the list has ended.
+    mutating func update(_ id: UUID, status: String, step: String?) -> Update {
+        guard run?.id == id else { return .ignored }
+        let isLate = ended && step == nil
+        self.status = status
+        self.step = step
+        ended = step == nil
+        return isLate ? .late : .shown
+    }
+
+    /// The list itself has changed the page.
+    mutating func moved(to place: Place) {
+        run?.place = place
+        step = nil
+    }
+
+    /// Whether the run may do anything now. An edited list never goes on.
+    func allows(_ id: UUID, at place: Place, board: Board) -> Bool {
+        guard let run, run.id == id, run.place == place else { return false }
+        return board.multi(run.list.id) == run.list
+    }
+
+    /// What the key at this position of the page has to show.
+    func shownStep(at index: Int, on page: UUID?) -> String? {
+        guard let run, run.key == index, run.origin == page else { return nil }
+        return step
+    }
+
+    /// Whether this text is the latest status of the run.
+    func owns(_ text: String) -> Bool { status == text }
+}
+
 @MainActor
-final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
+final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     @Published private var line = StatusLine("USB 연결 안 됨")
     private(set) var status: String {
         get { line.text }
@@ -298,6 +418,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     /// Watches the front app only while a device is connected.
     private let shortcutFocus = ShortcutFocus.mac()
     private lazy var shortcuts = ShortcutKeys(focus: shortcutFocus)
+    private lazy var multiKeys = MultiKeys(focus: shortcutFocus)
+    private let multiRunner = MultiRunner()
+    private var multi = MultiProgress()
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
     /// The latest question to the worker and what to do once it confirms the hold.
@@ -423,6 +546,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func checkOwnership() {
         guard let worker, !stopping, officialAppRunning else { return }
+        cancelMulti()
         launcher.cancel()
         obs.cancelInput()
         discord.cancelInput()
@@ -451,6 +575,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        cancelMulti()
         quotaBoard = nil
         quotaFollower.follow(nil)
         guard discord.needsShutdown else { return .terminateNow }
@@ -473,6 +598,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelMulti()
         launcher.cancel()
         quota.stop()
         discord.disconnect()
@@ -502,6 +628,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     func toggle(editor: EditorModel) {
         if let worker {
+            cancelMulti()
             launcher.cancel()
             obs.cancelInput()
             discord.cancelInput()
@@ -523,6 +650,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         board = editor.layout
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
             guard let self else { return }
+            let wasRunning = self.multiRunner.key != nil
             self.obs.cancelInput()
             self.discord.cancelInput()
             self.resetKeys()
@@ -532,6 +660,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             self.baseFrame = nil
             self.feedback.clear()
             self.render()
+            if wasRunning { self.line.show("배치가 바뀌어 다중 동작 중지함", for: UUID()) }
         }
         activity = ProcessInfo.processInfo.beginActivity(
             options: .userInitiatedAllowingIdleSystemSleep, reason: "Stream Deck USB input"
@@ -596,18 +725,23 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             render()
         case .physical(let physical, let time):
             feedback.observe(physical, at: time)
+            _ = stopMulti(multi.observe(physical))
         case .input(let id, let version, let down, let held, let physical, let wasClear, let time):
             // A release counts for the decoration even if it belongs to an older frame.
             feedback.observe(physical, at: time)
+            // Pressing the key of a running list again stops it, even on a frame that a step has just replaced.
+            let stopped = stopMulti(multi.observe(physical).union(down))
             guard id == generation, version == revision else { return }
             pressed = held
             if !down.isEmpty {
                 lastDown = time
                 checkConnections()
                 feedback.press(down, at: time)
+                if let stopped { feedback.mark(.cancelled, key: stopped, started: time) }
             }
             guard HIDReport.now - time < 0.5 else {
                 let interrupted = keys.press != nil
+                if let key = multiRunner.key { _ = stopMulti([key]) }
                 resetKeys()
                 launcher.cancel()
                 obs.cancelInput()
@@ -618,10 +752,15 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             let timed = keys.press != nil
             var outputs = OBSKeys.Targets()
             var recipients = HAKeys.Shortcuts()
+            var lists = HAKeys.Multis()
             if !timed {
                 // First, so that as little as possible can change after the key-down.
                 recipients = shortcuts.recipients(down: down, physical: physical, entries: screen.entries,
                                                   screen: screen.session, pressed: time)
+                if stopped == nil {
+                    lists = multiKeys.lists(down: down, physical: physical, entries: screen.entries,
+                                            screen: screen.session, board: board, pressed: time)
+                }
                 // Nothing may start until a key with a long press has been decided.
                 if !discord.hasPress, !obs.hasPress, down.count == 1, physical == held, down == held, let index = down.first,
                    screen.entries.indices.contains(index), let entry = screen.entries[index], entry.longAction == nil,
@@ -634,15 +773,18 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time)
                 let depth = screen.path.count
                 if let key = down.first, screen.press(down, physical: physical, board: board) {
+                    cancelMulti()
                     showPage(openedBy: key, started: time, from: depth)
                     return
                 }
+                // That press has done its work. Without a key-down here, its release does nothing either.
+                guard stopped == nil else { return }
                 outputs = obs.targets(at: time, screen: screen.session)
             }
             let outcome = keys.input(down: down, held: held, physical: physical, entries: screen.entries,
                                      commonTiming: board.usesCommonTiming, settings: board.timing,
                                      generation: home.generation, outputs: outputs, shortcuts: recipients,
-                                     now: time)
+                                     multis: lists, now: time)
             follow(outcome, time: time)
             if !timed, let press = keys.press { startTimer(press, generation: id, revision: version) }
         case .ended, .brightnessFailed: break
@@ -694,11 +836,84 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         follow(keys.elapsed(now: now), time: now)
     }
 
+    /// Drops the press in progress and the running list. Whatever ends one here ends the other.
     private func resetKeys() {
+        cancelMulti()
         holdTimer?.cancel()
         holdTimer = nil
         holdCheck = nil
         keys = HAKeys()
+    }
+
+    // MARK: Lists
+
+    private var multiPlace: MultiProgress.Place {
+        MultiProgress.Place(generation: generation, page: screen.page, path: screen.path)
+    }
+
+    private func startMulti(_ press: HAKeys.Press, longPress: Bool) {
+        guard screen.session == .unlocked, ConsoleSession.current() == .unlocked else { return }
+        func refuse(_ reason: String) {
+            line.show(reason, for: UUID())
+            feedback.mark(.cancelled, key: press.key, started: press.started)
+        }
+        guard multiRunner.key == nil else { return refuse("다른 다중 동작이 실행 중입니다.") }
+        guard let start = press.multis.list(longPress: longPress), start.list.isValid,
+              press.action(longPress: longPress) == .multi(start.list.id),
+              board.multi(start.list.id) == start.list
+        else { return refuse("다중 동작을 확인하지 못했습니다. 다시 누르세요.") }
+        let id = multi.begin(start.list, key: press.key, longPress: longPress, started: press.started, at: multiPlace)
+        multiRunner.start(start.list, key: press.key, captured: start.captured, local: start.local,
+                          home: home, obs: obs, discord: discord, launcher: launcher,
+                          isValid: { [weak self] in self?.allowsMulti(id) ?? false },
+                          navigate: { [weak self] command in self?.finishMulti(id, with: command) ?? false },
+                          update: { [weak self] text, step in self?.updateMulti(id, text, step: step) })
+        guard multiRunner.key == press.key else {
+            multi.cancel()
+            return refuse("다중 동작을 시작하지 못했습니다.")
+        }
+        feedback.mark(.stopRequested, key: press.key, started: press.started)
+    }
+
+    /// Asked directly before each step and after each wait.
+    private func allowsMulti(_ id: UUID) -> Bool {
+        worker != nil && !stopping && editor.diagnostic == nil && screen.session == .unlocked
+            && multi.allows(id, at: multiPlace, board: board) && ConsoleSession.current() == .unlocked
+    }
+
+    private func finishMulti(_ id: UUID, with command: MultiCommand) -> Bool {
+        guard allowsMulti(id), let run = multi.run else { return false }
+        let depth = screen.path.count
+        guard screen.finish(command, from: run.key, longPress: run.longPress, board: board) else { return false }
+        multi.moved(to: multiPlace)
+        batch { showPage(openedBy: run.key, started: run.started, from: depth) }
+        return true
+    }
+
+    private func updateMulti(_ id: UUID, _ text: String, step: String?) {
+        switch multi.update(id, status: text, step: step) {
+        case .ignored: break
+        case .late: line.fail(id, with: text)
+        case .shown:
+            // The redraw can replace the text, so it goes first.
+            batch { render(onlyIfChanged: true) }
+            line.show(text, for: id)
+        }
+    }
+
+    /// Returns the key of the list if it is among those that went down, after stopping it.
+    private func stopMulti(_ down: Set<Int>) -> Int? {
+        guard let key = multiRunner.key, down.contains(key) else { return nil }
+        cancelMulti()
+        render(onlyIfChanged: true)
+        line.show("다중 동작 중지함", for: UUID())
+        return key
+    }
+
+    /// Does not redraw. Forgets the run first, so nothing it still reports can reach the screen.
+    private func cancelMulti() {
+        multi.cancel()
+        multiRunner.cancel()
     }
 
     private func follow(_ outcome: HAKeys.Outcome, time: TimeInterval) {
@@ -736,6 +951,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         case .folder, .previousPage, .nextPage:
             let depth = screen.path.count
             guard screen.open(press.key, longPress: longPress, board: board) else { return }
+            cancelMulti()
             showPage(openedBy: press.key, started: press.started, from: depth)
         case .ha(let binding):
             guard press.generation == home.generation,
@@ -785,6 +1001,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 feedback.mark(.cancelled, key: press.key, started: press.started)
             case .ignored: break
             }
+        case .multi: startMulti(press, longPress: longPress)
         case .quota:
             // Also moves the coordinator to a session that changed since the key-down.
             guard let console = quotaFollower.check()?.session else { return }
@@ -828,9 +1045,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 next[tile] = cached
                 return cached
             }
-            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state, value: tile.value,
+            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.drawnState, value: tile.drawnValue,
                                             quota: tile.quota),
-                  let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.state, value: tile.value,
+                  let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.drawnState, value: tile.drawnValue,
                                               feedback: .pressed, strength: strength,
                                               isolated: tile.isolated, quota: tile.quota) else { return nil }
             let pair = KeyBitmaps(up: up, down: down)
@@ -842,10 +1059,15 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func face(_ entry: Entry, at index: Int) -> DeviceFace {
-        DeviceFace(entry, at: index, screen: screen, board: board, home: home,
-                   services: ServiceReader(discord: discord, obs: obs, quota: { [quota] target, now in
-                       quota.presentation(target, at: now)
-                   }))
+        let services = ServiceReader(discord: discord, obs: obs, quota: { [quota] target, now in
+            quota.presentation(target, at: now)
+        })
+        var face = DeviceFace(entry, at: index, screen: screen, board: board, home: home, services: services)
+        if let step = multi.shownStep(at: index, on: screen.page) {
+            face.show(progress: step, of: entry, at: index, screen: screen, board: board, home: home,
+                      services: services)
+        }
+        return face
     }
 
     private func render(onlyIfChanged: Bool = false) {
@@ -882,6 +1104,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         let name = board.pages.firstIndex(of: page).map { "페이지 \($0 + 1)" } ?? board.folderName(page) ?? "폴더"
         let mode = screen.session == .locked ? "잠금" : "일반"
         let imageFailed = zip(keys, tiles).contains { $0.0 == nil && $0.1 != nil }
+        // The changes a list makes to the keys must not hide how far it is or how it ended.
+        if onlyIfChanged, !imageFailed, multi.owns(line.text) { return }
         line.showPage("MK.2 · \(mode) · \(name)", valuesOnly: plan.displayOnly, imageFailed: imageFailed)
     }
 
@@ -920,7 +1144,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         let key = Overlay(face: face, phase: phase, pressed: pressed)
         if let cached = overlays[key] { return cached }
         if overlays.count >= 128 { overlays.removeAll() }
-        let image = KeyRenderer.jpeg(face?.tile, pressed: pressed, state: face?.state, value: face?.value,
+        let image = KeyRenderer.jpeg(face?.tile, pressed: pressed, state: face?.drawnState, value: face?.drawnValue,
                                      feedback: phase, strength: FeedbackStrength.current,
                                      isolated: pressed && face?.isolated == true, quota: face?.quota)
         overlays[key] = image
@@ -957,6 +1181,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         obs.cancelInput()
         discord.cancelInput()
         resetKeys()
+        multi = MultiProgress()
         visibleTiles = []
         deferredRevision = false
         observation = nil

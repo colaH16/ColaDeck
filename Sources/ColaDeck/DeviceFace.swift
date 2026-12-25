@@ -76,6 +76,12 @@ struct DeviceFace: Hashable {
     var control: Control? = nil
     /// The usage of the account shown here. Never set together with `state`, so warnings come first.
     var quota: QuotaPresentation? = nil
+    /// How far the list started by this key is, such as "2/5". Only for show: no press depends on it.
+    var progress: String? = nil
+
+    /// What to draw. Progress takes the place of the state and of anything live, but not of the title.
+    var drawnState: String? { progress ?? state }
+    var drawnValue: String? { progress == nil ? value : nil }
 
     /// Without anything that changes by itself.
     fileprivate var withoutValue: DeviceFace {
@@ -88,6 +94,7 @@ struct DeviceFace: Hashable {
     /// The part that a press depends on.
     fileprivate var input: DeviceFace {
         var face = withoutValue
+        face.progress = nil
         guard let control else { return face }
         face.tile = control.tile
         face.state = control.state
@@ -124,7 +131,7 @@ struct DeviceFace: Hashable {
         switch entry.action ?? entry.longAction {
         case .ha?, .discord?, .obs?: base = entry.tile
         // At most a lock in place of the icon, because the key cannot be used now.
-        case .preset?, .local?, .quota?, .folder?, .previousPage?, .nextPage?, nil: base = tile
+        case .preset?, .local?, .quota?, .multi?, .folder?, .previousPage?, .nextPage?, nil: base = tile
         }
         var controls = [entry.action ?? entry.longAction]
         if entry.action != nil, !locked || entry.permitsLockedLongHome { controls.append(entry.longAction) }
@@ -138,6 +145,29 @@ struct DeviceFace: Hashable {
         tile = drawn.tile
         state = drawn.state
         showQuota(at: index, screen: screen, board: board, now: now, services: services)
+    }
+
+    /// Adds the progress of a running list to a finished face. A warning keeps the key to itself.
+    mutating func show(progress: String, of entry: Entry, at index: Int, screen: DeviceScreen, board: Board,
+                       home: HomeAssistant, now: Date = Date(), services: ServiceReader) {
+        guard state != nil else {
+            self.progress = progress
+            return
+        }
+        let warns: Bool
+        switch entry.choosesService ? nil : entry.action ?? entry.longAction {
+        case .ha(let binding)?:
+            warns = home.labelPriority(binding.entityID, server: binding.serverID) >= .offline
+        case .preset(let preset)?:
+            warns = home.labelPriority(preset.item.entityID, server: preset.serverID, preset: true) >= .offline
+        default:
+            // Without captions, only a status that must not be missed is left.
+            var quiet = entry
+            quiet.showStatus = false
+            warns = DeviceFace(quiet, at: index, screen: screen, board: board, home: home, now: now,
+                               services: services).state != nil
+        }
+        if !warns { self.progress = progress }
     }
 
     /// Call last: a warning keeps the key to itself, and without permission nothing is even read.
@@ -183,7 +213,7 @@ struct DeviceFace: Hashable {
             guard !isHidden(preset.serverID, preset.item.entityID) else { break }
             let label = home.label(preset.item.entityID, server: preset.serverID, preset: true)
             state = label.isEmpty ? nil : label
-        case .local?:
+        case .local?, .multi?:
             // Never runs while locked. A key whose value is hidden keeps the icon chosen to replace it.
             if screen.session != .unlocked, hidden == nil {
                 tile.symbol = "lock.fill"

@@ -133,7 +133,7 @@ struct BoardDiagnostic: Identifiable, Equatable, Sendable {
 
     private static let structuralWords: Set<String> = [
         "board", "layout", "page", "pages", "panel", "panels", "slot", "slots", "entry", "entries",
-        "key", "keys", "folder", "preset", "presets", "action", "tile", "child", "index", "depth",
+        "key", "keys", "folder", "multis", "steps", "preset", "presets", "action", "tile", "child", "index", "depth",
         "item", "presetpositions", "normal", "locked"
     ]
     private static let structuralMarks = Set<Character>("[]().,:/#-_> ")

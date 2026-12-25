@@ -238,6 +238,7 @@ enum TimingComparison {
         case .nextPage: "다음 페이지"
         case .local(let action): action.label
         case .quota(let binding): binding.target.refreshTitle
+        case .multi(let id): board.multi(id).map { "다중 동작 · \($0.name)" } ?? "다중 동작"
         }
     }
 

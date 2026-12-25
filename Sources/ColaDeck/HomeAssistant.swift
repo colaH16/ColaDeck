@@ -12,6 +12,17 @@ final class HomeAssistant: ObservableObject {
         let action: HAInvocation
         let started: TimeInterval
     }
+    /// A multi action step that waits for the outcome of its request.
+    private struct PowerWaiter {
+        /// Request IDs start over with each connection; this never repeats.
+        let token: UUID
+        let request: Int
+        let action: HAInvocation
+        let started: TimeInterval
+        let isValid: @MainActor () -> Bool
+        let continuation: CheckedContinuation<MultiResult, Never>
+        var isAcknowledged = false
+    }
 
     // Keep an ID-ordered catalog for the picker. A state report usually
     // touches one slot only, even in a home with thousands of sensors.
@@ -54,6 +65,10 @@ final class HomeAssistant: ObservableObject {
     private var unitRequest: Int?
     private var pending: [String: Pending] = [:]
     private var cooldown: [String: TimeInterval] = [:]
+    /// How long a device request may stay without an answer or a confirming state.
+    static let responseTimeout: TimeInterval = 8
+    /// Steps in progress by entity. Their requests are in `pending` like those of any key.
+    private var powerWaiters: [String: PowerWaiter] = [:]
     /// Called after a quota record, the server or its readiness changed. Repeated reports are not changes.
     var onQuotaChange: (() -> Void)?
     /// An account read this recently is not read again. Until then, the events keep it current.
@@ -107,6 +122,7 @@ final class HomeAssistant: ObservableObject {
             guard let self, self.generation == current else { return }
             guard let message else { self.retry(); return }
             self.receive(message)
+            self.settlePower(after: message)
         }
         // The generation changed, so a press held since the retry wait must lose its feedback now.
         onDisplayChange?()
@@ -114,6 +130,8 @@ final class HomeAssistant: ObservableObject {
     }
 
     private func invalidate() {
+        // Asked first, because a step's permission can depend on the generation. Every waiting request was sent.
+        let interrupted = powerWaiters.mapValues { permitsPower($0.isValid) ? Self.powerLost : Self.powerStopped }
         generation &+= 1
         socket?.cancel()
         socket = nil
@@ -122,6 +140,7 @@ final class HomeAssistant: ObservableObject {
         unitRequest = nil
         pending.removeAll()
         cooldown.removeAll()
+        for (target, result) in interrupted { finishPower(target, result) }
         quota = HAQuotaMirror()
         quotaRead = nil
         quotaAnswered.removeAll()
@@ -366,6 +385,12 @@ final class HomeAssistant: ObservableObject {
             guard let pair = pending.first(where: { $0.value.request == id }) else { return }
             if !success {
                 pending[pair.key] = nil
+                if powerWaiters[pair.key]?.request == id {
+                    // The next step may need the connection at once. The events keep the state current.
+                    notice = "요청 실패"
+                    onDisplayChange?()
+                    return
+                }
                 notice = "요청 실패 · 상태 재확인"
                 if ready { sync() }
             } else if pair.value.action.expectedOn == nil {
@@ -386,8 +411,9 @@ final class HomeAssistant: ObservableObject {
     func tick() {
         let t = now()
         if let read = quotaRead, t >= read.expires { quotaRead = nil }
-        if ready && pending.values.contains(where: { t - $0.started >= 8 }) {
-            pending = pending.filter { t - $0.value.started < 8 }
+        expirePower(at: t)
+        if ready && pending.values.contains(where: { t - $0.started >= Self.responseTimeout }) {
+            pending = pending.filter { t - $0.value.started < Self.responseTimeout }
             notice = "응답 시간 초과 · 상태 재확인"
             sync()
             return
@@ -421,17 +447,126 @@ final class HomeAssistant: ObservableObject {
         guard ready, socket != nil, binding.serverID == serverID,
               session != .unknown, let target = binding.target(preset: preset,
                   locked: session == .locked, visible: visible),
-              pending[target] == nil, let entity = index.rows[target],
+              pending[target] == nil, powerWaiters[target] == nil, let entity = index.rows[target],
               let action = HAInvocation(entity: entity),
               now() >= (cooldown[target] ?? 0), console() == session else { return false }
-        let id = allocate()
+        dispatch(action, request: allocate())
+        return true
+    }
+
+    private func dispatch(_ action: HAInvocation, request id: Int) {
+        let target = action.entityID
         pending[target] = Pending(request: id, action: action, started: now())
         cooldown[target] = now() + 0.75
         send(["id": id, "type": "call_service", "domain": action.domain,
               "service": action.service, "target": ["entity_id": target]])
         notice = "요청 중"
         onDisplayChange?()
-        return true
+    }
+
+    // MARK: - Multi action
+
+    /// Runs one step of a multi action, only while the Mac is unlocked. Sends at most one request, never again.
+    /// Power is `done` once the server accepted the request and the device reports the wanted state.
+    /// Scenes and scripts are only `requested`, because their effect cannot be confirmed.
+    func multiPower(_ command: MultiPower, serverID: UUID, entityID: String,
+                    isValid: @escaping @MainActor () -> Bool) async -> MultiResult {
+        let token = UUID()
+        let result: MultiResult = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<MultiResult, Never>) in
+                if let result = beginPower(command, serverID: serverID, entityID: entityID, token: token,
+                                           isValid: isValid, continuation: continuation) {
+                    continuation.resume(returning: result)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.cancelPower(token) }
+        }
+        guard !Task.isCancelled else { return Self.powerStopped }
+        // The loss itself may have ended the permission, so `invalidate` checked it just before.
+        return result == Self.powerLost || permitsPower(isValid) ? result : Self.powerStopped
+    }
+
+    private static let powerStopped = MultiResult.blocked("실행 조건이 바뀌어 중지했습니다.")
+    /// The request was sent, so the device may still have followed it.
+    private static let powerLost = MultiResult.unknown("결과 확인 전에 Home Assistant 연결이 끊겼습니다.")
+
+    private func permitsPower(_ isValid: @MainActor () -> Bool) -> Bool {
+        console() == .unlocked && isValid()
+    }
+
+    /// Returns the result if there is nothing to wait for. Otherwise the waiter owns the continuation.
+    /// Never suspends, so that nothing can change between the checks and the request.
+    private func beginPower(_ command: MultiPower, serverID: UUID, entityID: String, token: UUID,
+                            isValid: @escaping @MainActor () -> Bool,
+                            continuation: CheckedContinuation<MultiResult, Never>) -> MultiResult? {
+        guard !Task.isCancelled, permitsPower(isValid) else { return Self.powerStopped }
+        guard ready, socket != nil else { return .blocked("Home Assistant에 연결되어 있지 않습니다.") }
+        guard serverID == self.serverID else { return .blocked("연결된 Home Assistant가 다릅니다.") }
+        guard let entity = index.rows[entityID] else { return .failed("기기를 찾을 수 없습니다.") }
+        guard command == .run ? entity.canRunAsPreset : entity.canTogglePower else {
+            return .blocked("지원하지 않는 기기 동작입니다.")
+        }
+        // Until that request is settled, the known state is about to change.
+        guard pending[entityID] == nil, powerWaiters[entityID] == nil else {
+            return .failed("기기가 다른 요청을 처리 중입니다.")
+        }
+        guard let action = HAInvocation(entity: entity) else { return .failed("기기를 지금 사용할 수 없습니다.") }
+        switch command {
+        case .on where action.expectedOn != true, .off where action.expectedOn != false: return .done
+        case .on, .off, .toggle, .run: break
+        }
+        // The cooldown only guards against bouncing keys. Steps follow each other on purpose.
+        let id = allocate()
+        powerWaiters[entityID] = PowerWaiter(token: token, request: id, action: action, started: now(),
+                                             isValid: isValid, continuation: continuation)
+        dispatch(action, request: id)
+        return nil
+    }
+
+    private func finishPower(_ target: String, _ result: MultiResult) {
+        powerWaiters.removeValue(forKey: target)?.continuation.resume(returning: result)
+    }
+
+    /// The request itself stays in `pending`, which keeps the device from being controlled twice.
+    private func cancelPower(_ token: UUID) {
+        guard let target = powerWaiters.first(where: { $0.value.token == token })?.key else { return }
+        finishPower(target, Self.powerStopped)
+    }
+
+    /// Runs after `receive`, so it sees the state that the message led to.
+    private func settlePower(after message: HAIncoming) {
+        guard !powerWaiters.isEmpty else { return }
+        if case .result(let id, let success) = message,
+           let target = powerWaiters.first(where: { $0.value.request == id })?.key {
+            guard success else {
+                finishPower(target, .failed("Home Assistant가 요청을 거부했습니다."))
+                return
+            }
+            powerWaiters[target]?.isAcknowledged = true
+        }
+        for (target, waiter) in powerWaiters {
+            if waiter.action.expectedOn == nil {
+                if waiter.isAcknowledged { finishPower(target, .requested) }
+            } else if ready {
+                // While the states are being read again, the rows may be outdated.
+                guard let row = index.rows[target] else {
+                    finishPower(target, .unknown("기기 상태를 확인할 수 없습니다."))
+                    continue
+                }
+                if waiter.isAcknowledged && waiter.action.confirmed(by: row) { finishPower(target, .done) }
+            }
+        }
+    }
+
+    private func expirePower(at time: TimeInterval) {
+        for (target, waiter) in powerWaiters {
+            if !permitsPower(waiter.isValid) {
+                finishPower(target, Self.powerStopped)
+            } else if time - waiter.started >= Self.responseTimeout {
+                finishPower(target, .unknown("제시간에 결과를 확인하지 못했습니다."))
+            }
+        }
     }
 
     func label(_ id: String, server: UUID, preset: Bool = false) -> String {

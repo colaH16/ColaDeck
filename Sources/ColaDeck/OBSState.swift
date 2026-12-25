@@ -81,6 +81,18 @@ private extension OBSRequest {
         }
     }
 
+    /// Why a list command cannot run in this state. Nil if it can, or if its result already holds.
+    /// A paused recording does not count as started, because nothing is being recorded.
+    func listRefusal(in output: OBSOutput) -> String? {
+        switch (self, output) {
+        case (.startRecord, .recording(.paused)): return "녹화가 일시정지되어 있습니다. OBS에서 재개해 주세요."
+        case (.split, .recording(.paused)): return "일시정지 중에는 녹화를 분할할 수 없습니다."
+        case (.split, .recording(.idle)): return "녹화 중이 아니어서 분할할 수 없습니다."
+        case (.saveReplay, .buffer(false)): return "리플레이 버퍼가 꺼져 있어 저장할 수 없습니다."
+        default: return nil
+        }
+    }
+
     var confirmedNotice: String {
         switch self {
         case .startBuffer: return "리플레이 버퍼가 켜진 상태를 확인했습니다."
@@ -114,11 +126,14 @@ private enum Notice {
     static let late = "늦게 도착한 이벤트가 있습니다. OBS에서 결과를 확인해 주세요."
     static let changed = "OBS 상태가 바뀌어 실행하지 않았습니다. 확인 후 다시 시도해 주세요."
     static let unverified = "OBS 상태를 확인하지 못해 실행하지 않았습니다."
+    static let withdrawn = "실행 전에 요청을 취소했습니다."
+    static let unsupported = "이 OBS 버전에서는 지원하지 않는 기능입니다."
 }
 
 private struct PendingOutputAction {
     enum Stage {
-        case verifying(expected: OBSOutput)
+        /// Without an expected output, the fresh status alone decides.
+        case verifying(expected: OBSOutput?)
         case sent(id: String, deadline: TimeInterval)
         case confirming
     }
@@ -128,6 +143,8 @@ private struct PendingOutputAction {
     var acknowledged = false
     var observed = false
     var ambiguous = false
+    /// Identifies a command of a multi action. Nil for a key's own command.
+    var ticket: UUID?
 
     var isUnsent: Bool {
         if case .verifying = stage { return true }
@@ -156,13 +173,20 @@ private struct OBSLane {
     private var supportsStatus = false
     private(set) var initialPending = false
     private var statusFailed = false
+    /// The output reported a transition and no stable state or new read has followed yet.
+    private var settling = false
+    /// Results of list commands, kept until their caller abandons the ticket.
+    private(set) var results: [UUID: MultiResult] = [:]
 
     init(kind: OBSLaneKind) { self.kind = kind }
+
+    var acceptsList: Bool { action == nil && query == nil && !initialPending && !settling }
 
     mutating func restart(now: TimeInterval) {
         var fresh = OBSLane(kind: kind)
         fresh.revision = revision &+ 1
         fresh.quarantineUntil = quarantineUntil
+        fresh.results = results
         if let action, !action.isUnsent {
             fresh.notice = Notice.unconfirmed
             fresh.badge = "미확인"
@@ -200,9 +224,42 @@ private struct OBSLane {
         return requestStatus(now: now)
     }
 
+    /// Cancels only a key's own command. A list outlives frame changes and ends through its ticket.
     mutating func cancelUnsent() {
         // The in-flight status read stays valid as a read-only update.
-        if action?.isUnsent == true { finish("실행 전에 요청을 취소했습니다.") }
+        if let action, action.isUnsent, action.ticket == nil { finish(Notice.withdrawn) }
+    }
+
+    // MARK: List commands
+
+    /// Unlike a key press, an explicit command does not depend on the state seen earlier.
+    mutating func beginList(
+        _ request: OBSRequest, ticket: UUID, available: Set<String>, now: TimeInterval
+    ) -> Commands {
+        guard acceptsList else { return [] }
+        guard supportsStatus, available.contains(request.rawValue) else {
+            badge = "미지원"
+            notice = Notice.unsupported
+            results[ticket] = .failed(notice)
+            return []
+        }
+        badge = ""
+        action = PendingOutputAction(request: request, stage: .verifying(expected: nil), ticket: ticket)
+        notice = "OBS 상태를 확인하고 있습니다."
+        return requestStatus(now: now)
+    }
+
+    /// The command was refused right before it would have been written to the socket.
+    mutating func refuseList(_ ticket: UUID) {
+        if action?.ticket == ticket { finish(Notice.withdrawn, as: MultiResult.blocked) }
+    }
+
+    /// Nobody waits for this ticket any more. A command already sent is still tracked to its end.
+    mutating func abandonList(_ ticket: UUID) {
+        if let action, action.ticket == ticket {
+            if action.isUnsent { finish(Notice.withdrawn) } else { self.action?.ticket = nil }
+        }
+        results[ticket] = nil
     }
 
     // MARK: Events
@@ -220,6 +277,7 @@ private struct OBSLane {
         invalidate()
         output = nil
         refreshAt = now + Timing.settle
+        settling = true
         reconcile()
     }
 
@@ -248,7 +306,7 @@ private struct OBSLane {
             initialPending = false
             query = nil
             guard code == 100 else {
-                failStatus(kind.statusFailure(code: code), now: now)
+                failStatus(kind.statusFailure(code: code), now: now, refused: true)
                 return []
             }
             guard let fresh = kind.output(from: data) else { throw OBSFailure.malformed }
@@ -256,7 +314,7 @@ private struct OBSLane {
         }
         guard let action, action.request == request, action.sent?.id == id else { return [] }
         guard code == 100 else {
-            finish(request.rejectionNotice(code: code), badge: "거부됨")
+            finish(request.rejectionNotice(code: code), badge: "거부됨", as: MultiResult.failed)
             return reread(now: now)
         }
         self.action?.acknowledged = true
@@ -298,8 +356,16 @@ private struct OBSLane {
         guard var current = action else { return [] }
         switch current.stage {
         case .verifying(let expected):
-            guard fresh == expected else {
-                finish(Notice.changed)
+            if let expected {
+                guard fresh == expected else {
+                    finish(Notice.changed)
+                    return []
+                }
+            } else if let refusal = current.request.listRefusal(in: fresh) {
+                finish(refusal, badge: "거부됨", as: MultiResult.failed)
+                return []
+            } else if current.request.isReached(by: fresh) {
+                finish(current.request.confirmedNotice, badge: "", as: { _ in .done })
                 return []
             }
             let id = UUID().uuidString
@@ -321,7 +387,7 @@ private struct OBSLane {
         guard let current = action else { return }
         switch current.stage {
         case .verifying:
-            finish(Notice.changed)
+            finish(Notice.changed, as: MultiResult.blocked)
         case .confirming:
             finishFromOutput(current.request)
         case .sent:
@@ -339,16 +405,23 @@ private struct OBSLane {
         if action.ambiguous { finish(Notice.ambiguous) }
         else {
             let badge = action.request == .saveReplay ? "저장 감지" : action.request == .split ? "분할 감지" : ""
-            finish(action.request.confirmedNotice, badge: badge)
+            finish(action.request.confirmedNotice, badge: badge, as: { _ in .done })
         }
     }
 
     private mutating func finishFromOutput(_ request: OBSRequest) {
-        if request.isReached(by: output) { finish(request.confirmedNotice, badge: "") }
-        else { finish(Notice.unconfirmed) }
+        guard request.isReached(by: output) else { return finish(Notice.unconfirmed) }
+        // Without a response, someone else may have changed the output.
+        let acknowledged = action?.acknowledged == true
+        finish(request.confirmedNotice, badge: "", as: { _ in
+            acknowledged ? .done : .unknown(Notice.unconfirmed)
+        })
     }
 
-    private mutating func finish(_ message: String, badge: String = "미확인") {
+    /// `result` turns the message into the result of a list command. Keys show only the message.
+    private mutating func finish(_ message: String, badge: String = "미확인",
+                                 as result: (String) -> MultiResult = { .unknown($0) }) {
+        if let ticket = action?.ticket { results[ticket] = result(message) }
         self.badge = badge
         action = nil
         notice = message
@@ -357,10 +430,12 @@ private struct OBSLane {
     private mutating func invalidate() {
         revision &+= 1
         query = nil
+        settling = false
         clearStatusFailure()
     }
 
-    private mutating func failStatus(_ message: String, now: TimeInterval) {
+    /// `refused` means that OBS answered the read with an error.
+    private mutating func failStatus(_ message: String, now: TimeInterval, refused: Bool = false) {
         query = nil
         initialPending = false
         refreshAt = now + Timing.retry
@@ -369,7 +444,9 @@ private struct OBSLane {
             revision &+= 1
         }
         if let action {
-            finish(action.isUnsent ? Notice.unverified : Notice.unconfirmed)
+            let failed = refused && action.isUnsent
+            finish(action.isUnsent ? Notice.unverified : Notice.unconfirmed,
+                   as: { failed ? .failed(message) : .unknown($0) })
         } else {
             notice = message
             statusFailed = true
@@ -388,6 +465,7 @@ private struct OBSLane {
 
     private mutating func requestStatus(now: TimeInterval) -> Commands {
         refreshAt = nil
+        settling = false
         guard supportsStatus else { return [] }
         let id = UUID().uuidString
         query = (id, now + Timing.query)
@@ -484,6 +562,46 @@ struct OBSState {
         case .record: return recordLane.begin(request, available: available, now: now)
         case .buffer: return bufferLane.begin(request, available: available, now: now)
         }
+    }
+
+    // MARK: List commands
+
+    /// False while the output is busy, being read or changing. The caller waits and asks again.
+    func acceptsList(_ request: OBSRequest) -> Bool {
+        guard ready, let kind = request.laneKind else { return false }
+        return kind == .record ? recordLane.acceptsList : bufferLane.acceptsList
+    }
+
+    /// The result appears in `listResult` under the same ticket, possibly at once.
+    mutating func performList(
+        _ request: OBSRequest, ticket: UUID, now: TimeInterval
+    ) -> [(OBSRequest, String)] {
+        guard ready, case .ready(let available) = phase, let kind = request.laneKind else { return [] }
+        switch kind {
+        case .record: return recordLane.beginList(request, ticket: ticket, available: available, now: now)
+        case .buffer: return bufferLane.beginList(request, ticket: ticket, available: available, now: now)
+        }
+    }
+
+    /// The list that asked for the pending request, or nil if a key did.
+    func listTicket(for request: OBSRequest) -> UUID? {
+        guard let action = request.laneKind == .record ? recordLane.action : bufferLane.action,
+              action.request == request else { return nil }
+        return action.ticket
+    }
+
+    func listResult(_ ticket: UUID) -> MultiResult? {
+        recordLane.results[ticket] ?? bufferLane.results[ticket]
+    }
+
+    mutating func refuseList(_ ticket: UUID) {
+        recordLane.refuseList(ticket)
+        bufferLane.refuseList(ticket)
+    }
+
+    mutating func abandonList(_ ticket: UUID) {
+        recordLane.abandonList(ticket)
+        bufferLane.abandonList(ticket)
     }
 
     mutating func tick(now: TimeInterval) throws -> [(OBSRequest, String)] {

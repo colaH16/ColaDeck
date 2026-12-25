@@ -57,8 +57,9 @@ struct ShortcutDispatch {
         failure(binding, expecting: expecting)?.rawValue
     }
 
+    /// Same as `send`, but with the reason as a value.
     /// The lookup can take a moment, so secure input and the lock are checked after it.
-    private func failure(_ binding: ShortcutBinding, expecting: ShortcutSnapshot?) -> ShortcutFailure? {
+    func failure(_ binding: ShortcutBinding, expecting: ShortcutSnapshot?) -> ShortcutFailure? {
         guard binding.isValid else { return .unsupported }
         guard unlocked else { return .locked }
         guard system.canPostEvents else { return .permission }
@@ -234,7 +235,7 @@ protocol ShortcutSystem {
     func prepare(_ strokes: [ShortcutStroke]) -> ((pid_t) -> Void)?
 }
 
-private struct MacShortcutSystem: ShortcutSystem {
+struct MacShortcutSystem: ShortcutSystem {
     /// Only reads the permission. Never prompts for it.
     var canPostEvents: Bool { CGPreflightPostEventAccess() }
 
@@ -279,8 +280,8 @@ private struct MacShortcutSystem: ShortcutSystem {
     }
 
     /// Asks the kernel for the start time, because `launchDate` is missing for apps
-    /// that LaunchServices did not start.
-    static func snapshot(_ app: NSRunningApplication) -> ShortcutSnapshot? {
+    /// that LaunchServices did not start. Safe on any thread.
+    nonisolated static func snapshot(_ app: NSRunningApplication) -> ShortcutSnapshot? {
         let pid = app.processIdentifier
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)

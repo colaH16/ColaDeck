@@ -288,11 +288,20 @@ final class EditorModel: ObservableObject {
     var canGoBack: Bool { !path.isEmpty }
     var isSelectionOccupied: Bool { tile(at: selection) != nil }
     var isDirty: Bool { hasDraft(at: selection) }
-    var canSave: Bool { !readOnly && isDirty && draft.isValid }
+    var canSave: Bool {
+        !readOnly && isDirty && draft.isValid
+            && !runsMissingMulti(longPress: false) && !runsMissingMulti(longPress: true)
+    }
     var canClear: Bool { !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
 
     var occupiedCount: Int {
         slots.filter { $0 != nil }.count
+    }
+
+    /// Whether this gesture of the draft runs a multi-action that is not in the library.
+    func runsMissingMulti(longPress: Bool) -> Bool {
+        guard case .multi(let id)? = draft.boundAction(longPress: longPress) else { return false }
+        return layout.multi(id) == nil
     }
 
     /// The name of a page or folder.
@@ -521,7 +530,7 @@ final class EditorModel: ObservableObject {
             return
         }
         let slot = key(selection)
-        let name = Self.copyName(for: label(for: source), in: layout)
+        let name = Self.copyName(for: label(for: source), avoiding: layout.folderIDs.compactMap(layout.folderName))
         let saved = commit { next in
             let copy = try next.duplicateFolder(source, name: name)
             if longPress {
@@ -542,16 +551,72 @@ final class EditorModel: ObservableObject {
         return nil
     }
 
-    private static func copyName(for name: String, in board: Board) -> String {
-        let names = Set(board.folderIDs.compactMap(board.folderName))
+    private static func copyName(for name: String, avoiding names: [String]) -> String {
         var number = 1
         while true {
             let suffix = number == 1 ? " 복사" : " 복사 \(number)"
-            var base = String(name.prefix(48)) // Folder names hold up to 64 characters.
+            var base = String(name.prefix(48)) // Names of folders and multi-actions hold up to 64 characters.
             while (base + suffix).utf8.count > Tile.maxTitleBytes { base.removeLast() }
             if !names.contains(base + suffix) { return base + suffix }
             number += 1
         }
+    }
+
+    // MARK: Multi-actions
+
+    /// Adds a multi-action, or replaces `original` for every key that runs it. Keys hold only its ID,
+    /// so none of them changes. Fails if the stored one is not `original` anymore.
+    @discardableResult
+    func saveMulti(_ list: MultiAction, replacing original: MultiAction?) -> Bool {
+        guard !readOnly else {
+            if isProtected { status = protectedStatus }
+            return false
+        }
+        guard layout.multi(list.id) == original else {
+            return reject("그사이 다중 동작이 바뀌어 저장하지 않았습니다. 닫고 다시 여세요.")
+        }
+        guard list != original else {
+            status = EditorStatus(kind: .info, text: "다중 동작에 바뀐 내용이 없습니다.")
+            return true
+        }
+        let failure = "다중 동작의 이름과 단계를 확인하세요. 이동할 폴더 안의 키가 이 다중 동작을 쓰면 저장할 수 없습니다."
+        guard commit(failure: failure, { try $0.saveMulti(list) }) else { return false }
+        let count = layout.multiReferences(to: list.id).count
+        let verb = original == nil ? "만들었습니다" : "저장했습니다"
+        let scope = count == 0 ? "" : " 연결된 \(count)곳에 모두 적용됩니다."
+        status = EditorStatus(kind: .success, text: "‘\(list.name)’ 다중 동작을 \(verb).\(scope)")
+        return true
+    }
+
+    /// Fails while a saved key still runs it. Unsaved links to it are dropped.
+    func deleteMulti(_ id: UUID) {
+        guard let list = layout.multi(id), commit({ try $0.deleteMulti(id) }) else { return }
+        status = EditorStatus(kind: .success, text: "‘\(list.name)’ 다중 동작을 삭제했습니다.")
+    }
+
+    /// Gives one gesture of the selected key its own copy of the multi-action it runs, in a single save.
+    /// Other keys, and the other gesture, keep the original.
+    func copyMultiHere(longPress: Bool) {
+        guard !readOnly else { return }
+        guard !isDirty else {
+            _ = reject("먼저 이 키를 저장하거나 되돌린 뒤 다중 동작을 복사하세요.")
+            return
+        }
+        guard var entry = selectedEntry, case .multi(let id)? = longPress ? entry.longAction : entry.action,
+              let source = layout.multi(id) else {
+            _ = reject("복사할 다중 동작 연결이 없습니다.")
+            return
+        }
+        let slot = key(selection)
+        // Step IDs only have to be unique within a list, and shortcuts refer to them.
+        let copy = MultiAction(name: Self.copyName(for: source.name, avoiding: layout.multis.map(\.name)),
+                               steps: source.steps)
+        if longPress { entry.longAction = .multi(copy.id) } else { entry.action = .multi(copy.id) }
+        let saved = commit { next in
+            try next.saveMulti(copy)
+            try next.set(entry, at: slot.index, on: slot.page)
+        }
+        if saved { status = EditorStatus(kind: .success, text: "이 키만 쓰는 ‘\(copy.name)’ 다중 동작으로 복사했습니다.") }
     }
 
     // MARK: Editing
@@ -910,7 +975,8 @@ final class EditorModel: ObservableObject {
     // MARK: Persistence
 
     /// Applies a change to a copy and publishes it only after the save succeeds.
-    private func commit(_ change: (inout Board) throws -> Void) -> Bool {
+    /// `failure` replaces the general message if the board refuses the change.
+    private func commit(failure: String? = nil, _ change: (inout Board) throws -> Void) -> Bool {
         guard !readOnly else {
             if isProtected { status = protectedStatus }
             return false
@@ -920,7 +986,7 @@ final class EditorModel: ObservableObject {
         do {
             try change(&next)
         } catch {
-            status = EditorStatus(kind: .failure, text: Self.message(for: error))
+            status = EditorStatus(kind: .failure, text: failure ?? Self.message(for: error))
             return false
         }
 
@@ -953,7 +1019,9 @@ final class EditorModel: ObservableObject {
         case is HABindingError:
             return "HA 기기, 프리셋 이름과 잠금 권한을 확인하세요."
         case BoardError.folderInUse:
-            return "아직 이 폴더를 여는 키가 있습니다. 연결을 먼저 해제하세요."
+            return "아직 이 폴더를 여는 키나 다중 동작이 있습니다. 연결을 먼저 해제하세요."
+        case BoardError.multiInUse:
+            return "아직 이 다중 동작을 쓰는 키가 있습니다. 연결을 먼저 해제하세요."
         case BoardError.panelLimitExceeded:
             return "페이지와 폴더를 더 만들 수 없습니다."
         case BoardError.depthLimitExceeded:
@@ -987,12 +1055,15 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    /// Drops input for removed panels, and links to removed folders and withdrawn permissions
-    /// in the remaining input.
+    /// Drops input for removed panels, and links to removed folders or multi-actions and withdrawn
+    /// permissions in the remaining input.
     private func removeStaleDrafts(replacing previous: Board) {
         func isMissing(_ action: KeyAction?) -> Bool {
-            if case .folder(let id)? = action { return !layout.contains(id) }
-            return false
+            switch action {
+            case .folder(let id)?: return !layout.contains(id)
+            case .multi(let id)?: return layout.multi(id) == nil
+            default: return false
+            }
         }
         for (slot, draft) in drafts {
             guard layout.contains(slot.page), draft.child.map(layout.contains) ?? true else {

@@ -24,7 +24,7 @@ public enum ServiceDisplay: String, Codable, CaseIterable, Hashable, Sendable {
             }
         case .quota(let binding)?:
             return binding.target.quotaDisplay
-        case .ha?, .folder?, .preset?, .previousPage?, .nextPage?, .local?, nil:
+        case .ha?, .folder?, .preset?, .previousPage?, .nextPage?, .local?, .multi?, nil:
             return nil
         }
     }

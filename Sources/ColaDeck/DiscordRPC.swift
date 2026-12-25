@@ -72,6 +72,13 @@ final class DiscordRPC {
         _ = try await request("SET_VOICE_SETTINGS", args: [change.field: change.value])
     }
 
+    /// One command for all of them, so that no state between them can be seen or heard.
+    func change(_ changes: [DiscordChange]) async throws {
+        var args: Object = [:]
+        for change in changes { args[change.field] = change.value }
+        _ = try await request("SET_VOICE_SETTINGS", args: args)
+    }
+
     func setMode(_ type: String) async throws {
         _ = try await request("SET_VOICE_SETTINGS", args: ["mode": ["type": type]])
     }

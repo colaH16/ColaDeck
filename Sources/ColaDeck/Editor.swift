@@ -134,7 +134,7 @@ struct Editor: View {
     }
 
     @ViewBuilder private var board: some View {
-        PageControls(model: model)
+        PageControls(model: model, home: device.home)
         Divider()
         HStack(spacing: 0) {
             DeckPreview(sources: sources, model: model)
@@ -262,7 +262,9 @@ private struct EditorHeader: View {
 
 private struct PageControls: View {
     @ObservedObject var model: EditorModel
+    let home: HomeAssistant
     @State private var managingFolders = false
+    @State private var managingMultis = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -278,6 +280,10 @@ private struct PageControls: View {
             Button { managingFolders = true } label: { Label("폴더 관리", systemImage: "folder") }
                 .disabled(model.readOnly)
                 .sheet(isPresented: $managingFolders) { FolderManager(model: model) }
+            Button { managingMultis = true } label: { Label("다중 동작", systemImage: MultiAction.symbol) }
+                .disabled(model.readOnly)
+                .help("여러 키가 함께 쓰는 다중 동작을 만들고 편집합니다.")
+                .sheet(isPresented: $managingMultis) { MultiLibrarySheet(model: model, home: home) }
             Spacer()
             startPicker(locked: true)
             startPicker(locked: false)
@@ -1099,7 +1105,7 @@ private struct PreviewLinks: View {
 // MARK: - Key actions
 
 enum ActionService: Hashable {
-    case unassigned, standard, ha, discord, obs, folder, previousPage, nextPage, quota
+    case unassigned, standard, ha, discord, obs, folder, previousPage, nextPage, quota, multi
     case local(LocalKind)
 }
 
@@ -1114,6 +1120,7 @@ private extension KeyAction {
         case .nextPage: return .nextPage
         case .local(let action): return .local(action.kind)
         case .quota: return .quota
+        case .multi: return .multi
         }
     }
 }
@@ -1139,6 +1146,7 @@ private extension EditorModel {
         case .nextPage: return "다음 페이지"
         case .local(let action): return action.label
         case .quota(let binding): return binding.target.refreshTitle
+        case .multi(let id): return "다중 동작 ‘\(layout.multi(id)?.name ?? "없음")’"
         }
     }
 }
@@ -1348,6 +1356,7 @@ private struct ActionSlotEditor: View {
             option("다음 페이지", .nextPage)
             ForEach(LocalKind.allCases, id: \.self) { option($0.title, .local($0)) }
             option(QuotaTarget.actionTitle, .quota)
+            option("다중 동작", .multi)
         }
     }
 
@@ -1359,6 +1368,7 @@ private struct ActionSlotEditor: View {
         case .folder: FolderTargetEditor(model: model, longPress: longPress)
         case .local(let kind): LocalActionEditor(model: model, kind: kind, longPress: longPress).id(kind)
         case .quota: QuotaEditor(model: model, longPress: longPress)
+        case .multi: MultiTargetEditor(model: model, home: home, longPress: longPress)
         case .unassigned, .standard, .previousPage, .nextPage: EmptyView()
         }
     }
