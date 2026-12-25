@@ -196,6 +196,9 @@ struct StoredBoard {
                 guard let entry = slots[slotIndex] as? [String: Any] else { continue }
                 let location = "panels[\(panelIndex)].slots[\(slotIndex)]"
                 try require(entry, only: entryFields, at: location)
+                if let tile = entry["tile"] as? [String: Any] {
+                    try require(tile, only: ["title", "symbol", "colorIndex"], at: location)
+                }
                 if let action = entry["action"] as? [String: Any] {
                     try require(action, only: ["ha", "discord", "obs"], at: location)
                 }

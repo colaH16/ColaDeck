@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import DeckCore
 
@@ -128,14 +129,18 @@ struct Editor: View {
         )
     }
 
+    private var sources: PreviewSources {
+        PreviewSources(home: device.home, discord: device.discord, obs: device.obs)
+    }
+
     @ViewBuilder private var board: some View {
         PageControls(model: model)
         Divider()
         HStack(spacing: 0) {
-            DeckPreview(home: device.home, model: model)
+            DeckPreview(sources: sources, model: model)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            InspectorView(home: device.home, model: model)
+            InspectorView(home: device.home, sources: sources, model: model)
                 .frame(width: 288)
                 .frame(maxHeight: .infinity)
         }
@@ -313,8 +318,8 @@ private struct DeckMetrics {
 }
 
 private struct DeckPreview: View {
-    /// Observed only by the keys that show a live value.
-    let home: HomeAssistant
+    /// Observed only by the keys that show something live.
+    let sources: PreviewSources
     @ObservedObject var model: EditorModel
     @State private var dropTarget: Int?
     @FocusState private var isGridFocused: Bool
@@ -373,20 +378,17 @@ private struct DeckPreview: View {
 
     private func slot(_ index: Int, size: CGFloat) -> some View {
         let entry = model.slots[index]
-        let tile = entry?.tile
         let inClimateFolder = model.layout.climateSource(model.page) != nil
         let fixed = isFixed(index, inClimateFolder: inClimateFolder)
-        return LiveValue(home: home, display: entry?.shownDisplay(locked: model.preview)) { value in
+        return LiveKey(sources: sources, entry: entry, locked: model.preview) { key in
             SlotView(
                 index: index,
-                tile: tile,
-                value: value,
-                valueReplacesTitle: entry?.hasPriorityState(locked: model.preview) == true,
+                key: key,
                 size: size,
                 isSelected: model.selection == index && !model.preview,
-                blank: model.preview && tile == nil,
+                blank: model.preview && entry == nil,
                 isDropTarget: dropTarget == index,
-                canExchange: inClimateFolder && !fixed && tile != nil,
+                canExchange: inClimateFolder && !fixed && entry != nil,
                 hasDraft: model.hasDraft(at: index),
                 canDrag: !model.readOnly && !fixed,
                 payload: model.dragPayload(for: index),
@@ -442,6 +444,111 @@ private struct PanelBackground: View {
     }
 }
 
+// MARK: - Live keys
+
+/// The clients whose state previews read. Previews never send anything through them.
+private struct PreviewSources {
+    let home: HomeAssistant
+    let discord: DiscordClient
+    let obs: OBSClient
+}
+
+/// Everything drawn on a key in the editor, by the same rules as on the device.
+struct KeyPreview: Equatable {
+    let tile: Tile
+    /// The state of a service, or its warning.
+    let state: String?
+    /// The Home Assistant value.
+    let value: String?
+
+    init(_ entry: Entry, face: (tile: Tile, state: String?)? = nil, value: String? = nil) {
+        let shown = face?.tile ?? entry.tile
+        tile = shown
+        state = face?.state
+        // A title changed by the service is a warning, which outranks the value.
+        self.value = shown.title == entry.tile.title ? value : nil
+    }
+
+    /// Next to a state, the value takes the place of the title. With two captions, both of them stay.
+    private var valueReplacesTitle: Bool { state != nil && value != nil && subtitle == nil }
+
+    /// The value, if it has a row of its own between the icon and the captions.
+    var valueRow: String? { valueReplacesTitle ? nil : value }
+
+    var title: String { valueReplacesTitle ? value ?? tile.title : tile.title }
+
+    var subtitle: String? { tile.subtitle.flatMap { $0.isEmpty ? nil : $0 } }
+
+    var captions: String { [tile.title, subtitle].compactMap { $0 }.joined(separator: " ") }
+
+    var accessibilityText: String {
+        [tile.title, subtitle, state, value].compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+extension Entry {
+    /// Whether Discord or OBS may decide how the device draws this key.
+    var followsService: Bool {
+        if effectiveService != nil { return true }
+        switch action ?? longAction {
+        case .discord?, .obs?: return true
+        default: return false
+        }
+    }
+}
+
+extension TileDraft {
+    /// The key as the device would draw it if it were saved now. For previews only.
+    var previewEntry: Entry {
+        var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
+        tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
+        var entry = Entry(tile: tile, kind: kind, visible: visible)
+        entry.action = action
+        entry.longAction = longAction
+        entry.display = display?.isReadyToSave == true ? display : nil
+        entry.serviceDisplay = serviceDisplay
+        entry.serviceLocked = serviceLocked
+        entry.showStatus = showStatus
+        return entry
+    }
+}
+
+/// Passes on what the key shows right now. Only keys with live information observe a client.
+private struct LiveKey<Content: View>: View {
+    let sources: PreviewSources
+    let entry: Entry?
+    let locked: Bool
+    @ViewBuilder let content: (KeyPreview?) -> Content
+
+    var body: some View {
+        LiveValue(home: sources.home, display: entry?.shownDisplay(locked: locked)) { value in
+            if let entry, entry.followsService {
+                ObservedFace(discord: sources.discord, obs: sources.obs, entry: entry, locked: locked) { face in
+                    content(KeyPreview(entry, face: face, value: value))
+                }
+            } else {
+                content(entry.map { KeyPreview($0, value: value) })
+            }
+        }
+    }
+}
+
+/// Short hints and expiring badges are not published by the clients, so the face is also read again
+/// every second.
+private struct ObservedFace<Content: View>: View {
+    @ObservedObject var discord: DiscordClient
+    @ObservedObject var obs: OBSClient
+    let entry: Entry
+    let locked: Bool
+    @ViewBuilder let content: ((tile: Tile, state: String?)) -> Content
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: DisplayRefresh.spacing)) { _ in
+            content(DeviceFace.preview(entry, locked: locked, discord: discord, obs: obs))
+        }
+    }
+}
+
 /// Passes on the current text of a display, or nil without one. Values can also expire without an event.
 private struct LiveValue<Content: View>: View {
     let home: HomeAssistant
@@ -471,10 +578,7 @@ private struct ObservedValue<Content: View>: View {
 
 private struct SlotView: View {
     let index: Int
-    let tile: Tile?
-    let value: String?
-    /// The device keeps the microphone or recording state in the usual place of the value.
-    let valueReplacesTitle: Bool
+    let key: KeyPreview?
     let size: CGFloat
     let isSelected: Bool
     let blank: Bool
@@ -504,17 +608,17 @@ private struct SlotView: View {
         if blank {
             RoundedRectangle(cornerRadius: size * 0.2).fill(.black)
                 .frame(width: size, height: size)
-        } else if let tile, canDrag {
-            face(tile)
+        } else if key != nil, canDrag {
+            face
                 .contentShape(Rectangle())
-                .draggable(payload) { face(tile) }
+                .draggable(payload) { face }
         } else {
-            face(tile)
+            face
         }
     }
 
-    private func face(_ tile: Tile?) -> some View {
-        KeyFace(tile: tile, size: size, value: value, valueReplacesTitle: valueReplacesTitle)
+    private var face: some View {
+        KeyFace(key: key, size: size)
     }
 
     private var ring: some View {
@@ -526,7 +630,7 @@ private struct SlotView: View {
 
     private var ringColor: Color {
         if isDropTarget && canDrag {
-            return canExchange || (tile == nil && !hasDraft) ? Color.green : Color.red
+            return canExchange || (key == nil && !hasDraft) ? Color.green : Color.red
         }
         return isSelected ? Color.white.opacity(0.9) : Color.clear
     }
@@ -547,27 +651,48 @@ private struct SlotView: View {
     }
 
     private var helpText: String {
-        tile?.title ?? "빈 칸"
+        key?.captions ?? "빈 칸"
     }
 
     private var accessibilityText: String {
-        let base = [helpText, value].compactMap { $0 }.joined(separator: ", ")
+        let base = key?.accessibilityText ?? helpText
         return hasDraft ? "\(base), 저장 안 된 변경 있음" : base
     }
 }
 
 private struct KeyFace: View {
-    let tile: Tile?
+    /// Fractions of the key size. Every added line takes its room from the icon.
+    private struct Proportions {
+        var symbol: CGFloat
+        var icon: CGFloat
+        var spacing: CGFloat
+        var state: CGFloat = 0.17
+        var value: CGFloat = 0.21
+        var caption: CGFloat = 0.125
+        var smallestCaption: CGFloat = 9
+
+        static func fitting(_ key: KeyPreview) -> Proportions {
+            let rows = (key.state == nil ? 0 : 1) + (key.valueRow == nil ? 0 : 1)
+            switch (rows, key.subtitle != nil) {
+            case (0, false): return Proportions(symbol: 0.32, icon: 0.42, spacing: 0.07)
+            case (_, false): return Proportions(symbol: 0.25, icon: 0.31, spacing: 0.03)
+            case (0, true): return Proportions(symbol: 0.32, icon: 0.4, spacing: 0.03)
+            case (1, true): return Proportions(symbol: 0.23, icon: 0.28, spacing: 0.01, value: 0.18)
+            case (_, true): return Proportions(symbol: 0.16, icon: 0.2, spacing: 0, state: 0.15, value: 0.14,
+                                               caption: 0.115, smallestCaption: 8)
+            }
+        }
+    }
+
+    let key: KeyPreview?
     let size: CGFloat
-    var value: String?
-    var valueReplacesTitle = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.2, style: .continuous)
         ZStack {
-            if let tile {
+            if let key {
                 filledBackground(shape)
-                content(tile)
+                content(key)
             } else {
                 shape.fill(Color.white.opacity(0.025))
                 shape.strokeBorder(Palette.hairline, lineWidth: 1)
@@ -591,29 +716,104 @@ private struct KeyFace: View {
             .shadow(color: .black.opacity(0.45), radius: 3, x: 0, y: 2)
     }
 
-    private func content(_ tile: Tile) -> some View {
-        let row = valueReplacesTitle ? nil : value
-        let title = valueReplacesTitle ? value ?? tile.title : tile.title
-        return VStack(spacing: size * (row == nil ? 0.07 : 0.03)) {
-            Image(systemName: tile.symbol)
-                .font(.system(size: size * (row == nil ? 0.32 : 0.25), weight: .semibold))
-                .foregroundStyle(Palette.accent(tile.colorIndex))
-                .frame(width: size * 0.7, height: size * (row == nil ? 0.42 : 0.31))
-            if let row {
-                Text(row)
-                    .font(.system(size: size * 0.21, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(Color.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.5)
-                    .frame(width: size * 0.9)
+    private func content(_ key: KeyPreview) -> some View {
+        let layout = Proportions.fitting(key)
+        let captionSize = max(layout.smallestCaption, size * layout.caption)
+        return VStack(spacing: size * layout.spacing) {
+            Image(systemName: key.tile.symbol)
+                .font(.system(size: size * layout.symbol, weight: .semibold))
+                .foregroundStyle(Palette.accent(key.tile.colorIndex))
+                .frame(width: size * 0.7, height: size * layout.icon)
+            if let state = key.state { liveRow(state, fontSize: size * layout.state) }
+            if let value = key.valueRow { liveRow(value, fontSize: size * layout.value) }
+            VStack(spacing: 0) {
+                caption(key.title, fontSize: captionSize)
+                if let subtitle = key.subtitle { caption(subtitle, fontSize: captionSize) }
             }
-            Text(title)
-                .font(.system(size: max(9, size * 0.125), weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.88))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .truncationMode(.tail)
-                .frame(width: size * 0.84)
+        }
+    }
+
+    private func liveRow(_ text: String, fontSize: CGFloat) -> some View {
+        Text(text)
+            .font(.system(size: fontSize, weight: .semibold).monospacedDigit())
+            .foregroundStyle(Color.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+            .frame(width: size * 0.9)
+    }
+
+    private func caption(_ text: String, fontSize: CGFloat) -> some View {
+        Text(text)
+            .font(.system(size: fontSize, weight: .medium))
+            .foregroundStyle(Color.white.opacity(0.88))
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .truncationMode(.tail)
+            .frame(width: size * 0.84)
+    }
+}
+
+// MARK: - Captions
+
+/// One caption line against its limits and the width of a key.
+struct CaptionCheck: Equatable {
+    let count: Int
+    /// Too many characters or bytes to be saved.
+    let isTooLong: Bool
+    /// Can be saved, but the device may cut off its end.
+    let mayBeCut: Bool
+
+    /// A single caption has a fixed size. Two captions shrink before they are cut off.
+    @MainActor init(_ trimmed: String, isOneOfTwo: Bool) {
+        count = trimmed.count
+        isTooLong = trimmed.count > DeckSpec.maxTitleLength || trimmed.utf8.count > Tile.maxTitleBytes
+        if isTooLong {
+            mayBeCut = false
+        } else {
+            let fontSize = isOneOfTwo ? KeyRenderer.smallestCaption : 12
+            let width = isOneOfTwo
+                ? KeyLayout.captions(hasState: false, hasValue: false, badge: .none).subtitle.width
+                : KeyLayout.title(hasState: false).width
+            let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+            mayBeCut = NSAttributedString(string: trimmed, attributes: [.font: font]).size().width > width
+        }
+    }
+}
+
+private struct CaptionField: View {
+    let label: String
+    /// Starts the message about the limits, with its particle.
+    let subject: String
+    let prompt: String
+    let accessibilityLabel: String
+    @Binding var text: String
+    let trimmed: String
+    let isOneOfTwo: Bool
+    let onSubmit: () -> Void
+
+    var body: some View {
+        let check = CaptionCheck(trimmed, isOneOfTwo: isOneOfTwo)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                SectionLabel(text: label)
+                Spacer()
+                Text("\(check.count)/\(DeckSpec.maxTitleLength)")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(check.isTooLong ? Color.red : Color.secondary)
+                    .accessibilityLabel("\(check.count)자, 최대 \(DeckSpec.maxTitleLength)자")
+            }
+            TextField(prompt, text: $text)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(onSubmit)
+                .accessibilityLabel(accessibilityLabel)
+            if check.isTooLong {
+                Text("\(subject) \(DeckSpec.maxTitleLength)자, \(Tile.maxTitleBytes)바이트까지 쓸 수 있습니다.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if check.mayBeCut {
+                ActionNote(text: "길어서 기기에서는 끝이 ‘…’로 잘릴 수 있습니다.")
+            }
         }
     }
 }
@@ -622,6 +822,7 @@ private struct KeyFace: View {
 
 private struct InspectorView: View {
     @ObservedObject var home: HomeAssistant
+    let sources: PreviewSources
     @ObservedObject var model: EditorModel
     @State private var modeSwitch = InputModeSwitch()
     @State private var tab = InspectorTab.display
@@ -660,12 +861,12 @@ private struct InspectorView: View {
 
     private var editingSections: some View {
         VStack(alignment: .leading, spacing: 14) {
-            InspectorSummary(model: model)
+            InspectorSummary(sources: sources, model: model)
             lockSection.disabled(model.readOnly)
             if !model.preview { tabBar }
             ZStack(alignment: .topLeading) {
                 InspectorPane(isActive: activeTab == .display) {
-                    titleSection
+                    captionSection
                     iconSection
                     accentSection
                 }
@@ -719,29 +920,20 @@ private struct InspectorView: View {
         }
     }
 
-    private var titleSection: some View {
-        let count = model.draft.trimmedTitle.count
-        let isTooLong = count > DeckSpec.maxTitleLength || model.draft.trimmedTitle.utf8.count > Tile.maxTitleBytes
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                SectionLabel(text: "이름")
-                Spacer()
-                Text("\(count)/\(DeckSpec.maxTitleLength)")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(isTooLong ? Color.red : Color.secondary)
-            }
-            TextField("키 이름", text: $model.draft.title)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit {
-                    if !modeSwitch.isPending(for: model.draft) { model.saveDraft() }
-                }
-                .accessibilityLabel("키 이름")
-            if isTooLong {
-                Text("이름은 \(DeckSpec.maxTitleLength)자, \(Tile.maxTitleBytes)바이트까지 쓸 수 있습니다.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.red)
-            }
+    private var captionSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            CaptionField(label: "이름", subject: "이름은", prompt: "키 이름", accessibilityLabel: "키 이름",
+                         text: $model.draft.title, trimmed: model.draft.trimmedTitle,
+                         isOneOfTwo: !model.draft.trimmedSubtitle.isEmpty, onSubmit: submitCaption)
+            CaptionField(label: "둘째 줄 (선택)", subject: "둘째 줄은", prompt: "비우면 한 줄만 표시",
+                         accessibilityLabel: "키 이름 둘째 줄, 선택 사항",
+                         text: $model.draft.subtitle, trimmed: model.draft.trimmedSubtitle,
+                         isOneOfTwo: true, onSubmit: submitCaption)
         }
+    }
+
+    private func submitCaption() {
+        if !modeSwitch.isPending(for: model.draft) { model.saveDraft() }
     }
 
     private var iconSection: some View {
@@ -751,6 +943,8 @@ private struct InspectorView: View {
             SectionLabel(text: model.draft.display == nil ? "아이콘" : "대체 아이콘")
             if model.draft.display != nil {
                 ActionNote(text: "값을 숨길 때 이 아이콘을 표시합니다.")
+            } else if model.draft.effectiveService != nil {
+                ActionNote(text: "상태를 표시하는 동안에는 아이콘이나 색이 달라질 수 있습니다.")
             }
             IconGrid(
                 selection: $model.draft.symbol,
@@ -1278,11 +1472,12 @@ private struct SectionLabel: View {
 }
 
 private struct InspectorSummary: View {
+    let sources: PreviewSources
     @ObservedObject var model: EditorModel
 
     var body: some View {
         HStack(spacing: 12) {
-            KeyFace(tile: previewTile, size: 58)
+            LiveKey(sources: sources, entry: previewEntry, locked: model.preview) { KeyFace(key: $0, size: 58) }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(model.selection + 1)번 키")
@@ -1295,14 +1490,9 @@ private struct InspectorSummary: View {
         }
     }
 
-    private var previewTile: Tile? {
+    private var previewEntry: Entry? {
         guard model.isSelectionOccupied || model.isDirty else { return nil }
-        let draft = model.draft
-        return Tile(
-            title: draft.trimmedTitle,
-            symbol: draft.symbol,
-            colorIndex: draft.colorIndex
-        )
+        return model.draft.previewEntry
     }
 
     private var stateText: String {

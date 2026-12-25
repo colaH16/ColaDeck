@@ -159,6 +159,30 @@ private func makeScreen(_ session: ConsoleSession, _ board: Board) -> DeviceScre
         #expect(try rig.face(locked, board, 1).state?.contains("23.5") == true)
     }
 
+    @Test func captionSettingsNeverHideHomeLabels() throws {
+        let rig = try Rig()
+        let sensor = KeyAction.ha(rig.binding("sensor.room")), fan = KeyAction.ha(rig.binding("switch.fan"))
+        for (subtitle, showStatus) in [("에어컨", nil), (nil, false), ("에어컨", false)] as [(String?, Bool?)] {
+            func styled(_ display: KeyDisplay?, _ action: KeyAction) -> Entry {
+                var entry = key(display, action)
+                entry.tile.subtitle = subtitle
+                entry.showStatus = showStatus
+                return entry
+            }
+            let hidden = styled(rig.display(), sensor)
+            let board = try makeBoard(styled(nil, sensor), styled(nil, fan), hidden)
+            for session in [ConsoleSession.unlocked, .locked] {
+                let live = makeScreen(session, board)
+                let reading = try rig.face(live, board), power = try rig.face(live, board, 1)
+                #expect(reading.state?.contains("23.5") == true && reading.tile.subtitle == subtitle)
+                #expect(power.state == "켜짐" && power.tile.colorIndex == 1)
+            }
+            // A value still takes the place of the label, and hides it along with itself.
+            #expect(try rig.face(makeScreen(.unlocked, board), board, 2).state == nil)
+            #expect(try rig.face(makeScreen(.locked, board), board, 2) == DeviceFace(tile: hidden.tile))
+        }
+    }
+
     /// One climate as both the shown value and the controlled device, on an ordinary page.
     @Test func climateValueAndControlHaveSeparatePermissions() throws {
         let rig = try Rig()

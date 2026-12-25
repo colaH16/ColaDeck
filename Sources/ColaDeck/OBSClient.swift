@@ -80,6 +80,8 @@ final class OBSClient: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             displayScheduled = false
+            // Hints and badges change without any published property.
+            objectWillChange.send()
             onDisplayChange?()
         }
     }
@@ -504,40 +506,39 @@ final class OBSClient: ObservableObject {
     }
 
     func face(_ tile: Tile, action: OBSAction, locked: Bool) -> (Tile, String?) {
-        guard !locked, action != .launch else { return (tile, nil) }
-        guard ready else { return (tile, active ? "연결 중" : "미연결") }
-        var face = tile
-        let record = action == .record
-        let badge = record ? state.recordBadge : state.bufferBadge
-        if keys.feedbackAction == action, let hint = keys.hint {
-            if keys.indication == .warning { face.title = "유지 시 취소"; face.colorIndex = 4 }
-            return (face, hint)
+        guard !locked, let face = serviceFace(of: action) else { return (tile, nil) }
+        let drawn = face.automatic(on: tile)
+        return (drawn.tile, drawn.state)
+    }
+
+    /// The badges that confirm a request. All others are warnings.
+    private static let confirmations: Set<String> = ["저장 감지", "분할 감지"]
+
+    /// The state of an output, or nil for a launch key. Hints tell what a held key is about to do, so
+    /// a key that only shows the output leaves them out. The caller checks what may be shown while locked.
+    func serviceFace(of action: OBSAction, withHints: Bool = true) -> ServiceFace? {
+        guard action != .launch else { return nil }
+        guard ready else {
+            return ServiceFace(active ? "연결 중" : "미연결", priority: .offline, look: .warning, automatic: .unchanged)
         }
-        if record ? state.recordBusy : state.bufferBusy { return (face, "확인 중") }
+        let record = action == .record
+        let live = record ? ServiceFace.recording(state.recording) : .replay(state.buffer)
+        if withHints, keys.feedbackAction == action, let hint = keys.hint {
+            var face = live.replacing(hint, priority: .hold)
+            if keys.indication == .warning {
+                face.instruction = "유지 시 취소"
+                face.look.colorIndex = 4
+                face.automaticLook.colorIndex = 4
+            }
+            return face
+        }
+        if record ? state.recordBusy : state.bufferBusy { return live.replacing("확인 중", priority: .progress) }
+        let badge = record ? state.recordBadge : state.bufferBadge
         if !badge.isEmpty && (showBadges || badge == "미지원") {
             // Keep the state that determines the next press visible underneath temporary feedback.
-            if record {
-                switch state.recording {
-                case .idle: face.title = "녹화 대기"
-                case .paused: face.title = "일시정지"
-                case .recording: face.title = "녹화 중"
-                case nil: break
-                }
-            } else if let enabled = state.buffer {
-                face.title = enabled ? "버퍼 켜짐" : "버퍼 꺼짐"
-            }
-            return (face, badge)
+            return live.replacing(badge, priority: Self.confirmations.contains(badge) ? .progress : .failed,
+                                  withHeading: true)
         }
-        if record {
-            switch state.recording {
-            case .idle: return (face, "대기")
-            case .paused: face.colorIndex = 2; return (face, "일시정지")
-            case .recording: face.colorIndex = 4; return (face, "녹화 중")
-            case nil: return (face, "확인 중")
-            }
-        }
-        guard let enabled = state.buffer else { return (face, "확인 중") }
-        face.colorIndex = enabled ? 1 : 0
-        return (face, enabled ? "켜짐" : "꺼짐")
+        return live
     }
 }

@@ -58,6 +58,21 @@ extension OBSAction {
     }
 }
 
+extension TileDraft {
+    /// Binds an action the user picked, and returns false if nothing changes.
+    /// Names and icons follow the same rules as in `chooseDiscord`.
+    mutating func chooseOBS(_ action: OBSAction, longPress: Bool) -> Bool {
+        guard kind != .back, boundAction(longPress: longPress) != .obs(action) else { return false }
+        if !longPress, let old = obs, followsTap(.obs(action)) {
+            if title == old.title { title = action.title }
+            if symbol == old.symbol { symbol = action.symbol }
+        }
+        suggest(title: action.title, symbol: action.symbol)
+        bind(.obs(action), longPress: longPress)
+        return true
+    }
+}
+
 struct OBSEditor: View {
     @ObservedObject var model: EditorModel
     var longPress = false
@@ -101,13 +116,7 @@ struct OBSEditor: View {
 
     private func choose(_ action: OBSAction?) {
         var draft = model.draft
-        guard let action, draft.kind != .back, action != current else { return }
-        if !longPress, let old = draft.obs {
-            if draft.title == old.title { draft.title = action.title }
-            if draft.symbol == old.symbol { draft.symbol = action.symbol }
-        }
-        draft.suggest(title: action.title, symbol: action.symbol)
-        draft.bind(.obs(action), longPress: longPress)
+        guard let action, draft.chooseOBS(action, longPress: longPress) else { return }
         model.draft = draft
     }
 }

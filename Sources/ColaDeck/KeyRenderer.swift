@@ -106,6 +106,47 @@ enum KeyLayout {
     static func title(hasState: Bool) -> NSRect {
         hasState ? NSRect(x: 4, y: 3, width: 64, height: 16) : NSRect(x: 5, y: 6, width: 62, height: 18)
     }
+
+    /// A key with two captions. From the top: icon, state, value, title and subtitle.
+    struct Captions: Equatable, Sendable {
+        let icon: NSRect
+        let state: NSRect?
+        let value: NSRect?
+        let title: NSRect
+        let subtitle: NSRect
+    }
+
+    /// Rows are as high as the glyphs rather than the line height of the font, which leaves
+    /// room for both captions below a live value. Only a state together with a value moves
+    /// the rows for a large badge.
+    static func captions(hasState: Bool, hasValue: Bool, badge: Badge) -> Captions {
+        func row(_ y: CGFloat, _ height: CGFloat) -> NSRect {
+            // The lowest row also has to clear the round corners of the pressed border.
+            let inset: CGFloat = y < 5 ? 6 : 5
+            return NSRect(x: inset, y: y, width: 72 - 2 * inset, height: height)
+        }
+        func icon(_ y: CGFloat, _ height: CGFloat) -> NSRect {
+            switch badge {
+            case .none: NSRect(x: 16, y: y, width: 40, height: height)
+            case .small: NSRect(x: 20, y: y, width: 32, height: height)
+            case .large: NSRect(x: 9, y: y, width: 31, height: height)
+            }
+        }
+        switch (hasState, hasValue) {
+        case (false, false):
+            return Captions(icon: icon(34, 32), state: nil, value: nil, title: row(18, 13), subtitle: row(4, 13))
+        case (true, true) where badge == .large:
+            return Captions(icon: icon(45, 21), state: row(32, 10), value: row(22.25, 9.5),
+                            title: row(13, 9), subtitle: row(4, 9))
+        case (true, true):
+            return Captions(icon: icon(52.5, 15.5), state: row(37.5, 13.5), value: row(25.5, 11.5),
+                            title: row(14.5, 10.5), subtitle: row(4, 10.5))
+        default:
+            let live = row(27.5, 14.5)
+            return Captions(icon: icon(45, 22), state: hasState ? live : nil, value: hasValue ? live : nil,
+                            title: row(15.5, 11.5), subtitle: row(4, 11.5))
+        }
+    }
 }
 
 enum KeyRenderer {
@@ -127,11 +168,22 @@ enum KeyRenderer {
 
     /// `pressed` draws the main key, badged with `feedback ?? .pressed`. Otherwise a
     /// `feedback` draws a neighbor. `isolated` enlarges the badge of a main key that
-    /// has no neighbor to carry the color. `value` takes the title's place if there is a `state`.
+    /// has no neighbor to carry the color. `value` takes the title's place if there is a `state`,
+    /// unless the tile has a subtitle: then both captions stay.
     @MainActor static func jpeg(_ tile: Tile?, pressed: Bool, state: String? = nil, value: String? = nil,
                                 feedback: NeighborFeedback.Phase? = nil,
                                 strength: FeedbackStrength = .standard,
                                 isolated: Bool = false) -> Data? {
+        bitmap(tile, pressed: pressed, state: state, value: value, feedback: feedback,
+               strength: strength, isolated: isolated)?
+            .representation(using: .jpeg, properties: [.compressionFactor: 0.92])
+    }
+
+    /// The rotated image before compression.
+    @MainActor static func bitmap(_ tile: Tile?, pressed: Bool, state: String? = nil, value: String? = nil,
+                                  feedback: NeighborFeedback.Phase? = nil,
+                                  strength: FeedbackStrength = .standard,
+                                  isolated: Bool = false) -> NSBitmapImageRep? {
         guard let base = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -173,12 +225,16 @@ enum KeyRenderer {
             drawBadge(phase, in: rect, background: background)
         }
         context.flushGraphics()
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])
+        return rep
     }
 
     @MainActor private static func drawKey(
         _ tile: Tile, tint: KeyColor, state: String?, value: String?, badge: KeyLayout.Badge, cg: CGContext
     ) {
+        if let subtitle = visibleText(tile.subtitle) {
+            return drawCaptions(tile, subtitle: subtitle, tint: tint, state: visibleText(state),
+                                value: visibleText(value), badge: badge, cg: cg)
+        }
         let hasState = state != nil || value != nil
         let title = KeyLayout.title(hasState: hasState)
         drawSymbol(tile.symbol, tint: tint.nsColor, in: KeyLayout.icon(hasState: hasState, badge: badge), cg: cg)
@@ -192,6 +248,89 @@ enum KeyRenderer {
         } else {
             drawTitle(tile.title, in: title, size: hasState ? 11 : 12)
         }
+    }
+
+    // MARK: Two captions
+
+    /// Smaller Korean captions are hard to read, so longer ones end in an ellipsis instead.
+    static let smallestCaption: CGFloat = 9
+
+    /// A single trimmed line, or nil if nothing would be visible.
+    static func visibleText(_ text: String?) -> String? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text.components(separatedBy: .newlines).joined(separator: " ")
+    }
+
+    @MainActor private static func drawCaptions(
+        _ tile: Tile, subtitle: String, tint: KeyColor, state: String?, value: String?,
+        badge: KeyLayout.Badge, cg: CGContext
+    ) {
+        let layout = KeyLayout.captions(hasState: state != nil, hasValue: value != nil, badge: badge)
+        drawSymbol(tile.symbol, tint: tint.nsColor, in: layout.icon, cg: cg)
+        let title = visibleText(tile.title) ?? ""
+        let sizes = captionSizes(title: title, subtitle: subtitle, in: layout)
+        drawLine(subtitle, size: sizes.subtitle, live: false, in: layout.subtitle, cg: cg)
+        drawLine(title, size: sizes.title, live: false, in: layout.title, cg: cg)
+        if let value, let row = layout.value {
+            drawLine(value, size: lineSize(value, live: true, in: row), live: true, in: row, cg: cg)
+        }
+        // Last, so that nothing can cover it.
+        if let state, let row = layout.state {
+            drawLine(state, size: lineSize(state, live: true, in: row), live: true, in: row, cg: cg)
+        }
+    }
+
+    /// The subtitle is never larger than the title.
+    @MainActor static func captionSizes(
+        title: String, subtitle: String, in layout: KeyLayout.Captions
+    ) -> (title: CGFloat, subtitle: CGFloat) {
+        let size = lineSize(title, live: false, in: layout.title)
+        return (size, min(size, lineSize(subtitle, live: false, in: layout.subtitle)))
+    }
+
+    /// The largest font size that shows the whole text in a caption row, or the smallest allowed one.
+    @MainActor static func lineSize(_ text: String, live: Bool, in row: NSRect) -> CGFloat {
+        // Korean glyphs are almost as high as the font size.
+        let largest = (row.height / 1.045 * 2).rounded(.down) / 2
+        let smallest = min(live ? smallestValue : smallestCaption, largest)
+        var size = largest
+        while size > smallest, lineWidth(makeLine(text, size: size, live: live)) > row.width { size -= 0.5 }
+        return max(size, smallest)
+    }
+
+    /// Ends in an ellipsis if the text is wider than `width`.
+    @MainActor static func fittedLine(_ text: String, size: CGFloat, live: Bool, width: CGFloat) -> CTLine {
+        let line = makeLine(text, size: size, live: live)
+        guard lineWidth(line) > width else { return line }
+        return CTLineCreateTruncatedLine(line, Double(width), .end, makeLine("…", size: size, live: live)) ?? line
+    }
+
+    static func lineWidth(_ line: CTLine) -> CGFloat {
+        CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+
+    @MainActor private static func makeLine(_ text: String, size: CGFloat, live: Bool) -> CTLine {
+        let font = live ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
+            : NSFont.systemFont(ofSize: size, weight: .semibold)
+        return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+            .font: font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): KeyColor.white.nsColor.cgColor,
+        ]))
+    }
+
+    @MainActor private static func drawLine(
+        _ text: String, size: CGFloat, live: Bool, in row: NSRect, cg: CGContext
+    ) {
+        let line = fittedLine(text, size: size, live: live, width: row.width)
+        cg.saveGState()
+        // Keeps emoji and stacked marks out of the other rows.
+        cg.clip(to: row.insetBy(dx: -1, dy: -1))
+        cg.textMatrix = .identity
+        // Both Korean glyphs and digits are centered about 0.36 em above the baseline.
+        // A whole number keeps horizontal strokes sharp.
+        cg.textPosition = CGPoint(x: row.midX - lineWidth(line) / 2, y: (row.midY - 0.36 * size).rounded())
+        CTLineDraw(line, cg)
+        cg.restoreGState()
     }
 
     // MARK: Live values

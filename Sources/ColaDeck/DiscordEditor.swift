@@ -22,11 +22,12 @@ extension DiscordAction {
 
 extension TileDraft {
     /// Binds an action the user picked, and returns false if `mode` or the slot cannot hold it.
-    /// Names and icons are replaced only if blank or left over from the previous Discord action.
+    /// Names and icons are replaced only if blank or left over from the previous Discord action,
+    /// and a state that stays on the key keeps them.
     mutating func chooseDiscord(_ action: DiscordAction, mode: KeyInputMode, longPress: Bool) -> Bool {
         guard kind != .back, mode.allows(action), !(longPress && (mode == .hold || isHoldKey)) else { return false }
         if case .discord(let current)? = boundAction(longPress: longPress), current.action == action { return false }
-        if !longPress, let old = discord?.action {
+        if !longPress, let old = discord?.action, followsTap(.discord(DiscordBinding(action))) {
             if title == old.title { title = action.title }
             if symbol == old.symbol { symbol = action.symbol }
         }

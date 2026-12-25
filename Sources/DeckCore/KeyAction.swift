@@ -40,7 +40,7 @@ struct UnknownEntryField: Error {
 
 private enum EntryField: String, CodingKey {
     case tile, kind, visible, child, action, longAction, suppressDefaultLong, cancelOverride
-    case display
+    case display, serviceDisplay, serviceLocked, showStatus
 }
 
 /// Matches every key. A container keyed by `EntryField` would hide unknown ones.
@@ -79,6 +79,10 @@ extension Entry {
             // the number. Only the position of the display is kept.
             throw DecodingError.dataCorruptedError(forKey: .display, in: fields, debugDescription: "Invalid display")
         }
+        // Absent in v5 files from before they existed. Kept nil, so loading such a file changes nothing.
+        serviceDisplay = try fields.decodeIfPresent(ServiceDisplay.self, forKey: .serviceDisplay)
+        serviceLocked = try fields.decodeIfPresent(Bool.self, forKey: .serviceLocked)
+        showStatus = try fields.decodeIfPresent(Bool.self, forKey: .showStatus)
     }
 
     public var ha: HABinding? {

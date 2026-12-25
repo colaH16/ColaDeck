@@ -8,14 +8,11 @@ extension Entry {
         return display
     }
 
-    /// The action has a state that a live value must not cover, such as an open microphone.
-    /// OBS shows no state while locked.
-    func hasPriorityState(locked: Bool) -> Bool {
-        switch action ?? longAction {
-        case .discord?: return true
-        case .obs(let output)?: return !locked && output != .launch
-        default: return false
-        }
+    /// Whether the long action may control its device while locked. Without that, not even a warning about
+    /// the device may show. A preset is never a long action, so it gets no permission here.
+    fileprivate var permitsLockedLongHome: Bool {
+        guard case .ha(let binding)? = longAction else { return false }
+        return binding.target(preset: nil, locked: true, visible: visible) != nil
     }
 }
 
@@ -27,27 +24,114 @@ extension Entry {
         let connected = ready && serverID == display.serverID
         return display.text(entity: connected ? entity(display.entityID) : nil, connected: connected, now: now)
     }
+
+    /// How much the text of `label` matters.
+    func labelPriority(_ id: String, server: UUID, preset: Bool = false) -> StatusPriority {
+        guard ready, server == serverID, let row = entity(id) else { return .offline }
+        guard preset || row.canTogglePower else {
+            return ["", "unknown", "unavailable"].contains(row.state) ? .failed : .ordinary
+        }
+        switch label(id, server: server, preset: preset) {
+        case "대기": return .progress
+        case "불명", "불가": return .failed
+        default: return .ordinary
+        }
+    }
+
+    /// The device that an action controls. Nil for a sensor, which cannot be controlled.
+    fileprivate func control(_ action: KeyAction?) -> ServiceSource? {
+        let server: UUID, id: String, isPreset: Bool
+        switch action {
+        case .ha(let binding)? where binding.canTogglePower:
+            (server, id, isPreset) = (binding.serverID, binding.entityID, false)
+        case .preset(let preset)?:
+            (server, id, isPreset) = (preset.serverID, preset.item.entityID, true)
+        default:
+            return nil
+        }
+        let text = String(label(id, server: server, preset: isPreset).prefix(48))
+        let priority = labelPriority(id, server: server, preset: isPreset)
+        return ServiceSource(display: nil, face: ServiceFace(text, priority: priority, look: .unchanged))
+    }
 }
 
 /// Everything drawn on one key of the device. Hidden values never get in here, so neither
 /// images, feedback nor caches can contain them.
 struct DeviceFace: Hashable {
+    /// What the key would show if it followed its action.
+    struct Control: Hashable {
+        let tile: Tile
+        let state: String?
+    }
+
     var tile: Tile
-    /// The state of the key's action.
+    /// The state of the key's action, or the one chosen for the key.
     var state: String? = nil
     /// The live value. Drawn in place of the title if there is a state, too.
     var value: String? = nil
     /// No neighbor may show feedback, so the key has to carry it alone.
     var isolated = false
+    /// Set only if the user chose what to show. Never drawn: it tells a change that matters to a press
+    /// from one that is only shown.
+    var control: Control? = nil
 
     fileprivate var withoutValue: DeviceFace {
         var face = self
         face.value = nil
         return face
     }
+
+    /// The part that a press depends on.
+    fileprivate var input: DeviceFace {
+        var face = withoutValue
+        guard let control else { return face }
+        face.tile = control.tile
+        face.state = control.state
+        face.control = nil
+        return face
+    }
 }
 
 @MainActor extension DeviceFace {
+    /// How the device would draw a key now, as far as Discord and OBS are concerned. Only reads the
+    /// clients. Live values and Home Assistant warnings are not included.
+    static func preview(_ entry: Entry, locked: Bool, discord: DiscordClient,
+                        obs: OBSClient) -> (tile: Tile, state: String?) {
+        let services = ServiceReader(discord: discord, obs: obs)
+        guard entry.choosesService else {
+            return services.automatic(entry, locked: locked) ?? (tile: entry.tile, state: nil)
+        }
+        return services.chosen(entry, shown: entry.shownService(locked: locked), locked: locked, on: entry.tile)
+    }
+
+    /// The whole face, including a state that was chosen independently of the action.
+    init(_ entry: Entry, at index: Int, screen: DeviceScreen, board: Board, home: HomeAssistant,
+         now: Date = Date(), services: ServiceReader) {
+        let locked = screen.session != .unlocked
+        self.init(entry, at: index, screen: screen, board: board, home: home, now: now, service: { _ in
+            services.automatic(entry, locked: locked).map { ($0.tile, $0.state) }
+        })
+        guard entry.choosesService else { return }
+
+        let base: Tile
+        switch entry.action ?? entry.longAction {
+        case .ha?, .discord?, .obs?: base = entry.tile
+        // At most a lock in place of the icon, because the key cannot be used now.
+        case .preset?, .local?, .folder?, .previousPage?, .nextPage?, nil: base = tile
+        }
+        var controls = [entry.action ?? entry.longAction]
+        if entry.action != nil, !locked || entry.permitsLockedLongHome { controls.append(entry.longAction) }
+        let others = controls.compactMap { home.control($0) }
+        let plain = services.chosen(entry, shown: nil, locked: locked, on: base, others: others)
+        // While locked, a change without permission to be shown must not even cause a repaint.
+        control = locked ? Control(tile: plain.tile, state: plain.state) : Control(tile: tile, state: state)
+        let shown = screen.service(at: index, board: board)
+        let drawn = shown == nil ? plain
+            : services.chosen(entry, shown: shown, locked: locked, on: base, others: others)
+        tile = drawn.tile
+        state = drawn.state
+    }
+
     /// Shows the state of the tap action, or of the long one on a key without a tap.
     /// `service` supplies the face of Discord and OBS actions.
     init(_ entry: Entry, at index: Int, screen: DeviceScreen, board: Board, home: HomeAssistant,
@@ -74,6 +158,7 @@ struct DeviceFace: Hashable {
                 tile.colorIndex = label == "켜짐" ? 1 : label == "꺼짐" ? 0 : 3
             }
             // A value takes the place of the label. The color still tells on from off.
+            // `captionsStatus` is only about Discord and OBS: a sensor's label is its reading.
             if display == nil { state = String(label.prefix(48)) }
         case .preset(let preset)?:
             if screen.presetBinding(at: index, board: board) == nil {
@@ -102,12 +187,15 @@ struct DeviceFace: Hashable {
     }
 }
 
-/// How a redraw affects input. Only the action and its state matter to a press; a live value does not.
+/// How a redraw affects input. Only the action and its state matter to a press; a live value or a state
+/// that the key merely shows does not.
 struct RepaintPlan: Equatable {
     /// A change was put off during a press and is due now.
     let flush: Bool
-    /// Nothing but live values can differ.
+    /// Nothing but live values can differ. They may wait a moment, unlike the state of a service.
     let valuesOnly: Bool
+    /// Nothing that matters to a press differs.
+    let displayOnly: Bool
     /// Keeps the input revision, so held keys and running actions are not affected.
     let keepsInput: Bool
     /// Put off until the key is released.
@@ -117,8 +205,9 @@ struct RepaintPlan: Equatable {
          deferred: Bool, screen: DeviceScreen) {
         flush = deferred && !holding
         let samePage = onlyIfChanged && !flush && old.count == new.count
-        let changed = samePage ? new.indices.filter { old[$0]?.withoutValue != new[$0]?.withoutValue } : []
-        valuesOnly = samePage && changed.isEmpty
+        let changed = samePage ? new.indices.filter { old[$0]?.input != new[$0]?.input } : []
+        displayOnly = samePage && changed.isEmpty
+        valuesOnly = displayOnly && new.indices.allSatisfy { old[$0]?.withoutValue == new[$0]?.withoutValue }
         keepsInput = samePage && (holding || changed.isEmpty || screen.readOnlyChanges(changed))
         isDeferred = keepsInput && holding && (deferred || !changed.isEmpty)
     }

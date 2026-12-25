@@ -32,7 +32,8 @@ final class DiscordClient: ObservableObject {
     private var connectedAt = Double.infinity
     private var sleeping = false
     private var refusal = false
-    private var pttDown = false
+    /// Published because the voice settings do not change with it.
+    @Published private var pttDown = false
     private var writing = false
     private var stopping = false
     private let session: () -> ConsoleSession
@@ -440,27 +441,16 @@ final class DiscordClient: ObservableObject {
     private func emergencyStop(_ rpc: DiscordRPC) {
         let mute = keys.sent && keys.press?.action == .talk && !keys.external && session() != .unknown
         rpc.emergencyStop(releasePTT: pttDown, mute: mute)
-        pttDown = false
+        if pttDown { pttDown = false }
     }
 
-    func face(_ tile: Tile, binding: DiscordBinding, locked: Bool) -> (Tile, String) {
-        var result = tile
-        guard !locked || binding.muteWhileLocked else { return (result, "잠금") }
-        guard let voice, !warning else {
-            result.colorIndex = 3
-            result.symbol = "exclamationmark.triangle.fill"
-            return (result, warning ? "마이크 미확인" : "연결 안 됨")
-        }
-        let deaf = binding.action == .deafen
-        let off = deaf ? voice.deaf : voice.mute
-        result.colorIndex = off ? 4 : 1
-        result.symbol = deaf ? (off ? "speaker.slash.fill" : "headphones") : (off ? "mic.slash.fill" : "mic.fill")
-        if binding.action.temporary && (voice.deaf || !voice.supported) {
-            return (result, "사용 불가")
-        }
-        if !deaf && !off && voice.mode == DiscordVoice.ptt {
-            return (result, pttDown ? "PTT 누름" : "PTT 대기")
-        }
-        return (result, deaf ? (off ? "차단" : "듣기") : (off ? "음소거" : "마이크 켜짐"))
+    /// The state for a key with this action. The caller checks what may be shown while locked.
+    func serviceFace(of action: DiscordAction) -> ServiceFace {
+        serviceFace(deafen: action == .deafen, temporary: action.temporary)
+    }
+
+    /// The microphone or hearing state alone, for keys that need not control either.
+    func serviceFace(deafen: Bool, temporary: Bool = false) -> ServiceFace {
+        .discord(voice, warning: warning, talking: pttDown, deafen: deafen, temporary: temporary)
     }
 }

@@ -34,6 +34,14 @@ public struct Entry: Codable, Equatable, Sendable {
     public var cancelOverride: Bool?
     /// A live value to show. Every kind fits every key, whatever the key does and wherever it is.
     public var display: KeyDisplay? = nil
+    /// The Discord or OBS state to show; nil follows the action. Never set together with `display`.
+    public var serviceDisplay: ServiceDisplay? = nil
+    /// Whether that state may appear while locked. True only for a visible key with a chosen state;
+    /// a state that merely follows the action gets no permission from this.
+    public var serviceLocked: Bool? = nil
+    /// Whether to caption the key with its ordinary status; nil means yes.
+    /// A second caption in `tile` always takes its place.
+    public var showStatus: Bool? = nil
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -406,6 +414,7 @@ public struct Board: Codable, Equatable, Sendable {
                 try Self.validateActions(of: &entry, in: panel.source)
                 guard entry.display?.isValid ?? true else { throw BoardError.invalidStructure }
                 if entry.kind != .regular { entry.visible = entry.kind != .folder }
+                guard entry.hasValidService else { throw BoardError.invalidStructure }
                 for target in entry.links {
                     location = place
                     guard !roots.contains(target), let targetPosition = positions[target] else {
@@ -424,6 +433,8 @@ public struct Board: Codable, Equatable, Sendable {
                         entry.visible = isVisible && panels[targetPosition].source == nil
                     }
                 }
+                // An edit inside the folder can hide its key. That must not fail, but ends the permission.
+                if entry.serviceLocked == true, !entry.visible { entry.serviceLocked = false }
                 panel.slots[index] = entry
             }
             // Every folder is at least one level below a page.
@@ -565,7 +576,9 @@ public struct Board: Codable, Equatable, Sendable {
                 entry.tile = try entry.tile.validated()
                 guard entry.action == nil || entry.kind == .regular,
                       entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
-                      entry.display == nil, (entry.child != nil) == (entry.kind == .folder)
+                      entry.display == nil, entry.serviceDisplay == nil, entry.serviceLocked == nil,
+                      entry.showStatus == nil, entry.tile.subtitle == nil,
+                      (entry.child != nil) == (entry.kind == .folder)
                 else { throw BoardError.invalidStructure }
                 switch entry.action {
                 case nil, .obs?:

@@ -6,6 +6,8 @@ import DeckCore
 /// `action`, `ha`, `discord`, `obs` and `preset` describe the tap; `longAction` is separate.
 struct TileDraft: Equatable, Sendable {
     var title: String
+    /// The optional second caption. Blank text is stored as none.
+    var subtitle: String = ""
     var symbol: String
     var colorIndex: Int
 
@@ -21,6 +23,14 @@ struct TileDraft: Equatable, Sendable {
     /// Shows a Home Assistant value on the key. Nil shows only the static icon.
     /// An empty entity ID means that the source is not chosen yet, which cannot be saved.
     var display: KeyDisplay? = nil
+    /// The Discord or OBS state to show. Nil follows the action, and `.fixed` never shows one.
+    /// Always nil together with `display`.
+    var serviceDisplay: ServiceDisplay? = nil
+    /// Shows the chosen state while locked. Independent of any permission to control.
+    var serviceLocked = false
+    /// Captions the key with its ordinary status, unless there is a second caption.
+    var showStatus = true
+    var serviceBasis = ServiceBasis()
     var ha: HABinding? {
         get { if case .ha(let binding) = action { binding } else { nil } }
         set { if newValue != nil || ha != nil { action = newValue.map(KeyAction.ha) } }
@@ -57,16 +67,26 @@ struct TileDraft: Equatable, Sendable {
         // Older saves may have left a setting behind after the long press was removed.
         cancelOverride = entry.hasLongPress ? entry.cancelOverride : nil
         display = entry.display
+        subtitle = tile.subtitle ?? ""
+        serviceDisplay = entry.serviceDisplay
+        serviceLocked = entry.serviceLocked == true
+        showStatus = entry.showStatus ?? true
     }
 
     var trimmedTitle: String {
         title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    var trimmedSubtitle: String {
+        subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var isValid: Bool {
         guard trimmedTitle.utf8.count <= Tile.maxTitleBytes else { return false }
         let titleLength = trimmedTitle.count
         guard titleLength >= 1, titleLength <= DeckSpec.maxTitleLength else { return false }
+        guard trimmedSubtitle.utf8.count <= Tile.maxTitleBytes,
+              trimmedSubtitle.count <= DeckSpec.maxTitleLength else { return false }
         guard colorIndex >= 0, colorIndex < DeckSpec.colorCount else { return false }
         guard hasValidLocalActions else { return false }
         guard display?.isReadyToSave ?? true else { return false }
@@ -75,9 +95,16 @@ struct TileDraft: Equatable, Sendable {
 
     /// The key to store. A preset always carries the title and visibility of its key.
     fileprivate var entry: Entry {
-        let tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
+        var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
+        tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
         var entry = Entry(tile: tile, kind: kind, visible: visible)
         entry.display = display
+        if display == nil {
+            entry.serviceDisplay = serviceDisplay
+            entry.serviceLocked = serviceLocked ? true : nil
+        }
+        // Keys without a chosen state stay as they were stored before there was a choice.
+        entry.showStatus = showStatus && entry.serviceDisplay == nil ? nil : showStatus
         switch kind {
         case .regular:
             entry.action = action
@@ -240,7 +267,9 @@ final class EditorModel: ObservableObject {
             let updated = normalized(newValue, replacing: old)
             if updated.inputChoice != .readOnly {
                 removedInputs = nil
-            } else if updated.visible != old.visible || updated.display != old.display {
+            } else if updated.visible != old.visible || updated.display != old.display
+                        || updated.serviceDisplay != old.serviceDisplay || updated.serviceLocked != old.serviceLocked
+                        || updated.serviceBasis.origin != old.serviceBasis.origin {
                 removedInputs?.keepsPermissions = false
             }
             storeDraft(updated)
@@ -577,7 +606,10 @@ final class EditorModel: ObservableObject {
         }
         restored = normalized(restored, replacing: draft)
         // Returning to a folder or page key counts as another key, which withdraws the permission.
-        if removed.keepsPermissions { restored.display = old.display }
+        if removed.keepsPermissions {
+            restored.display = old.display
+            restored.restoreService(of: old)
+        }
         removedInputs = nil
         storeDraft(restored)
     }
@@ -613,6 +645,7 @@ final class EditorModel: ObservableObject {
         }
         // A later long press must not inherit the setting of a removed one.
         if !keepsLongPress(new, replacing: selectedEntry) { new.cancelOverride = nil }
+        new.settleService(replacing: old)
         return new
     }
 
@@ -902,8 +935,9 @@ final class EditorModel: ObservableObject {
             return false
         }
 
+        let previous = layout
         layout = next
-        removeStaleDrafts()
+        removeStaleDrafts(replacing: previous)
         rotateDragNonce()
         revalidatePath()
         return true
@@ -928,8 +962,29 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    /// Drops input for removed panels, and links to removed folders in the remaining input.
-    private func removeStaleDrafts() {
+    /// Whether `Board` shows folder keys that open this folder while locked.
+    private static func showsFolderKey(for id: UUID, in board: Board) -> Bool {
+        board.climateSource(id) == nil && board.slots(id).contains {
+            $0?.visible == true && ($0?.kind == .regular || $0?.kind == .folder)
+        }
+    }
+
+    /// Whether this commit hid the folder key of a draft, which ends its permission as in `Board`.
+    /// Compares folders and not slots, because a drop moves the drafts only after the commit.
+    /// A permission given later, even while the key is still hidden, is a new one and stays.
+    private func losesServicePermission(_ draft: TileDraft, at slot: SlotKey, replacing previous: Board) -> Bool {
+        guard draft.serviceLocked, draft.kind == .folder else { return false }
+        // The permission may also come from the saved key, which opened another folder.
+        let saved = previous.slots(slot.page)[slot.index]
+        let inherited = saved?.serviceLocked == true ? saved?.child : nil
+        return [draft.child, inherited].compactMap { $0 }.contains {
+            Self.showsFolderKey(for: $0, in: previous) && !Self.showsFolderKey(for: $0, in: layout)
+        }
+    }
+
+    /// Drops input for removed panels, and links to removed folders and withdrawn permissions
+    /// in the remaining input.
+    private func removeStaleDrafts(replacing previous: Board) {
         func isMissing(_ action: KeyAction?) -> Bool {
             if case .folder(let id)? = action { return !layout.contains(id) }
             return false
@@ -954,7 +1009,11 @@ final class EditorModel: ObservableObject {
                     updated.cancelOverride = nil
                 }
             }
-            if updated != draft { drafts[slot] = updated }
+            if losesServicePermission(draft, at: slot, replacing: previous) { updated.serviceLocked = false }
+            if updated != draft {
+                updated.settleService(replacing: draft)
+                drafts[slot] = updated
+            }
         }
     }
 

@@ -52,6 +52,8 @@ public struct Tile: Codable, Hashable, Sendable {
     public var title: String
     public var symbol: String
     public var colorIndex: Int
+    /// An optional second caption with the same limits as the title. Stored since v5.
+    public var subtitle: String? = nil
 
     public init(title: String, symbol: String, colorIndex: Int) {
         self.title = title
@@ -59,10 +61,15 @@ public struct Tile: Codable, Hashable, Sendable {
         self.colorIndex = colorIndex
     }
 
-    /// Returns a copy with a trimmed title, or throws if any field is invalid.
+    /// Returns a copy with trimmed captions, or throws if any field is invalid.
+    /// A blank second caption becomes nil.
     func validated() throws -> Tile {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.utf8.count <= Self.maxTitleBytes, (1...16).contains(trimmed.count) else {
+            throw DeckError.invalidTitle
+        }
+        let second = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard second.utf8.count <= Self.maxTitleBytes, second.count <= 16 else {
             throw DeckError.invalidTitle
         }
         guard (1...64).contains(symbol.utf8.count),
@@ -72,7 +79,9 @@ public struct Tile: Codable, Hashable, Sendable {
         guard (0...5).contains(colorIndex) else {
             throw DeckError.invalidColorIndex(colorIndex)
         }
-        return Tile(title: trimmed, symbol: symbol, colorIndex: colorIndex)
+        var tile = Tile(title: trimmed, symbol: symbol, colorIndex: colorIndex)
+        tile.subtitle = second.isEmpty ? nil : second
+        return tile
     }
 
     private static func isSymbolByte(_ byte: UInt8) -> Bool {
@@ -137,7 +146,7 @@ public struct Layout: Codable, Equatable, Sendable {
     /// The layout is unchanged if this throws.
     public mutating func set(_ tile: Tile?, at index: Int, in profile: Profile) throws {
         try Self.checkBounds(index)
-        let validTile = try tile?.validated()
+        let validTile = try tile.map(Self.singleCaption)
         self[profile][index] = validTile
     }
 
@@ -195,7 +204,15 @@ public struct Layout: Codable, Equatable, Sendable {
         guard slots.count == slotCount else {
             throw DeckError.invalidSlotCount(profile: profile, count: slots.count)
         }
-        return try slots.map { try $0?.validated() }
+        return try slots.map { try $0.map(singleCaption) }
+    }
+
+    /// v1 has no second caption. Dropping it here keeps it out of v1 files, and lets the import
+    /// report one as the unknown field it is.
+    private static func singleCaption(_ tile: Tile) throws -> Tile {
+        var tile = tile
+        tile.subtitle = nil
+        return try tile.validated()
     }
 }
 

@@ -94,6 +94,83 @@ extension DisplayKind {
     }
 }
 
+/// Where dynamic information comes from, as offered in the display tab.
+enum DisplayInformation: CaseIterable, Hashable, Sendable {
+    case homeAssistant, discord, obs
+    /// Listed, but cannot be chosen yet.
+    case aiUsage
+
+    /// Nil for a static icon.
+    init?(_ service: ServiceDisplay) {
+        switch service {
+        case .fixed: return nil
+        case .microphone, .deafen: self = .discord
+        case .recording, .replay: self = .obs
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .homeAssistant: return "Home Assistant"
+        case .discord: return "Discord"
+        case .obs: return "OBS"
+        case .aiUsage: return "AI 사용량 (준비 중)"
+        }
+    }
+
+    /// The states to choose from. The first one is the default.
+    var services: [ServiceDisplay] {
+        switch self {
+        case .homeAssistant, .aiUsage: return []
+        case .discord: return [.microphone, .deafen]
+        case .obs: return [.recording, .replay]
+        }
+    }
+}
+
+extension ServiceDisplay {
+    var editorTitle: String {
+        switch self {
+        case .fixed: return "정적 아이콘"
+        case .microphone: return "마이크 상태"
+        case .deafen: return "듣기 상태"
+        case .recording: return "녹화 상태"
+        case .replay: return "리플레이 버퍼 상태"
+        }
+    }
+
+    var editorSymbol: String {
+        switch self {
+        case .fixed: return "square.dashed"
+        case .microphone: return "mic.fill"
+        case .deafen: return "headphones"
+        case .recording: return "record.circle"
+        case .replay: return "arrow.triangle.2.circlepath"
+        }
+    }
+}
+
+extension TileDraft {
+    /// Nil for a static icon. Includes the state that older keys show because of their action.
+    var displayInformation: DisplayInformation? {
+        if display != nil { return .homeAssistant }
+        return effectiveService.flatMap { DisplayInformation($0) }
+    }
+
+    /// The state that belongs to what the key does.
+    fileprivate var suggestedService: ServiceDisplay? {
+        ServiceDisplay.suggested(for: action ?? longAction)
+    }
+
+    /// A key shows either a value or a service, so nothing chosen for the service stays behind.
+    fileprivate mutating func showValue(_ value: KeyDisplay) {
+        if display == nil { showStatus = true }
+        display = value
+        serviceDisplay = nil
+        serviceLocked = false
+    }
+}
+
 // MARK: - Edits
 
 /// What an open search was started for. A choice made for anything else is dropped.
@@ -123,26 +200,70 @@ extension EditorModel {
             updated.suggest(title: kind.readoutTitle, symbol: kind.readoutSymbol)
         }
         if let saved = selectedEntry?.display, saved.kind == kind {
-            updated.display = saved
+            updated.showValue(saved)
         } else {
-            updated.display = KeyDisplay(kind: kind, serverID: server, entityID: "")
+            updated.showValue(KeyDisplay(kind: kind, serverID: server, entityID: ""))
         }
         draft = updated
     }
 
+    /// Removes only the Home Assistant value. A key with a Discord or OBS action may still show its state.
     func chooseStaticIcon() {
         guard !readOnly else { return }
         draft.display = nil
     }
 
+    /// Keeps the chosen icon whatever the key does, now or later.
+    func chooseStaticDisplay() {
+        chooseServiceDisplay(.fixed)
+    }
+
     /// Returns to the saved display, or waits for a sensor to be chosen from `server`.
     func chooseSensorDisplay(server: UUID?) {
         guard !readOnly, draft.display == nil else { return }
+        var updated = draft
         if let saved = selectedEntry?.display {
-            draft.display = saved
+            updated.showValue(saved)
         } else if let server {
-            draft.display = KeyDisplay(kind: .sensor, serverID: server, entityID: "")
+            updated.showValue(KeyDisplay(kind: .sensor, serverID: server, entityID: ""))
+        } else {
+            return
         }
+        draft = updated
+    }
+
+    /// Makes a static key dynamic: with what was saved, else the state of its own action, else a sensor.
+    func chooseDynamicDisplay(server: UUID?) {
+        guard !readOnly, draft.displayInformation == nil else { return }
+        if selectedEntry?.display == nil {
+            if restoreSavedService() { return }
+            if let service = draft.suggestedService { return chooseServiceDisplay(service) }
+        }
+        chooseSensorDisplay(server: server)
+    }
+
+    func chooseInformation(_ information: DisplayInformation, server: UUID?) {
+        guard !readOnly, draft.displayInformation != information else { return }
+        if information == .homeAssistant { return chooseSensorDisplay(server: server) }
+        guard let first = information.services.first, !restoreSavedService(from: information) else { return }
+        let suggested = draft.suggestedService.flatMap { information.services.contains($0) ? $0 : nil }
+        chooseServiceDisplay(suggested ?? first)
+    }
+
+    /// Brings back the saved service and its status line, but never the permission to show it while locked.
+    private func restoreSavedService(from information: DisplayInformation? = nil) -> Bool {
+        guard let entry = selectedEntry, entry.display == nil else { return false }
+        let saved = TileDraft(entry: entry)
+        var restored = draft
+        restored.display = nil
+        restored.serviceDisplay = saved.serviceDisplay
+        restored.serviceLocked = false
+        restored.showStatus = saved.showStatus
+        // An automatic state counts only while the action still leads to it.
+        guard let service = restored.effectiveService, service == saved.effectiveService,
+              information == nil || DisplayInformation(service) == information else { return false }
+        draft = restored
+        return true
     }
 
     func setDisplayShownWhileLocked(_ isShown: Bool) {
@@ -220,44 +341,119 @@ private struct DisplayLabel: View {
 
 /// Chooses between the static icon and dynamic information, for any key.
 struct DisplaySection: View {
-    /// Only Home Assistant works so far. The choice is not stored.
-    private enum Information: Hashable { case homeAssistant, aiUsage }
-
     @ObservedObject var home: HomeAssistant
     @ObservedObject var model: EditorModel
     /// What the key does, which this section never changes.
     let actionText: String
 
-    private var isDynamic: Bool { model.draft.display != nil }
+    /// Without a connection the unfinished draft still opens, to explain what is missing.
+    private var server: UUID { home.serverID ?? KeyDisplay.unconnectedServer }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             DisplayLabel(text: "표시 방식")
-            Picker("표시 방식", selection: Binding(get: { isDynamic }, set: { choose($0) })) {
+            Picker("표시 방식", selection: Binding(
+                get: { model.draft.displayInformation != nil }, set: { choose($0) }
+            )) {
                 Text("정적 아이콘").tag(false)
                 Text("동적 아이콘").tag(true)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            if isDynamic {
-                Picker("정보 종류", selection: .constant(Information.homeAssistant)) {
-                    Text("Home Assistant").tag(Information.homeAssistant)
-                    Text("AI 사용량 (준비 중)").selectionDisabled().tag(Information.aiUsage)
+            if let information = model.draft.displayInformation {
+                informationPicker(information)
+                if information == .homeAssistant {
+                    DisplayItemEditor(home: home, model: model)
+                } else {
+                    ServiceDisplayEditor(model: model, information: information)
                 }
-                .pickerStyle(.menu)
-                DisplayItemEditor(home: home, model: model)
             }
             DisplayNote(text: "입력 · \(actionText)\n표시 방식을 바꿔도 동작은 그대로입니다.")
         }
     }
 
+    private func informationPicker(_ current: DisplayInformation) -> some View {
+        Picker("정보 종류", selection: Binding(
+            get: { current }, set: { model.chooseInformation($0, server: server) }
+        )) {
+            ForEach(DisplayInformation.allCases, id: \.self) { item in
+                Text(item.menuTitle).selectionDisabled(item == .aiUsage).tag(item)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
     private func choose(_ dynamic: Bool) {
         if dynamic {
-            // Without a connection the unfinished draft still opens, to explain what is missing.
-            model.chooseSensorDisplay(server: home.serverID ?? KeyDisplay.unconnectedServer)
+            model.chooseDynamicDisplay(server: server)
         } else {
-            model.chooseStaticIcon()
+            model.chooseStaticDisplay()
         }
+    }
+}
+
+// MARK: Discord and OBS states
+
+/// Which state to show, with its status line and lock permission. Never changes what the key does.
+private struct ServiceDisplayEditor: View {
+    @ObservedObject var model: EditorModel
+    let information: DisplayInformation
+
+    /// Older keys show the state of their action without a choice.
+    private var isAutomatic: Bool { model.draft.serviceDisplay == nil }
+    private var isHidden: Bool { model.draft.kind == .regular && !model.draft.visible }
+    private var hasSecondLine: Bool { !model.draft.trimmedSubtitle.isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            itemPicker
+            statusToggle
+            lockToggle
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var itemPicker: some View {
+        Picker("표시 항목", selection: Binding(
+            get: { model.draft.serviceDisplay },
+            set: { if let service = $0 { model.chooseServiceDisplay(service) } }
+        )) {
+            if isAutomatic, let service = model.draft.effectiveService {
+                Label("자동 · \(service.editorTitle)", systemImage: service.editorSymbol)
+                    .tag(nil as ServiceDisplay?)
+            }
+            ForEach(information.services, id: \.self) { service in
+                Label(service.editorTitle, systemImage: service.editorSymbol).tag(Optional(service))
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var statusToggle: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("평소 상태 문구 표시", isOn: $model.draft.showStatus)
+                .toggleStyle(.checkbox)
+                .disabled(hasSecondLine)
+            DisplayNote(text: hasSecondLine
+                ? "둘째 줄을 쓰는 동안에는 평소 상태 문구를 숨깁니다. 경고는 계속 표시합니다."
+                : "꺼도 아이콘이나 색으로 상태를 알리고, 경고는 계속 표시합니다.")
+        }
+    }
+
+    private var lockToggle: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("잠금 중 상태 표시", isOn: Binding(
+                get: { model.draft.serviceLocked }, set: { model.setServiceLocked($0) }
+            ))
+            .disabled(isHidden || isAutomatic)
+            DisplayNote(text: lockText)
+        }
+    }
+
+    private var lockText: String {
+        if isAutomatic { return "자동 표시는 기존 잠금 권한을 따릅니다. 따로 허용하려면 ‘표시 항목’을 직접 고르세요." }
+        if isHidden { return "‘잠금 중 표시’를 먼저 켜세요." }
+        return "켜면 잠금 중에도 누구나 이 상태를 볼 수 있습니다. 잠금 중 제어 권한은 바뀌지 않습니다."
     }
 }
 

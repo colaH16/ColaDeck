@@ -111,6 +111,14 @@ struct DeviceScreen {
         return display
     }
 
+    /// The chosen Discord or OBS state a key may show here, by the same rules as a live value.
+    func service(at index: Int, board: Board) -> ServiceDisplay? {
+        guard session != .unknown, entries.indices.contains(index),
+              let service = entries[index]?.shownService(locked: locked),
+              let page, isRouteValid(to: page, board: board) else { return nil }
+        return service
+    }
+
     // Only presentation changes on non-executable keys can reuse the input revision.
     func readOnlyChanges(_ indices: [Int]) -> Bool {
         !indices.isEmpty && indices.allSatisfy { entries.indices.contains($0) && entries[$0]?.ha?.canTogglePower == false }
@@ -649,18 +657,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func face(_ entry: Entry, at index: Int) -> DeviceFace {
-        let locked = screen.session == .locked
-        return DeviceFace(entry, at: index, screen: screen, board: board, home: home) { action in
-            switch action {
-            case .obs(let output):
-                return obs.face(entry.tile, action: output, locked: locked)
-            case .discord(let binding):
-                let (tile, state) = discord.face(entry.tile, binding: binding, locked: locked)
-                return (tile, state)
-            default:
-                return nil
-            }
-        }
+        DeviceFace(entry, at: index, screen: screen, board: board, home: home,
+                   services: ServiceReader(discord: discord, obs: obs))
     }
 
     private func render(onlyIfChanged: Bool = false) {
@@ -697,7 +695,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         let name = board.pages.firstIndex(of: page).map { "페이지 \($0 + 1)" } ?? board.folderName(page) ?? "폴더"
         let mode = screen.session == .locked ? "잠금" : "일반"
         let imageFailed = zip(keys, tiles).contains { $0.0 == nil && $0.1 != nil }
-        line.showPage("MK.2 · \(mode) · \(name)", valuesOnly: plan.valuesOnly, imageFailed: imageFailed)
+        line.showPage("MK.2 · \(mode) · \(name)", valuesOnly: plan.displayOnly, imageFailed: imageFailed)
     }
 
     // Keep feedback out of render(): changing a decoration must not replace

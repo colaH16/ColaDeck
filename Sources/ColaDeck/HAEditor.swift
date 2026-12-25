@@ -1,6 +1,20 @@
 import DeckCore
 import SwiftUI
 
+extension TileDraft {
+    /// Names the key after the entity picked for `next`, before that is bound. Titles and icons are
+    /// replaced only if blank or left over from the replaced entity, and a Discord or OBS state that
+    /// stays on the key keeps them. `oldTitle` is nil if the name of the replaced entity is unknown.
+    mutating func suggestHA(_ id: String, title newTitle: String, for next: KeyAction,
+                            replacing oldID: String?, oldTitle: String?) {
+        if followsTap(next) {
+            if title == oldTitle { title = newTitle }
+            if let oldID, symbol == haSymbol(oldID) { symbol = haSymbol(id) }
+        }
+        suggest(title: newTitle, symbol: haSymbol(id))
+    }
+}
+
 /// Edits the Home Assistant action of one slot of the selected key: tap or long press.
 /// Inside a preset folder, the tap slot can also run a scene or script of that climate.
 @MainActor
@@ -200,12 +214,8 @@ struct HAEditor: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty ? "이름 없음" : title
     }
-    /// Whether the title was never typed: blank, or still the name of the item being replaced.
-    private func isAutomatic(_ title: String, replacing id: String?) -> Bool {
-        if isBlank(title) { return true }
-        guard let id, let item = home.entity(id) else { return false }
-        return autoName(item) == title
-    }
+    /// The title an entity of the current server was given when it was picked.
+    private func autoName(_ id: String?) -> String? { id.flatMap { home.entity($0) }.map { autoName($0) } }
 
     // MARK: - Edits
 
@@ -230,15 +240,15 @@ struct HAEditor: View {
         if longPress {
             // Title, icon and visibility belong to the whole key, so an existing tap action keeps them.
             if draft.action == nil {
-                if isAutomatic(draft.title, replacing: current?.entityID) { draft.title = autoName(item) }
-                draft.symbol = haSymbol(id)
+                draft.suggestHA(id, title: autoName(item), for: .ha(next),
+                                replacing: binding?.entityID, oldTitle: autoName(current?.entityID))
             } else if isBlank(draft.title) {
                 draft.title = autoName(item)
             }
             draft.bind(.ha(next), longPress: true)
         } else {
-            if isAutomatic(draft.title, replacing: current?.entityID) { draft.title = autoName(item) }
-            draft.symbol = haSymbol(id)
+            draft.suggestHA(id, title: autoName(item), for: .ha(next),
+                            replacing: binding?.entityID, oldTitle: autoName(current?.entityID))
             dropClimateLink(from: &draft, old: binding, next: next)
             hide(&draft)
             draft.action = .ha(next)
@@ -254,12 +264,13 @@ struct HAEditor: View {
         var draft = model.draft
         draft.becomeRegular()
         let oldID = old.flatMap { $0.serverID == home.serverID ? $0.item.entityID : nil }
-        if isAutomatic(draft.title, replacing: oldID) { draft.title = autoName(item) }
-        draft.symbol = haSymbol(id)
+        var next = ClimatePreset(serverID: source.serverID, climateID: source.entityID,
+                                 item: HAPreset(entityID: id, title: draft.trimmedTitle))
+        draft.suggestHA(id, title: autoName(item), for: .preset(next),
+                        replacing: old?.item.entityID, oldTitle: autoName(oldID))
+        next.item.title = draft.trimmedTitle
         hide(&draft)
-        draft.action = .preset(ClimatePreset(
-            serverID: source.serverID, climateID: source.entityID,
-            item: HAPreset(entityID: id, title: draft.trimmedTitle)))
+        draft.action = .preset(next)
         model.draft = draft
         return true
     }

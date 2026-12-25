@@ -24,6 +24,8 @@ enum SaveBlock: Equatable, Sendable {
     case titleTooLong(excess: Int)
     /// Few characters, but too many bytes.
     case titleTooLarge
+    case subtitleTooLong(excess: Int)
+    case subtitleTooLarge
     case missingSensor
     case invalidThreshold
     case invalidTarget(LocalKind, longPress: Bool)
@@ -35,8 +37,8 @@ enum SaveBlock: Equatable, Sendable {
         switch self {
         case .conflict, .unavailable, .preview, .unchanged, .other: return nil
         case .awaitsAction, .awaitsTarget, .invalidTarget: return .input
-        case .missingTitle, .whitespaceTitle, .titleTooLong, .titleTooLarge, .missingSensor, .invalidThreshold,
-             .invalidIcon: return .display
+        case .missingTitle, .whitespaceTitle, .titleTooLong, .titleTooLarge, .subtitleTooLong, .subtitleTooLarge,
+             .missingSensor, .invalidThreshold, .invalidIcon: return .display
         }
     }
 
@@ -65,6 +67,9 @@ enum SaveBlock: Equatable, Sendable {
         case .titleTooLong(let excess):
             return "이름은 \(DeckSpec.maxTitleLength)자까지 쓸 수 있습니다. \(excess)자를 줄이세요."
         case .titleTooLarge: return "이름의 데이터가 너무 큽니다. 특수 문자나 이모지를 줄이세요."
+        case .subtitleTooLong(let excess):
+            return "둘째 줄은 \(DeckSpec.maxTitleLength)자까지 쓸 수 있습니다. \(excess)자를 줄이거나 비우세요."
+        case .subtitleTooLarge: return "둘째 줄의 데이터가 너무 큽니다. 특수 문자나 이모지를 줄이세요."
         case .missingSensor: return "표시할 센서를 고르세요."
         case .invalidThreshold:
             let range = KeyDisplay.alertHourRange
@@ -103,7 +108,7 @@ extension EditorModel {
 private extension TileDraft {
     /// The first problem of a draft that is not valid, from the top of the display settings down.
     func firstProblem(isNew: Bool) -> SaveBlock {
-        if let problem = titleProblem(isNew: isNew) { return problem }
+        if let problem = titleProblem(isNew: isNew) ?? subtitleProblem { return problem }
         if let display, !display.isReadyToSave {
             return display.entityID.isEmpty ? .missingSensor : .invalidThreshold
         }
@@ -125,6 +130,14 @@ private extension TileDraft {
         if trimmedTitle.isEmpty { return .whitespaceTitle }
         let excess = trimmedTitle.count - DeckSpec.maxTitleLength
         return excess > 0 ? .titleTooLong(excess: excess) : .titleTooLarge
+    }
+
+    private var subtitleProblem: SaveBlock? {
+        var probe = TileDraft(title: "0", symbol: Self.blank.symbol, colorIndex: Self.blank.colorIndex)
+        probe.subtitle = subtitle
+        guard !probe.isValid else { return nil }
+        let excess = trimmedSubtitle.count - DeckSpec.maxTitleLength
+        return excess > 0 ? .subtitleTooLong(excess: excess) : .subtitleTooLarge
     }
 
     private var hasValidIcon: Bool {
