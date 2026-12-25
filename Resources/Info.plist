@@ -7,8 +7,8 @@
     <key>CFBundleIdentifier</key><string>com.github.colaH16.ColaDeck</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleDevelopmentRegion</key><string>ko</string>
-    <key>CFBundleShortVersionString</key><string>0.8.1</string>
-    <key>CFBundleVersion</key><string>13</string>
+    <key>CFBundleShortVersionString</key><string>0.9.0</string>
+    <key>CFBundleVersion</key><string>14</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>집 안의 Home Assistant에 직접 연결해 상태를 표시하고 지정한 가전을 제어합니다.</string>
     <key>NSAppTransportSecurity</key>
