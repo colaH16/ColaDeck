@@ -119,7 +119,11 @@ public struct BoardStore: Sendable {
     }
 
     /// Returns nil only if the file does not exist. Never reads more than one byte past `limit`.
-    private static func bytes(at url: URL, limit: Int = BoardStore.sizeLimit) throws -> Data? {
+    /// `inspect` gets the still open descriptor, its status from before reading, and the contents.
+    private static func bytes(
+        at url: URL, limit: Int = BoardStore.sizeLimit,
+        inspect: (Int32, stat, Data) throws -> Void = { _, _, _ in }
+    ) throws -> Data? {
         let descriptor = open(url.path(percentEncoded: false), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else {
             let code = errno
@@ -135,6 +139,7 @@ public struct BoardStore: Sendable {
         }
         let data = try handle.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { throw BoardStoreError.tooLarge }
+        try inspect(descriptor, info, data)
         return data
     }
 
@@ -153,7 +158,7 @@ public struct BoardStore: Sendable {
                 guard version < StoredBoard.currentVersion else { return board }
 
                 stage = .backup
-                try backUp(source, folder: folder)
+                let backup = try backUp(source, folder: folder)
                 backupVerified = true
 
                 stage = .staging
@@ -165,6 +170,10 @@ public struct BoardStore: Sendable {
                 guard try Self.bytes(at: source.url) == source.stored.data else {
                     throw BoardStoreError.conflict
                 }
+                // The backup may have been changed or removed since it was made.
+                (stage, backupVerified) = (.backup, false)
+                try Self.verifyBackup(at: backup, matches: source.stored.data)
+                (stage, backupVerified) = (.commit, true)
                 try commit(staged.url, replacing: source.url == url ? source.stored.data : nil)
 
                 stage = .verify
@@ -178,7 +187,7 @@ public struct BoardStore: Sendable {
 
     /// The name is derived from the contents, so retrying a failed migration reuses the backup
     /// instead of adding another. A file with that name but other contents is an error.
-    private func backUp(_ source: Source, folder: Int32) throws {
+    private func backUp(_ source: Source, folder: Int32) throws -> URL {
         let data = source.stored.data
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let name = "\(source.url.lastPathComponent).v\(source.stored.version)-\(digest).backup"
@@ -190,11 +199,25 @@ public struct BoardStore: Sendable {
             defer { try? FileManager.default.removeItem(at: staged) }
             try Self.rename(staged, to: backup, flags: UInt32(RENAME_EXCL))
         }
-        let path = backup.path(percentEncoded: false)
-        guard fchmodat(AT_FDCWD, path, 0o600, AT_SYMLINK_NOFOLLOW) == 0 else { throw Self.posixError(errno) }
-        guard try Self.bytes(at: backup) == data else { throw BoardStoreError.unverifiedWrite }
+        try Self.verifyBackup(at: backup, matches: data)
         // The backup's name must be on disk before the original can go away.
         guard fsync(folder) == 0 else { throw Self.posixError(errno) }
+        return backup
+    }
+
+    /// Makes a matching backup private. A file that does not match, or that has other hard links,
+    /// is not ours to change, so its permissions are left alone.
+    private static func verifyBackup(at url: URL, matches data: Data) throws {
+        let found = try bytes(at: url) { descriptor, info, contents in
+            guard info.st_nlink == 1, contents == data else { throw BoardStoreError.unverifiedWrite }
+            guard fchmod(descriptor, 0o600) == 0 else { throw posixError(errno) }
+            // The name must still lead to the file that was just checked.
+            var current = stat()
+            guard lstat(url.path(percentEncoded: false), &current) == 0,
+                  current.st_dev == info.st_dev, current.st_ino == info.st_ino, current.st_nlink == 1
+            else { throw BoardStoreError.unverifiedWrite }
+        }
+        guard found != nil else { throw BoardStoreError.unverifiedWrite }
     }
 
     private static func failure(

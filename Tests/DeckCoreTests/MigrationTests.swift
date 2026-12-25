@@ -763,6 +763,95 @@ final class MigrationTests: XCTestCase {
         XCTAssertEqual(try backups(), [backup])
     }
 
+    /// Leaves an unconverted v2 board with its backup, as an interrupted migration does.
+    private func interruptedBackup() throws -> (original: Data, backup: URL) {
+        let original = Data(BoardFixtures.v2.utf8)
+        try original.write(to: url)
+        let failing = BoardStore(url: url) { throw Interruption() }
+        assertFailure("ioFailed", "commit", version: 2, backup: true, store: failing)
+        return (original, try XCTUnwrap(backups().first))
+    }
+
+    private func permissions(_ file: URL) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false))[.posixPermissions] as? Int
+    }
+
+    private func setPermissions(_ mode: Int, _ file: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path(percentEncoded: false))
+    }
+
+    func testMismatchedBackupKeepsItsPermissionsAndMatchingOneBecomesPrivate() throws {
+        let (original, backup) = try interruptedBackup()
+        let other = Data("other".utf8)
+        try other.write(to: backup)
+        try setPermissions(0o644, backup)
+        assertFailure("unverified", "backup", version: 2)
+        XCTAssertEqual(try Data(contentsOf: backup), other)
+        XCTAssertEqual(try permissions(backup), 0o644)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+
+        try original.write(to: backup)
+        try setPermissions(0o644, backup)
+        try assertFixtureContents(store.load())
+        XCTAssertEqual(try backups(), [backup])
+        XCTAssertEqual(try Data(contentsOf: backup), original)
+        XCTAssertEqual(try permissions(backup), 0o600)
+    }
+
+    func testHardLinkedBackupIsRejectedUnchanged() throws {
+        let (original, backup) = try interruptedBackup()
+        let linked = folder.appending(path: "linked.json")
+        try FileManager.default.linkItem(at: backup, to: linked)
+        for contents in [Data("other".utf8), original] {
+            try contents.write(to: linked)
+            try setPermissions(0o644, linked)
+            assertFailure("unverified", "backup", version: 2)
+            for file in [backup, linked] {
+                XCTAssertEqual(try Data(contentsOf: file), contents)
+                XCTAssertEqual(try permissions(file), 0o644)
+            }
+            XCTAssertEqual(try Data(contentsOf: url), original)
+        }
+
+        try FileManager.default.removeItem(at: linked)
+        try assertFixtureContents(store.load())
+        XCTAssertEqual(try permissions(backup), 0o600)
+    }
+
+    func testBackupThatIsNotARegularFileIsRejected() throws {
+        let (original, backup) = try interruptedBackup()
+        let target = folder.appending(path: "target.json")
+        try FileManager.default.moveItem(at: backup, to: target)
+        try setPermissions(0o644, target)
+        try FileManager.default.createSymbolicLink(at: backup, withDestinationURL: target)
+        assertFailure("notRegularFile", "backup", version: 2)
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(try permissions(target), 0o644)
+
+        // Opening a pipe without a writer must not block.
+        try FileManager.default.removeItem(at: backup)
+        XCTAssertEqual(mkfifo(backup.path(percentEncoded: false), 0o644), 0)
+        try setPermissions(0o644, backup)
+        assertFailure("notRegularFile", "backup", version: 2)
+        XCTAssertEqual(try permissions(backup), 0o644)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testBackupChangedBeforeCommitKeepsTheOriginal() throws {
+        let (original, backup) = try interruptedBackup()
+        let other = Data("other".utf8)
+        let changing = BoardStore(url: url) { try other.write(to: backup) }
+        assertFailure("unverified", "backup", version: 2, store: changing)
+        XCTAssertEqual(try Data(contentsOf: backup), other)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+
+        try original.write(to: backup)
+        let removing = BoardStore(url: url) { try FileManager.default.removeItem(at: backup) }
+        assertFailure("unverified", "backup", version: 2, store: removing)
+        XCTAssertEqual(try names(), ["board.json"])
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
     func testFolderLockedByAnotherProcessIsAConflict() throws {
         let original = Data(BoardFixtures.v3.utf8)
         try original.write(to: url)
