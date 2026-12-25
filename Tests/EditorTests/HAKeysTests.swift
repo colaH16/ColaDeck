@@ -3,90 +3,132 @@ import Testing
 import DeckCore
 @testable import ColaDeck
 
-// AC-002, AC-006: physical press/release, permissions and stale releases.
+// AC-002, AC-006: one decision per press, on synthetic monotonic timestamps.
 struct HAKeysTests {
-    private func parent() -> HAKeys.Folder {
-        var ac = HABinding(serverID: UUID(), entityID: "climate.room", controlLocked: true)
-        ac.presets[0] = HAPreset(entityID: "scene.cool", title: "냉방", visible: true, controlLocked: true)
-        ac.presets[1] = HAPreset(entityID: "script.air", title: "송풍", visible: true)
-        ac.presets[2] = HAPreset(entityID: "scene.hot", title: "난방")
-        return HAKeys.Folder(binding: ac, visible: true)
-    }
-    private func entries(_ folder: HAKeys.Folder) -> [Entry?] {
-        var key = Entry(tile: Tile(title: "방", symbol: "star", colorIndex: 1), visible: folder.visible)
-        key.ha = folder.binding
-        return [key]
+    private let folder = UUID()
+    private let climate = HABinding(serverID: UUID(), entityID: "climate.room")
+
+    private func entry(_ tap: KeyAction?, long: KeyAction? = nil) -> Entry {
+        var entry = Entry(tile: Tile(title: "방", symbol: "star", colorIndex: 1), visible: true)
+        entry.action = tap
+        entry.longAction = long
+        return entry
     }
 
-    @Test func shortPressAndStaleRelease() {
+    private func input(_ keys: inout HAKeys, _ entry: Entry, down: Bool, at time: TimeInterval,
+                       common: Bool = true) -> HAKeys.Outcome {
+        let set: Set<Int> = down ? [0] : []
+        return keys.input(down: set, held: set, physical: set, entries: [entry], commonTiming: common,
+                          generation: 1, outputs: OBSKeys.Targets(), now: time)
+    }
+
+    /// The outcome of a release at `end` for a press at 10.
+    private func release(_ entry: Entry, at end: TimeInterval, common: Bool = true) -> HAKeys.Outcome {
         var keys = HAKeys()
-        let ac = parent()
-        let rows = entries(ac)
-        func press(_ down: Bool, _ time: Double, _ generation: UInt64 = 1) -> HAKeys.Action {
-            keys.input(down: down ? [0] : [], held: down ? [0] : [], entries: rows,
-                       locked: true, generation: generation, now: time)
-        }
-        #expect(press(true, 1) == .none)
-        #expect(press(false, 1.4) == .power(ac))
-        #expect(press(false, 1.5) == .none)
-        #expect(press(true, 2) == .none)
-        #expect(press(false, 2.3, 2) == .none)
-        #expect(press(true, 3) == .none)
-        #expect(press(false, 4) == .changed)
-        #expect(keys.folder == ac)
+        #expect(input(&keys, entry, down: true, at: 10, common: common) == .none)
+        #expect(keys.press?.key == 0)
+        let outcome = input(&keys, entry, down: false, at: end, common: common)
+        #expect(keys.press == nil)
+        #expect(input(&keys, entry, down: false, at: end + 1, common: common) == .none)
+        return outcome
     }
 
-    @Test func timedOpenDoesNotToggleAndRequiresSeparatePress() {
+    private func action(_ outcome: HAKeys.Outcome) -> KeyAction? {
+        guard case .run(let press, let longPress) = outcome else { return nil }
+        return press.action(longPress: longPress)
+    }
+
+    @Test func commonReleaseBoundaries() {
+        let key = entry(.ha(climate), long: .folder(folder))
+        #expect(action(release(key, at: 10.1)) == .ha(climate))
+        #expect(action(release(key, at: (10 + 0.70).nextDown)) == .ha(climate))
+        #expect(action(release(key, at: 10 + 0.70)) == .folder(folder))
+        #expect(action(release(key, at: 12.0.nextDown)) == .folder(folder))
+        #expect(release(key, at: 12) == .cancelled(0))
+        #expect(release(key, at: 30) == .cancelled(0))
+        #expect(release(key, at: 10) == .interrupted)
+    }
+
+    @Test func timerArmsThenCancelsButNeverRuns() {
         var keys = HAKeys()
-        let ac = parent()
-        func input(_ down: Set<Int>, _ time: Double) -> HAKeys.Action {
-            keys.input(down: down, held: down, entries: entries(ac), locked: true, generation: 1, now: time)
-        }
-        #expect(input([0], 1) == .none)
-        #expect(keys.elapsed(now: 1.7, generation: 1) == .changed)
-        #expect(input([], 2) == .none)
-        let tiles = keys.folder?.tiles(locked: true)
-        #expect(tiles?[1]?.title == "냉방")
-        #expect(tiles?[2]?.symbol == "lock.fill")
-        #expect(tiles?[3] == nil)
-        #expect(input([2], 3) == .none)
-        #expect(input([3], 4) == .none)
-        #expect(input([1], 5) == .preset(ac, 0))
-        #expect(input([0], 6) == .changed)
-        #expect(keys.folder == nil)
+        let key = entry(.ha(climate), long: .folder(folder))
+        #expect(input(&keys, key, down: true, at: 10) == .none)
+        #expect(keys.elapsed(now: 10.5) == .none)
+        #expect(keys.elapsed(now: 10.8) == .armed(0))
+        #expect(keys.elapsed(now: 10.9) == .none)
+        #expect(keys.elapsed(now: 12) == .cancelled(0))
+        #expect(input(&keys, key, down: false, at: 12.1) == .none)
+        // A timer that is late for both steps must not offer the long action.
+        #expect(input(&keys, key, down: true, at: 20) == .none)
+        #expect(keys.elapsed(now: 23) == .cancelled(0))
     }
-}
 
-// AC-006: ambiguous timestamps must never produce a power request.
-extension HAKeysTests {
-    @Test func durationBoundaryAndDuplicateTime() {
-        let ac = parent()
-        for end in [1.0, 1.649, 1.65, 1.651] {
+    @Test func legacyClimateFolderOpensWhileHeld() {
+        let key = entry(.ha(climate), long: .folder(folder))
+        #expect(action(release(key, at: 10.6, common: false)) == .ha(climate))
+        #expect(action(release(key, at: 15, common: false)) == .folder(folder))
+        var keys = HAKeys()
+        #expect(input(&keys, key, down: true, at: 10, common: false) == .none)
+        #expect(keys.elapsed(now: 10.6) == .none)
+        #expect(action(keys.elapsed(now: 10 + HAKeys.threshold)) == .folder(folder))
+        #expect(keys.press == nil)
+        #expect(input(&keys, key, down: false, at: 11, common: false) == .none)
+    }
+
+    @Test func legacyOBSPairKeepsItsDelays() {
+        let key = entry(.obs(.record), long: .folder(folder))
+        #expect(action(release(key, at: 11, common: false)) == .obs(.record))
+        #expect(action(release(key, at: 11.5, common: false)) == .folder(folder))
+        #expect(action(release(key, at: 13.9, common: false)) == .folder(folder))
+        #expect(release(key, at: 14, common: false) == .cancelled(0))
+        #expect(action(release(key, at: 11)) == .folder(folder))
+    }
+
+    @Test func longOnlyKeyIgnoresShortRelease() {
+        let key = entry(nil, long: .obs(.launch))
+        #expect(action(release(key, at: 10.3)) == nil)
+        #expect(action(release(key, at: 11)) == .obs(.launch))
+    }
+
+    @Test func tapOnlyKeysActOnceOnDown() {
+        var suppressed = entry(.obs(.record))
+        suppressed.suppressDefaultLong = true
+        for key in [entry(.ha(climate)), suppressed] {
             var keys = HAKeys()
-            _ = keys.input(down: [0], held: [0], entries: entries(ac), locked: false, generation: 1, now: 1)
-            let action = keys.input(down: [], held: [], entries: entries(ac), locked: false, generation: 1, now: end)
-            let expected: HAKeys.Action = end == 1 ? .none : end < 1.65 ? .power(ac) : .changed
-            #expect(action == expected)
+            #expect(action(input(&keys, key, down: true, at: 10)) == key.action)
+            #expect(keys.press == nil)
+            #expect(input(&keys, key, down: false, at: 13) == .none)
+        }
+        // These belong to OBSClient, DiscordClient and DeviceScreen.
+        for tap in [KeyAction.obs(.record), .obs(.buffer), .discord(DiscordBinding(.talk)), .folder(folder), .nextPage] {
+            var keys = HAKeys()
+            #expect(input(&keys, entry(tap), down: true, at: 10) == .none)
+            #expect(keys.press == nil)
         }
     }
-}
 
-// AC-002, AC-006: a normal script or scene binding is never a preset trigger.
-extension HAKeysTests {
-    @Test func readOnlyPhysicalInput() throws {
-        for id in ["lock.front", "scene.cool", "script.hello", "sensor.cpu", "switch.all", "climate._test"] {
+    @Test func interruptedPressIsNeverReplayed() {
+        let key = entry(.ha(climate), long: .folder(folder))
+        func start() -> HAKeys {
             var keys = HAKeys()
-            var binding = HABinding(serverID: UUID(), entityID: id)
-            let face = HAKeys.Folder(binding: binding, visible: true)
-            try binding.validate(visible: true)
-            for locked in [true, false] {
-                let action = keys.input(down: [0], held: [0], entries: entries(face),
-                                        locked: locked, generation: 1, now: 1)
-                #expect(action == .none)
-                #expect(keys.hold == nil)
-            }
-            binding.controlLocked = true
-            #expect(throws: HABindingError.self) { try binding.validate(visible: true) }
+            #expect(input(&keys, key, down: true, at: 10) == .none)
+            return keys
         }
+        // A second key, even one the current frame does not accept.
+        for down in [Set([1]), []] {
+            var keys = start()
+            let outcome = keys.input(down: down, held: [0], physical: [0, 1], entries: [key, key], commonTiming: true,
+                                     generation: 1, outputs: OBSKeys.Targets(), now: 10.3)
+            #expect(outcome == .interrupted)
+            #expect(input(&keys, key, down: false, at: 11) == .none)
+        }
+        var edited = start()
+        #expect(input(&edited, entry(.ha(climate)), down: false, at: 10.3) == .interrupted)
+        var cancelled = start()
+        cancelled.cancel()
+        #expect(cancelled.elapsed(now: 11) == .none)
+        #expect(input(&cancelled, key, down: false, at: 11) == .none)
+        var invalid = start()
+        #expect(input(&invalid, key, down: false, at: .nan) == .interrupted)
     }
 }

@@ -112,22 +112,18 @@ struct Editor: View {
         }
         .background(Palette.window)
         .preferredColorScheme(.dark)
+        .sheet(isPresented: comparingTiming) { TimingComparisonSheet(model: model) }
+    }
+
+    private var comparingTiming: Binding<Bool> {
+        Binding(
+            get: { model.timingComparison != nil },
+            set: { if !$0, model.timingComparison != nil { model.cancelTimingChange() } }
+        )
     }
 
     @ViewBuilder private var board: some View {
-        if model.editingPresets {
-            HStack {
-                Button { model.endPresets() } label: { Label("배치로 돌아가기", systemImage: "chevron.left") }
-                Text(model.draft.title).fontWeight(.semibold).lineLimit(1)
-                Text("길게 누르기 · 프리셋 편집").foregroundStyle(.secondary)
-                Spacer()
-                Text("\(model.draft.ha?.presets.compactMap { $0 }.count ?? 0)/6개 할당")
-                    .monospacedDigit().foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 18).frame(height: 48)
-        } else {
-            PageControls(model: model)
-        }
+        PageControls(model: model)
         Divider()
         HStack(spacing: 0) {
             DeckPreview(model: model)
@@ -137,6 +133,37 @@ struct Editor: View {
                 .frame(width: 288)
                 .frame(maxHeight: .infinity)
         }
+    }
+}
+
+// MARK: - Timing change
+
+private struct TimingComparisonSheet: View {
+    @ObservedObject var model: EditorModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("누르기 시간이 바뀝니다").font(.title2.bold())
+            Text("길게 누르기를 직접 지정하면 모든 키가 같은 누르기 시간을 씁니다. 아래 키의 동작이 달라집니다. 확인하기 전에는 아무것도 저장하지 않습니다.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView(.vertical) {
+                Text(model.timingComparison ?? "")
+                    .textSelection(.enabled)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(RoundedRectangle(cornerRadius: 8).fill(Palette.well))
+            HStack {
+                Spacer()
+                Button("취소", role: .cancel) { model.cancelTimingChange() }
+                    .keyboardShortcut(.cancelAction)
+                Button("시간을 바꾸고 저장") { model.confirmTimingChange() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 420)
     }
 }
 
@@ -180,7 +207,7 @@ private struct EditorHeader: View {
                 Text("배치 편집").tag(Profile.normal)
                 Text("잠금 미리보기").tag(Profile.locked)
             }
-            .disabled(model.editingPresets || model.diagnostic != nil)
+            .disabled(model.diagnostic != nil)
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 210)
@@ -192,13 +219,11 @@ private struct EditorHeader: View {
 
 private struct PageControls: View {
     @ObservedObject var model: EditorModel
+    @State private var managingFolders = false
 
     var body: some View {
         HStack(spacing: 10) {
-            Button { if let parent = model.layout.parent(of: model.page) { model.navigate(to: parent) } }
-                label: { Image(systemName: "chevron.left") }
-                .disabled(model.layout.parent(of: model.page) == nil)
-                .help("상위 페이지로")
+            FolderBackButton(model: model)
             Menu(model.pageLabel) {
                 ForEach(model.layout.pages, id: \.self) { id in
                     Button(name(id)) { model.navigate(to: id) }
@@ -207,6 +232,9 @@ private struct PageControls: View {
             .frame(width: 135)
             Button { model.addPage() } label: { Label("페이지 추가", systemImage: "plus") }
                 .disabled(model.readOnly)
+            Button { managingFolders = true } label: { Label("폴더 관리", systemImage: "folder") }
+                .disabled(model.readOnly)
+                .sheet(isPresented: $managingFolders) { FolderManager(model: model) }
             Spacer()
             startPicker(locked: true)
             startPicker(locked: false)
@@ -259,13 +287,28 @@ private struct DeckPreview: View {
                 panel(DeckMetrics(size: proxy.size))
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
-            Text(model.editingPresets ? "프리셋을 끌어 이동하거나 서로 바꾸세요. 왼쪽 위는 뒤로 가기입니다." : model.preview ? "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요." : "키를 빈칸으로 끌어 이동하세요. 저장한 배치는 연결된 기기에 반영됩니다.")
+            Text(hint)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
         .padding(22)
+    }
+
+    private var hint: String {
+        if model.preview {
+            return "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요. 길게 누르기는 오른쪽 클릭으로 엽니다."
+        }
+        if model.layout.climateSource(model.page) != nil {
+            return "키를 끌어 옮기거나 서로 자리를 바꾸세요. 뒤로 키는 움직이지 않습니다."
+        }
+        return "키를 빈칸으로 끌어 이동하세요. 저장한 배치는 연결된 기기에 반영됩니다."
+    }
+
+    /// Keys trade places only in a climate folder, where Back is fixed.
+    private func isFixed(_ index: Int, inClimateFolder: Bool) -> Bool {
+        inClimateFolder && model.slots[index]?.kind == .back
     }
 
     private func panel(_ metrics: DeckMetrics) -> some View {
@@ -291,37 +334,50 @@ private struct DeckPreview: View {
     }
 
     private func slot(_ index: Int, size: CGFloat) -> some View {
-        let presets = model.editingPresets
-        let tile = presets ? model.presetTiles[index] : model.tile(at: index)
+        let tile = model.tile(at: index)
+        let inClimateFolder = model.layout.climateSource(model.page) != nil
+        let fixed = isFixed(index, inClimateFolder: inClimateFolder)
         return SlotView(
             index: index,
             tile: tile,
             size: size,
-            isSelected: !presets && model.selection == index && !model.preview,
+            isSelected: model.selection == index && !model.preview,
             blank: model.preview && tile == nil,
             isDropTarget: dropTarget == index,
-            canExchange: presets && index != 0,
-            hasDraft: !presets && model.hasDraft(at: index),
-            canDrag: !model.readOnly && (!presets || index != 0),
-            payload: presets ? model.presetPayload(index) : model.dragPayload(for: index),
+            canExchange: inClimateFolder && !fixed && tile != nil,
+            hasDraft: model.hasDraft(at: index),
+            canDrag: !model.readOnly && !fixed,
+            payload: model.dragPayload(for: index),
             onSelect: {
                 isGridFocused = true
-                if presets {
-                    if index == 0 { model.endPresets() }
-                    return
-                }
                 model.select(index)
                 if model.preview { model.follow(index) }
             }
         )
+        .contextMenu { SlotLinks(model: model, index: index) }
         .dropDestination(for: String.self) { items, _ in
-            presets ? model.dropPreset(items, at: index) : model.acceptDrop(items, at: index)
+            model.acceptDrop(items, at: index)
         } isTargeted: { targeted in
             if targeted {
                 dropTarget = index
             } else if dropTarget == index {
                 dropTarget = nil
             }
+        }
+    }
+}
+
+/// Follows the saved links of a key. The locked preview offers only what would open on the device.
+private struct SlotLinks: View {
+    @ObservedObject var model: EditorModel
+    let index: Int
+
+    var body: some View {
+        if model.linkOpens(index, longPress: false) {
+            Button("짧게 눌러 이동") { model.follow(index) }
+        }
+        if model.linkOpens(index, longPress: true) {
+            Button("길게 눌러 이동") { model.follow(index, longPress: true) }
         }
     }
 }
@@ -480,38 +536,43 @@ private struct KeyFace: View {
 private struct InspectorView: View {
     @ObservedObject var home: HomeAssistant
     @ObservedObject var model: EditorModel
+    @State private var modeSwitch = InputModeSwitch()
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 18) {
-                    if !model.editingPresets {
-                        InspectorSummary(model: model)
-                        keyType
-                    }
-                    if model.draft.kind == .regular && !model.preview {
-                        if model.draft.ha == nil && model.draft.discord == nil {
-                            OBSEditor(model: model)
-                        }
-                        if model.draft.obs == nil {
-                            if model.draft.ha == nil { DiscordEditor(model: model) }
-                            if model.draft.discord == nil { HAEditor(model: model, home: home) }
-                        }
-                    }
-                    if !model.editingPresets {
-                        titleSection
-                        iconSection
-                        accentSection
-                    }
+                    FolderContext(model: model)
+                    if model.preview { PreviewLinks(model: model) }
+                    editingSections.disabled(model.readOnly)
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(model.readOnly)
             Divider()
-            InspectorActions(model: model)
+            InspectorActions(model: model, modeSwitch: $modeSwitch)
         }
         .background(Palette.sidebar)
+        .onChange(of: modeScope) { modeSwitch.reset() }
+        .onChange(of: model.draft.inputMode) { modeSwitch.settle(with: model.draft) }
+    }
+
+    private var modeScope: ModeScope {
+        ModeScope(page: model.page, index: model.selection, kind: model.draft.kind,
+                  profile: model.profile, isProtected: model.isProtected)
+    }
+
+    private var editingSections: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            InspectorSummary(model: model)
+            keyType
+            if model.draft.kind == .regular && !model.preview {
+                KeyActionsEditor(home: home, model: model, modeSwitch: $modeSwitch)
+            }
+            titleSection
+            iconSection
+            accentSection
+        }
     }
 
     @ViewBuilder private var keyType: some View {
@@ -533,8 +594,9 @@ private struct InspectorView: View {
                 Text("허용하면 이름과 아이콘이 잠금 중에도 보입니다.")
                     .font(.caption).foregroundStyle(.secondary)
             case .folder:
-                if model.selectedEntry?.kind == .folder {
-                    Button("폴더 열기") { model.follow(model.selection) }
+                if !model.preview {
+                    FolderTargetEditor(model: model, longPress: false)
+                        .id(SlotIdentity(page: model.page, index: model.selection, longPress: false))
                 }
                 Text("잠금 중 표시하는 일반 키가 안에 있을 때만 보입니다.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -558,7 +620,9 @@ private struct InspectorView: View {
             }
             TextField("키 이름", text: $model.draft.title)
                 .textFieldStyle(.roundedBorder)
-                .onSubmit { model.saveDraft() }
+                .onSubmit {
+                    if !modeSwitch.isPending(for: model.draft) { model.saveDraft() }
+                }
                 .accessibilityLabel("키 이름")
             if isTooLong {
                 Text("이름은 \(DeckSpec.maxTitleLength)자, \(Tile.maxTitleBytes)바이트까지 쓸 수 있습니다.")
@@ -583,6 +647,342 @@ private struct InspectorView: View {
             SectionLabel(text: "강조 색")
             AccentRow(selection: $model.draft.colorIndex)
         }
+    }
+}
+
+/// Resets per-key view state when another key is selected.
+private struct SlotIdentity: Hashable {
+    let page: UUID
+    let index: Int
+    let longPress: Bool
+    var mode = KeyInputMode.press
+}
+
+/// An unfinished input mode switch ends when any of these change.
+private struct ModeScope: Hashable {
+    let page: UUID
+    let index: Int
+    let kind: KeyKind
+    let profile: Profile
+    let isProtected: Bool
+}
+
+private struct PreviewLinks: View {
+    @ObservedObject var model: EditorModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SectionLabel(text: "잠금 중 이동")
+            HStack {
+                link("짧게 눌러 이동", longPress: false)
+                link("길게 눌러 이동", longPress: true)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func link(_ title: String, longPress: Bool) -> some View {
+        Button(title) { model.follow(model.selection, longPress: longPress) }
+            .disabled(!model.linkOpens(model.selection, longPress: longPress))
+    }
+}
+
+// MARK: - Key actions
+
+private enum ActionService: Hashable {
+    case unassigned, standard, ha, discord, obs, folder, previousPage, nextPage
+}
+
+private extension KeyAction {
+    var service: ActionService {
+        switch self {
+        case .ha, .preset: return .ha
+        case .discord: return .discord
+        case .obs: return .obs
+        case .folder: return .folder
+        case .previousPage: return .previousPage
+        case .nextPage: return .nextPage
+        }
+    }
+}
+
+private extension EditorModel {
+    /// Stopping OBS, or the preset folder that `saveDraft` links to a climate key. A climate key
+    /// already saved without a long press stays that way, so it has no default to offer.
+    var offersDefaultLong: Bool {
+        guard let climate = draft.climateBinding else { return draft.hasBuiltInLong }
+        guard let entry = selectedEntry, let saved = entry.ha,
+              saved.entityID == climate.entityID, saved.serverID == climate.serverID else { return true }
+        return entry.longAction != nil || entry.suppressDefaultLong
+    }
+
+    func summary(of action: KeyAction) -> String {
+        switch action {
+        case .ha: return "Home Assistant"
+        case .preset(let preset): return "프리셋 ‘\(preset.item.title)’"
+        case .discord(let binding): return "Discord \(binding.action.title)"
+        case .obs(let action): return action.title
+        case .folder(let id): return "폴더 ‘\(layout.folderName(id) ?? "없음")’"
+        case .previousPage: return "이전 페이지"
+        case .nextPage: return "다음 페이지"
+        }
+    }
+}
+
+/// How a regular key reads a press.
+enum KeyInputMode: Hashable, Sendable {
+    /// Separate click and long-click actions.
+    case press
+    /// One temporary Discord action that lasts as long as the press.
+    case hold
+
+    var title: String {
+        switch self {
+        case .press: return "클릭 · 롱클릭"
+        case .hold: return "누르는 동안"
+        }
+    }
+
+    func allows(_ action: DiscordAction) -> Bool {
+        action.temporary == (self == .hold)
+    }
+}
+
+extension TileDraft {
+    /// The mode is never stored; it follows from the action.
+    var inputMode: KeyInputMode { isHoldKey ? .hold : .press }
+}
+
+/// A mode the user opened before choosing an action for it. The draft stays as it is until then,
+/// so switching never changes what the key does to the microphone.
+struct InputModeSwitch: Equatable {
+    private(set) var requested: KeyInputMode?
+
+    func mode(for draft: TileDraft) -> KeyInputMode { requested ?? draft.inputMode }
+
+    /// Whether the draft still holds an action of the other mode, and so must not be saved.
+    func isPending(for draft: TileDraft) -> Bool {
+        draft.kind == .regular && mode(for: draft) != draft.inputMode
+    }
+
+    mutating func request(_ mode: KeyInputMode, for draft: TileDraft) {
+        requested = mode == draft.inputMode ? nil : mode
+    }
+
+    /// Ends the request once the draft has an action of the requested mode.
+    mutating func settle(with draft: TileDraft) {
+        if requested == draft.inputMode { requested = nil }
+    }
+
+    mutating func reset() { requested = nil }
+}
+
+private struct KeyActionsEditor: View {
+    let home: HomeAssistant
+    @ObservedObject var model: EditorModel
+    @Binding var modeSwitch: InputModeSwitch
+
+    private var mode: KeyInputMode { modeSwitch.mode(for: model.draft) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Divider()
+            modePicker
+            slot(longPress: false)
+            if mode == .press {
+                Divider()
+                // The draft may still hold a temporary action, which cannot be paired.
+                slot(longPress: true).disabled(model.draft.isHoldKey)
+                if model.draft.isHoldKey {
+                    ActionNote(text: "짧게 누르기 동작이나 ‘없음’을 먼저 고르면 길게 누르기를 할당할 수 있습니다.")
+                }
+            }
+            Divider()
+        }
+    }
+
+    private var modePicker: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SectionLabel(text: "입력 방식")
+            Picker("입력 방식", selection: Binding(get: { mode }, set: { switchMode($0) })) {
+                Text(KeyInputMode.press.title).tag(KeyInputMode.press)
+                Text(KeyInputMode.hold.title).tag(KeyInputMode.hold)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            if modeSwitch.isPending(for: model.draft) {
+                ActionNote(text: pendingText, color: .orange)
+            }
+        }
+    }
+
+    private var pendingText: String {
+        let current = model.draft.action.map { "현재 동작(\(model.summary(of: $0)))은 그대로입니다. " } ?? ""
+        return "\(current)새 동작을 고르거나 ‘\(model.draft.inputMode.title)’으로 돌아가야 저장할 수 있습니다."
+    }
+
+    private func switchMode(_ mode: KeyInputMode) {
+        guard !model.readOnly else { return }
+        modeSwitch.request(mode, for: model.draft)
+    }
+
+    private func slot(longPress: Bool) -> some View {
+        ActionSlotEditor(home: home, model: model, longPress: longPress, mode: mode, onSwitch: switchMode)
+            .id(SlotIdentity(page: model.page, index: model.selection, longPress: longPress, mode: mode))
+    }
+}
+
+private struct ActionNote: View {
+    let text: String
+    var color: Color = .secondary
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct ActionSlotEditor: View {
+    let home: HomeAssistant
+    @ObservedObject var model: EditorModel
+    let longPress: Bool
+    let mode: KeyInputMode
+    let onSwitch: (KeyInputMode) -> Void
+    /// A service whose target is not chosen yet. The current action stays until then.
+    @State private var pending: ActionService?
+
+    private var action: KeyAction? { model.draft.boundAction(longPress: longPress) }
+
+    private var service: ActionService {
+        if mode == .hold { return .discord }
+        if let pending { return pending }
+        if let action { return action.service }
+        if longPress {
+            return model.offersDefaultLong && !model.draft.suppressDefaultLong ? .standard : .unassigned
+        }
+        return model.layout.climateSource(model.page) == nil ? .unassigned : .ha
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            SectionLabel(text: mode == .hold ? "누르는 동안" : longPress ? "길게 누르기" : "짧게 누르기")
+            picker
+            detail
+            if mode == .press, let pending, pending != .unassigned, pending != action?.service {
+                ActionNote(text: pendingText, color: .orange)
+            }
+            if longPress { LongPressNotes(model: model) }
+        }
+        .onChange(of: action) { _, new in
+            if new != nil { pending = nil }
+        }
+    }
+
+    private var picker: some View {
+        Picker("동작", selection: Binding(get: { service }, set: { choose($0) })) {
+            if longPress && model.offersDefaultLong {
+                option("기본 동작", .standard)
+            }
+            option("없음", .unassigned)
+            option("Home Assistant", .ha)
+            option("Discord", .discord)
+            option("OBS", .obs)
+            option("ColaDeck 폴더 열기", .folder)
+            option("이전 페이지", .previousPage)
+            option("다음 페이지", .nextPage)
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch service {
+        case .ha: HAEditor(model: model, home: home, longPress: longPress)
+        case .discord: DiscordEditor(model: model, longPress: longPress, mode: mode, onSwitch: onSwitch)
+        case .obs: OBSEditor(model: model, longPress: longPress)
+        case .folder: FolderTargetEditor(model: model, longPress: longPress)
+        case .unassigned, .standard, .previousPage, .nextPage: EmptyView()
+        }
+    }
+
+    private var pendingText: String {
+        if let action {
+            return "대상을 고를 때까지 현재 동작(\(model.summary(of: action)))을 유지합니다."
+        }
+        if longPress && model.offersDefaultLong && !model.draft.suppressDefaultLong {
+            return "대상을 고를 때까지 기본 동작을 유지합니다."
+        }
+        return "대상을 고르면 할당됩니다."
+    }
+
+    private func allows(_ service: ActionService) -> Bool {
+        mode == .press || service == .discord
+    }
+
+    private func option(_ title: String, _ service: ActionService) -> some View {
+        Text(title).selectionDisabled(!allows(service)).tag(service)
+    }
+
+    private func choose(_ service: ActionService) {
+        // A hold key has a single service, so there is nothing else to choose here.
+        guard mode == .press else { return }
+        var draft = model.draft
+        switch service {
+        case .unassigned:
+            // An empty tap in a climate folder shows the preset editor unless the user chose none.
+            pending = longPress ? nil : .unassigned
+            draft.bind(nil, longPress: longPress)
+        case .standard:
+            pending = nil
+            draft.longAction = nil
+            draft.suppressDefaultLong = false
+        case .previousPage:
+            pending = nil
+            draft.bind(.previousPage, longPress: longPress)
+            draft.suggest(title: "이전", symbol: "chevron.left")
+        case .nextPage:
+            pending = nil
+            draft.bind(.nextPage, longPress: longPress)
+            draft.suggest(title: "다음", symbol: "chevron.right")
+        case .ha, .discord, .obs, .folder:
+            pending = service
+            return
+        }
+        model.draft = draft
+    }
+}
+
+private struct LongPressNotes: View {
+    @ObservedObject var model: EditorModel
+
+    private var isDefault: Bool {
+        model.draft.longAction == nil && !model.draft.suppressDefaultLong
+    }
+
+    var body: some View {
+        if model.draft.stopsOBSOnLongPress {
+            obsNote
+        } else if isDefault && model.draft.climateBinding != nil && model.offersDefaultLong {
+            ActionNote(text: "저장하면 이 에어컨의 프리셋 폴더를 연결합니다. 이 키에 연결된 폴더가 없으면 새로 만듭니다.")
+        }
+        if model.draft.longAction != nil {
+            timingNote
+        }
+    }
+
+    @ViewBuilder private var obsNote: some View {
+        if isDefault {
+            ActionNote(text: "기본 동작은 OBS 종료입니다. 다른 동작이나 ‘없음’으로 바꾸면 이 키로 종료할 수 없습니다.")
+        } else {
+            ActionNote(text: "OBS 기본 종료 동작을 대체했습니다. 짧게 누르기는 시작과 분할·저장만 하며, 이 키로는 종료할 수 없습니다.",
+                       color: .orange)
+        }
+    }
+
+    private var timingNote: some View {
+        ActionNote(text: model.layout.usesCommonTiming
+                   ? "0.7초 이상 누르고 2초가 되기 전에 떼면 실행됩니다. 2초를 넘기면 취소됩니다."
+                   : "이 배치는 이전 누르기 시간을 씁니다. 시간이 바뀌는 저장은 먼저 비교 화면을 보여 줍니다.")
     }
 }
 
@@ -713,7 +1113,10 @@ private struct AccentRow: View {
 
 private struct InspectorActions: View {
     @ObservedObject var model: EditorModel
+    @Binding var modeSwitch: InputModeSwitch
     @State private var confirmingClear = false
+
+    private var awaitsAction: Bool { modeSwitch.isPending(for: model.draft) }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -722,16 +1125,20 @@ private struct InspectorActions: View {
             }
             .confirmationDialog("선택한 키와 저장하지 않은 편집 내용을 지울까요?",
                                 isPresented: $confirmingClear, titleVisibility: .visible) {
-                Button("키 비우기", role: .destructive) { model.clearSelection() }
+                Button("키 비우기", role: .destructive) {
+                    modeSwitch.reset()
+                    model.clearSelection()
+                }
                 Button("취소", role: .cancel) {}
             }
             .disabled(!model.canClear)
             .help("이 키를 배치에서 지웁니다.")
 
             Button("되돌리기") {
+                modeSwitch.reset()
                 model.revertDraft()
             }
-            .disabled(!model.isDirty)
+            .disabled(!model.isDirty && !awaitsAction)
             .help("저장하지 않은 변경을 취소합니다.")
 
             Spacer(minLength: 0)
@@ -741,8 +1148,8 @@ private struct InspectorActions: View {
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut("s", modifiers: .command)
-            .disabled(!model.canSave)
-            .help("변경을 파일에 저장합니다. (⌘S)")
+            .disabled(!model.canSave || awaitsAction)
+            .help(awaitsAction ? "바꾼 입력 방식에 맞는 동작을 먼저 고르세요." : "변경을 파일에 저장합니다. (⌘S)")
         }
         .padding(.horizontal, 16)
         .frame(height: 52)
@@ -771,7 +1178,7 @@ private struct StatusBar: View {
             }
             Spacer(minLength: 12)
             if model.diagnostic == nil {
-                Text(model.editingPresets ? "프리셋 편집" : "\(model.occupiedCount)/\(DeckSpec.slotCount)칸 사용")
+                Text("\(model.occupiedCount)/\(DeckSpec.slotCount)칸 사용")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .fixedSize()

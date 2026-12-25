@@ -12,6 +12,15 @@ extension OBSAction {
         }
     }
 
+    /// The menu title when the long press no longer stops the output.
+    var singleTitle: String {
+        switch self {
+        case .launch: title
+        case .buffer: "리플레이 시작·저장"
+        case .record: "녹화 시작·분할"
+        }
+    }
+
     var title: String {
         switch self {
         case .launch: "OBS 실행"
@@ -28,46 +37,71 @@ extension OBSAction {
         }
     }
 
-    var help: String {
+    var singleHelp: String {
         switch self {
         case .launch: "OBS가 꺼져 있을 때 실행만 합니다."
-        case .buffer:
-            "짧게 누르면 버퍼를 시작하고, 이미 켜져 있으면 최근 구간을 저장합니다. 1.5초 이상 4초 미만에 떼면 저장 없이 버퍼를 종료합니다. 4초까지 누르면 취소됩니다."
-        case .record: "짧게 누르면 녹화를 시작하고, 녹화 중에는 파일을 분할합니다. 1.5초 이상 누른 뒤 떼면 녹화를 종료합니다. 4초까지 계속 누르면 취소됩니다."
+        case .buffer: "버퍼를 시작하고, 이미 켜져 있으면 최근 구간을 저장합니다."
+        case .record: "녹화를 시작하고, 녹화 중에는 파일을 분할합니다."
         }
+    }
+
+    /// Help for the integrated key, whose long press stops the output.
+    func integratedHelp(commonTiming: Bool) -> String {
+        guard self != .launch else { return singleHelp }
+        let hold = commonTiming ? "0.7초 이상 2초 미만" : "1.5초 이상 4초 미만"
+        let limit = commonTiming ? "2초" : "4초"
+        let stop = self == .buffer ? "저장 없이 버퍼를 종료합니다" : "녹화를 종료합니다"
+        return "짧게 누르면 \(singleHelp) \(hold)으로 누른 뒤 떼면 \(stop). \(limit)까지 누르면 취소됩니다."
     }
 }
 
 struct OBSEditor: View {
     @ObservedObject var model: EditorModel
+    var longPress = false
+
+    private var current: OBSAction? {
+        guard case .obs(let value)? = model.draft.boundAction(longPress: longPress) else { return nil }
+        return value
+    }
+
+    private var isIntegrated: Bool {
+        !longPress && model.draft.longAction == nil && !model.draft.suppressDefaultLong
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("OBS", selection: Binding(get: { model.draft.obs }, set: { action in
-                var draft = model.draft
-                guard draft.kind == .regular, draft.ha == nil, draft.discord == nil,
-                      draft.obs != action else { return }
-                if let action {
-                    if draft.title.isEmpty || draft.title == draft.obs?.title { draft.title = action.title }
-                    if draft.symbol == draft.obs?.symbol || draft.symbol == TileDraft.blank.symbol {
-                        draft.symbol = action.symbol
-                    }
-                }
-                draft.action = action.map(KeyAction.obs)
-                model.draft = draft
-            })) {
-                Text("없음").tag(nil as OBSAction?)
+            Picker("OBS", selection: Binding(get: { current }, set: { choose($0) })) {
+                if current == nil { Text("동작 선택").tag(nil as OBSAction?) }
                 ForEach(OBSAction.choices, id: \.self) { item in
-                    Text(item.menuTitle).tag(Optional(item))
+                    Text(isIntegrated ? item.menuTitle : item.singleTitle).tag(Optional(item))
                 }
             }
-            if let action = model.draft.obs {
-                Text(action.help).font(.caption).foregroundStyle(.secondary)
-                if action != .launch {
-                    Text("OBS가 꺼져 있으면 첫 누름으로 실행만 합니다. 잠금 중에는 제어할 수 없습니다.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
+            if let current { details(current) }
         }
+    }
+
+    @ViewBuilder private func details(_ action: OBSAction) -> some View {
+        note(isIntegrated
+             ? action.integratedHelp(commonTiming: model.layout.usesCommonTiming)
+             : action.singleHelp)
+        if action != .launch {
+            note("OBS가 꺼져 있으면 첫 누름으로 실행만 합니다. 잠금 중에는 제어할 수 없습니다.")
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func choose(_ action: OBSAction?) {
+        var draft = model.draft
+        guard let action, draft.kind == .regular, action != current else { return }
+        if !longPress, let old = draft.obs {
+            if draft.title == old.title { draft.title = action.title }
+            if draft.symbol == old.symbol { draft.symbol = action.symbol }
+        }
+        draft.suggest(title: action.title, symbol: action.symbol)
+        draft.bind(.obs(action), longPress: longPress)
+        model.draft = draft
     }
 }

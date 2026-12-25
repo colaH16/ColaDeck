@@ -3,6 +3,7 @@ import DeckCore
 
 // MARK: - Model types
 
+/// `action`, `ha`, `discord`, `obs` and `preset` describe the tap; `longAction` is separate.
 struct TileDraft: Equatable, Sendable {
     var title: String
     var symbol: String
@@ -10,7 +11,11 @@ struct TileDraft: Equatable, Sendable {
 
     var kind: KeyKind = .regular
     var visible = false
+    /// The folder opened by a `.folder` key. Nil keeps the saved folder, or creates one.
+    var child: UUID?
     var action: KeyAction?
+    var longAction: KeyAction?
+    var suppressDefaultLong = false
     var ha: HABinding? {
         get { if case .ha(let binding) = action { binding } else { nil } }
         set { if newValue != nil || ha != nil { action = newValue.map(KeyAction.ha) } }
@@ -18,6 +23,10 @@ struct TileDraft: Equatable, Sendable {
     var discord: DiscordBinding? {
         get { if case .discord(let binding) = action { binding } else { nil } }
         set { if newValue != nil || discord != nil { action = newValue.map(KeyAction.discord) } }
+    }
+    var preset: ClimatePreset? {
+        get { if case .preset(let preset) = action { preset } else { nil } }
+        set { if newValue != nil || preset != nil { action = newValue.map(KeyAction.preset) } }
     }
     var obs: OBSAction? {
         if case .obs(let value) = action { value } else { nil }
@@ -36,7 +45,10 @@ struct TileDraft: Equatable, Sendable {
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
         kind = entry.kind
         visible = entry.visible
+        child = entry.child
         action = entry.action
+        longAction = entry.longAction
+        suppressDefaultLong = entry.suppressDefaultLong
     }
 
     var trimmedTitle: String {
@@ -49,6 +61,28 @@ struct TileDraft: Equatable, Sendable {
         guard titleLength >= 1, titleLength <= DeckSpec.maxTitleLength else { return false }
         guard colorIndex >= 0, colorIndex < DeckSpec.colorCount else { return false }
         return !symbol.isEmpty && symbol.count <= DeckSpec.maxSymbolLength
+    }
+
+    /// The key to store. A preset always carries the title and visibility of its key.
+    fileprivate var entry: Entry {
+        let tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
+        var entry = Entry(tile: tile, kind: kind, visible: visible)
+        switch kind {
+        case .regular:
+            entry.action = action
+            entry.longAction = longAction
+            entry.suppressDefaultLong = suppressDefaultLong
+            if var preset {
+                preset.item.title = tile.title
+                preset.item.visible = visible
+                entry.action = .preset(preset)
+            }
+        case .folder:
+            entry.child = child
+        case .next, .previous, .back:
+            break
+        }
+        return entry
     }
 }
 
@@ -79,6 +113,27 @@ final class EditorModel: ObservableObject {
         var index: Int
     }
 
+    /// One step from a panel into a folder.
+    private struct Step {
+        enum Origin: Equatable {
+            case key(longPress: Bool)
+            /// Opened from the folder manager, which is only possible while editing.
+            case manager
+        }
+
+        var page: UUID
+        /// The key that was followed, or the selection to restore for `.manager`.
+        var index: Int
+        var origin: Origin
+    }
+
+    /// A save that waits for the user to accept the new timing.
+    private struct PendingSave {
+        var slot: SlotKey
+        var draft: TileDraft
+        var board: Board
+    }
+
     private enum ReadResult {
         case loaded(Board)
         case failed(BoardDiagnostic)
@@ -92,14 +147,21 @@ final class EditorModel: ObservableObject {
     @Published private(set) var selection: Int = 0
     @Published private(set) var status: EditorStatus
     @Published private(set) var isProtected: Bool
-    @Published private(set) var editingPresets = false
+
+    /// Set when saving needs consent to common timing. Nothing is saved until it is confirmed.
+    @Published var timingComparison: String?
 
     /// Unsaved input is kept per slot, so changing the selection never discards it.
+    /// A shared folder has the same drafts, whichever key opened it.
     @Published private var drafts: [SlotKey: TileDraft] = [:]
 
-    /// Rotated on every committed edit and profile change to invalidate drags in flight.
+    /// Rotated on every committed edit, navigation and profile change to invalidate drags in flight.
     @Published private var dragNonce: String = UUID().uuidString
 
+    /// The route from a root page to `page`, which itself is not included.
+    @Published private var path: [Step] = []
+
+    private var pendingSave: PendingSave?
     private let store: BoardStore
     private let load: () throws -> Board
 
@@ -147,26 +209,8 @@ final class EditorModel: ObservableObject {
         get { preview ? storedDraft(at: selection) : drafts[key(selection)] ?? storedDraft(at: selection) }
         set {
             guard !readOnly else { return }
-            var newValue = newValue
-            if !newValue.visible {
-                newValue.ha?.controlLocked = false
-                newValue.discord?.muteWhileLocked = false
-            }
-            if var binding = newValue.ha, !binding.controlLocked {
-                for index in binding.presets.indices { binding.presets[index]?.controlLocked = false }
-                newValue.ha = binding
-            }
-            if editingPresets {
-                if newValue.ha?.entityID != draft.ha?.entityID || newValue.ha?.serverID != draft.ha?.serverID {
-                    endPresets()
-                }
-                rotateDragNonce()
-            }
-            if newValue == storedDraft(at: selection) {
-                drafts[key(selection)] = nil
-            } else {
-                drafts[key(selection)] = newValue
-            }
+            let updated = normalized(newValue, replacing: draft)
+            drafts[key(selection)] = updated == storedDraft(at: selection) ? nil : updated
         }
     }
 
@@ -174,20 +218,20 @@ final class EditorModel: ObservableObject {
     var readOnly: Bool { isProtected || preview }
     var selectedEntry: Entry? { slots[selection] }
     var slots: [Entry?] { layout.slots(page, locked: preview) }
-    var pageLabel: String {
-        if let i = layout.pages.firstIndex(of: page) { return "페이지 \(i + 1)" }
-        if let parent = layout.parent(of: page) {
-            return layout.slots(parent).compactMap { $0 }.first { $0.child == page }?.tile.title ?? "폴더"
-        }
-        return "페이지"
-    }
+    var pageLabel: String { label(for: page) }
+    var canGoBack: Bool { !path.isEmpty }
     var isSelectionOccupied: Bool { tile(at: selection) != nil }
     var isDirty: Bool { hasDraft(at: selection) }
     var canSave: Bool { !readOnly && isDirty && draft.isValid }
-    var canClear: Bool { !editingPresets && !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
+    var canClear: Bool { !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
 
     var occupiedCount: Int {
         slots.filter { $0 != nil }.count
+    }
+
+    /// The name of a page or folder.
+    func label(for id: UUID) -> String {
+        BoardPlace.label(for: id, in: layout)
     }
 
     func tile(at index: Int) -> Tile? {
@@ -200,40 +244,10 @@ final class EditorModel: ObservableObject {
         !preview && drafts[key(index)] != nil
     }
 
-    // Preset mode edits the same parent draft. The device sees only a committed board.
-    func beginPresets() {
-        guard !readOnly, let ha = draft.ha, ha.entityID.hasPrefix("climate.") else { return }
-        rotateDragNonce()
-        editingPresets = true
-    }
-
-    func endPresets() {
-        rotateDragNonce()
-        editingPresets = false
-    }
-
-    var presetTiles: [Tile?] {
-        guard editingPresets, let ha = draft.ha else { return Array(repeating: nil, count: 15) }
-        return HAKeys.Folder(binding: ha, visible: draft.visible).tiles(locked: false)
-    }
-
-    func presetPayload(_ index: Int) -> String {
-        "coladeck-preset/\(dragNonce)/\(page)/\(selection)/\(index)"
-    }
-
-    func dropPreset(_ items: [String], at destination: Int) -> Bool {
-        guard editingPresets, !readOnly, items.count == 1,
-              let source = (1..<15).first(where: { presetPayload($0) == items[0] }),
-              var ha = draft.ha, ha.movePreset(from: source, to: destination) else { return false }
-        draft.ha = ha
-        status = EditorStatus(kind: .info, text: "프리셋을 옮겼습니다. 저장하면 기기에 반영됩니다.")
-        return true
-    }
-
     // MARK: Selection
 
     func select(_ index: Int) {
-        guard !editingPresets, isSlot(index), index != selection else { return }
+        guard isSlot(index), index != selection else { return }
         selection = index
     }
 
@@ -257,25 +271,97 @@ final class EditorModel: ObservableObject {
     private func selectProfile(_ newProfile: Profile) {
         guard newProfile != profile else { return }
         profile = newProfile
-        navigate(to: preview ? layout.lockedStart : layout.normalStart)
+        dropPendingSave()
+        showStart()
         if !isProtected {
             status = EditorStatus(kind: .info, text: preview ? "잠금 미리보기 · 편집하려면 일반으로 돌아가세요." : "편집할 키를 선택하세요.")
         }
     }
 
+    // MARK: Navigation
+
+    /// Opens a page, or any folder while editing, even one that no key opens.
+    /// The locked preview reaches folders only through `follow`.
     func navigate(to id: UUID) {
-        guard layout.contains(id) else { return }
-        if editingPresets { endPresets() }
+        if layout.pages.contains(id) {
+            path = []
+            show(id)
+        } else if id == path.last?.page {
+            goBack()
+        } else if !readOnly, layout.contains(id), id != page {
+            // Browsing in the manager keeps the place to return to.
+            if path.last?.origin != .manager {
+                path.append(Step(page: page, index: selection, origin: .manager))
+            }
+            show(id)
+        }
+    }
+
+    /// Where the saved key leads from the current view, given the route that led here.
+    private func linkDestination(_ index: Int, longPress: Bool) -> UUID? {
+        guard isSlot(index) else { return nil }
+        return layout.destination(
+            from: page, index: index, locked: preview, longPress: longPress, path: path.map(\.page)
+        )
+    }
+
+    /// Whether the saved key leads anywhere in the current view, including the locked preview.
+    func linkOpens(_ index: Int, longPress: Bool) -> Bool {
+        linkDestination(index, longPress: longPress) != nil
+    }
+
+    /// Does what the saved key does on the device, if it leads to another page or folder.
+    func follow(_ index: Int, longPress: Bool = false) {
+        guard let destination = linkDestination(index, longPress: longPress) else { return }
+        if slots[index]?.kind == .back {
+            goBack()
+        } else if layout.pages.contains(destination) {
+            path = []
+            show(destination)
+        } else {
+            path.append(Step(page: page, index: index, origin: .key(longPress: longPress)))
+            show(destination)
+        }
+    }
+
+    func goBack() {
+        guard let step = path.popLast() else { return }
+        show(step.page, selecting: step.index)
+    }
+
+    private func show(_ id: UUID, selecting index: Int = 0) {
         page = id
-        selection = 0
+        selection = index
         rotateDragNonce()
     }
 
-    func follow(_ index: Int) {
-        if let dest = layout.destination(from: page, index: index, locked: preview) {
-            navigate(to: dest)
-        }
+    private func showStart() {
+        path = []
+        show(preview ? layout.lockedStart : layout.normalStart)
     }
+
+    /// Returns to the last panel that can still be reached the way it was reached before.
+    private func revalidatePath() {
+        for (depth, step) in path.enumerated() {
+            let next = depth + 1 < path.count ? path[depth + 1].page : page
+            let isOpen: Bool
+            switch step.origin {
+            case .manager:
+                isOpen = !preview && layout.contains(next)
+            case .key(let longPress):
+                isOpen = layout.destination(from: step.page, index: step.index, locked: preview, longPress: longPress,
+                                            path: path[..<depth].map(\.page)) == next
+            }
+            guard isOpen else {
+                path.removeSubrange(depth...)
+                show(step.page, selecting: step.index)
+                break
+            }
+        }
+        if !layout.contains(page) { showStart() }
+    }
+
+    // MARK: Pages and folders
 
     func addPage() {
         var id: UUID?
@@ -288,11 +374,99 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Saves a new folder that no key opens yet. With `climate`, it can hold that climate's presets.
+    func createFolder(name: String, climate: HABinding? = nil) -> UUID? {
+        var id: UUID?
+        guard commit({ id = try $0.createFolder(name: name, climate: climate) }), let id else { return nil }
+        status = EditorStatus(kind: .success, text: "‘\(label(for: id))’ 폴더를 만들었습니다.")
+        return id
+    }
+
+    func renameFolder(_ id: UUID, name: String) {
+        guard commit({ try $0.renameFolder(id, name: name) }) else { return }
+        status = EditorStatus(kind: .success, text: "폴더 이름을 ‘\(label(for: id))’(으)로 바꿨습니다.")
+    }
+
+    /// Fails while a saved key still opens the folder. Unsaved links to it are dropped.
+    func deleteFolder(_ id: UUID) {
+        let name = label(for: id)
+        guard commit({ try $0.deleteFolder(id) }) else { return }
+        status = EditorStatus(kind: .success, text: "‘\(name)’ 폴더를 삭제했습니다.")
+    }
+
+    /// Saves reviewed folder links, only if the board is still `expected` and no input is unsaved.
+    func applyFolderLinks(expected: Board, change: (inout Board) throws -> Void) -> Bool {
+        guard !readOnly else {
+            if isProtected { status = protectedStatus }
+            return false
+        }
+        guard drafts.isEmpty, pendingSave == nil, timingComparison == nil else {
+            return reject("저장하지 않은 입력이 있습니다. 먼저 저장하거나 되돌리세요.")
+        }
+        guard layout == expected else {
+            return reject("배치가 바뀌어 저장하지 않았습니다. 다시 확인하고 고르세요.")
+        }
+        guard commit(change) else { return false }
+        showStart()
+        status = EditorStatus(kind: .success, text: "폴더 연결을 바꿨습니다.")
+        return true
+    }
+
+    /// Gives the selected key its own copy of the folder it opens. Other keys keep the original.
+    func copyHere(longPress: Bool) {
+        guard !readOnly else { return }
+        guard !isDirty else {
+            _ = reject("먼저 이 키를 저장하거나 되돌린 뒤 폴더를 복사하세요.")
+            return
+        }
+        guard var entry = selectedEntry, let source = Self.folder(of: entry, longPress: longPress) else {
+            _ = reject("복사할 폴더 연결이 없습니다.")
+            return
+        }
+        let slot = key(selection)
+        let name = Self.copyName(for: label(for: source), in: layout)
+        let saved = commit { next in
+            let copy = try next.duplicateFolder(source, name: name)
+            if longPress {
+                entry.longAction = .folder(copy)
+            } else if entry.kind == .folder {
+                entry.child = copy
+            } else {
+                entry.action = .folder(copy)
+            }
+            try next.set(entry, at: slot.index, on: slot.page)
+        }
+        if saved { status = EditorStatus(kind: .success, text: "이 키만 여는 ‘\(name)’ 폴더로 복사했습니다.") }
+    }
+
+    private static func folder(of entry: Entry, longPress: Bool) -> UUID? {
+        if entry.kind == .folder { return longPress ? nil : entry.child }
+        if case .folder(let id)? = longPress ? entry.longAction : entry.action { return id }
+        return nil
+    }
+
+    private static func copyName(for name: String, in board: Board) -> String {
+        let names = Set(board.folderIDs.compactMap(board.folderName))
+        var number = 1
+        while true {
+            let suffix = number == 1 ? " 복사" : " 복사 \(number)"
+            var base = String(name.prefix(48)) // Folder names hold up to 64 characters.
+            while (base + suffix).utf8.count > Tile.maxTitleBytes { base.removeLast() }
+            if !names.contains(base + suffix) { return base + suffix }
+            number += 1
+        }
+    }
+
+    // MARK: Editing
+
     func chooseKind(_ kind: KeyKind) {
         guard !readOnly, kind != .back, selectedEntry?.kind != .back else { return }
         var updated = draft
         updated.kind = kind
+        updated.child = kind == .folder ? selectedEntry?.child : nil
         updated.action = nil
+        updated.longAction = nil
+        updated.suppressDefaultLong = false
         updated.visible = false
         switch kind {
         case .regular: break
@@ -304,47 +478,177 @@ final class EditorModel: ObservableObject {
         draft = updated
     }
 
-    // MARK: Editing
+    /// Never lets an edit carry a permission over to another target or to a hidden key.
+    private func normalized(_ value: TileDraft, replacing old: TileDraft) -> TileDraft {
+        var new = value
+        new.action = Self.restricted(value.action, replacing: old.action, visible: value.visible)
+        new.longAction = Self.restricted(value.longAction, replacing: old.longAction, visible: value.visible)
+        if var preset = new.preset {
+            if new.trimmedTitle.isEmpty, !Self.sameTarget(new.action, old.action) {
+                new.title = preset.item.title
+            }
+            preset.item.title = new.title
+            preset.item.visible = new.visible
+            new.preset = preset
+        }
+        // The preset folder of the previous climate does not belong to the new target.
+        if let ha = old.ha, !Self.sameTarget(new.action, old.action),
+           new.longAction == old.longAction, opensPresets(of: ha, new.longAction) {
+            new.longAction = nil
+        }
+        // A hold key drops the preset folder too, but that was the default and not a custom choice.
+        if new.isHoldKey, let ha = old.ha, opensPresets(of: ha, old.longAction) {
+            new.suppressDefaultLong = old.suppressDefaultLong
+        }
+        // Choosing the saved climate again brings its saved folder back.
+        if let ha = new.ha, let saved = selectedEntry, Self.sameTarget(new.action, saved.action),
+           !Self.sameTarget(new.action, old.action), new.longAction == nil, !new.suppressDefaultLong,
+           opensPresets(of: ha, saved.longAction) {
+            new.longAction = saved.longAction
+        }
+        return new
+    }
+
+    private static func restricted(_ action: KeyAction?, replacing old: KeyAction?, visible: Bool) -> KeyAction? {
+        switch action {
+        case .ha(let binding)?:
+            var isRetargeted = false
+            if case .ha? = old { isRetargeted = !sameTarget(action, old) }
+            // Presets are keys of their own, so an embedded copy is never kept.
+            return .ha(HABinding(serverID: binding.serverID, entityID: binding.entityID,
+                                 controlLocked: binding.controlLocked && visible && !isRetargeted))
+        case .preset(var preset)?:
+            var isRetargeted = false
+            if case .preset? = old { isRetargeted = !sameTarget(action, old) }
+            preset.item.controlLocked = preset.item.controlLocked && visible && !isRetargeted
+            return .preset(preset)
+        case .discord(var binding)?:
+            if !visible { binding.muteWhileLocked = false }
+            return .discord(binding)
+        default:
+            return action
+        }
+    }
+
+    /// Compares only which Home Assistant entity is controlled.
+    private static func sameTarget(_ first: KeyAction?, _ second: KeyAction?) -> Bool {
+        switch (first, second) {
+        case (.ha(let a)?, .ha(let b)?):
+            return a.serverID == b.serverID && a.entityID == b.entityID
+        case (.preset(let a)?, .preset(let b)?):
+            return a.serverID == b.serverID && a.climateID == b.climateID && a.item.entityID == b.item.entityID
+        default:
+            return false
+        }
+    }
+
+    /// Whether the action opens a preset folder of this climate.
+    private func opensPresets(of ha: HABinding, _ action: KeyAction?) -> Bool {
+        guard case .folder(let id)? = action, let source = layout.climateSource(id) else { return false }
+        return source.serverID == ha.serverID && source.entityID == ha.entityID
+    }
 
     func saveDraft() {
         guard canSave else { return }
-        let index = selection
+        dropPendingSave()
+        let slot = key(selection)
         let current = draft
-        let wasOccupied = isSelectionOccupied
-        let newTile = Tile(
-            title: current.trimmedTitle,
-            symbol: current.symbol,
-            colorIndex: current.colorIndex
-        )
-        let target = page
+        if current.kind == .regular, current.discord?.action.temporary == true, current.longAction != nil {
+            _ = reject("누르는 동안만 적용되는 Discord 키에는 길게 동작을 함께 쓸 수 없습니다.")
+            return
+        }
+        if !layout.usesCommonTiming, hasCustomLong(current) {
+            pendingSave = PendingSave(slot: slot, draft: current, board: layout)
+            timingComparison = TimingComparison.text(board: layout, saving: current.trimmedTitle,
+                                                     at: slot.index, on: slot.page)
+            status = EditorStatus(kind: .info, text: "바뀌는 누르기 시간을 확인하세요. 아직 저장하지 않았습니다.")
+            return
+        }
+        write(current, at: slot)
+    }
+
+    /// Saves the reviewed draft together with the switch to common timing.
+    func confirmTimingChange() {
+        guard let pending = pendingSave else { return }
+        dropPendingSave()
+        guard !readOnly, pending.board == layout, drafts[pending.slot] == pending.draft else {
+            _ = reject("확인하는 동안 내용이 바뀌어 저장하지 않았습니다. 다시 저장하세요.")
+            return
+        }
+        write(pending.draft, at: pending.slot, switchingTiming: true)
+    }
+
+    /// The draft stays unsaved.
+    func cancelTimingChange() {
+        guard pendingSave != nil || timingComparison != nil else { return }
+        dropPendingSave()
+        status = EditorStatus(kind: .info, text: "저장을 취소했습니다. 입력한 내용은 그대로 있습니다.")
+    }
+
+    private func dropPendingSave() {
+        pendingSave = nil
+        if timingComparison != nil { timingComparison = nil }
+    }
+
+    /// The preset folder of a climate key already had its own delay before common timing.
+    private func hasCustomLong(_ draft: TileDraft) -> Bool {
+        guard draft.kind == .regular, let action = draft.longAction else { return false }
+        return !(draft.ha.map { opensPresets(of: $0, action) } ?? false)
+    }
+
+    private func write(_ draft: TileDraft, at slot: SlotKey, switchingTiming: Bool = false) {
+        let old = layout.slots(slot.page)[slot.index]
+        var draft = draft
+        // The default of an unchanged climate is the preset folder it already opens.
+        if let ha = defaultLongClimate(draft), Self.sameTarget(old?.action, draft.action),
+           opensPresets(of: ha, old?.longAction) {
+            draft.longAction = old?.longAction
+        }
+        let entryDraft = draft
+        let climate = climateNeedingFolder(entryDraft, replacing: old)
         let saved = commit { next in
-            var entry = Entry(tile: newTile, kind: current.kind, visible: current.visible)
-            entry.action = current.action
-            try next.set(entry, at: index, on: target)
+            var entry = entryDraft.entry
+            if let climate {
+                entry.longAction = .folder(try next.createFolder(name: entry.tile.title, climate: climate))
+            }
+            if switchingTiming { next.usesCommonTiming = true }
+            try next.set(entry, at: slot.index, on: slot.page)
         }
         guard saved else { return }
-        drafts[key(index)] = nil
-        let verb = wasOccupied ? "저장했습니다" : "추가했습니다"
-        status = EditorStatus(kind: .success, text: "\(index + 1)번 키를 \(verb).")
+        drafts[slot] = nil
+        let verb = old != nil ? "저장했습니다" : "추가했습니다"
+        status = EditorStatus(kind: .success, text: "\(slot.index + 1)번 키를 \(verb).")
+    }
+
+    /// The climate of a key whose long press is left at the default.
+    private func defaultLongClimate(_ draft: TileDraft) -> HABinding? {
+        guard draft.kind == .regular, draft.longAction == nil, !draft.suppressDefaultLong else { return nil }
+        return draft.climateBinding
+    }
+
+    /// A newly chosen climate opens its presets by default, and so does a saved one whose long press
+    /// was changed back to the default. A climate saved without either never gets a folder unasked.
+    private func climateNeedingFolder(_ draft: TileDraft, replacing old: Entry?) -> HABinding? {
+        guard let ha = defaultLongClimate(draft),
+              !Self.sameTarget(old?.action, draft.action)
+                || old?.longAction != nil || old?.suppressDefaultLong == true else { return nil }
+        return HABinding(serverID: ha.serverID, entityID: ha.entityID)
     }
 
     func clearSelection() {
         guard canClear else { return }
-        let index = selection
-        let target = page
+        let slot = key(selection)
         let saved = commit { next in
-            try next.set(nil, at: index, on: target)
+            try next.set(nil, at: slot.index, on: slot.page)
         }
         guard saved else { return }
-        drafts[key(index)] = nil
-        status = EditorStatus(kind: .success, text: "\(index + 1)번 키를 비웠습니다.")
+        drafts[slot] = nil
+        status = EditorStatus(kind: .success, text: "\(slot.index + 1)번 키를 비웠습니다.")
     }
 
     func revertDraft() {
         guard !readOnly else { return }
         drafts[key(selection)] = nil
-        if editingPresets { rotateDragNonce() }
-        if editingPresets && draft.ha?.entityID.hasPrefix("climate.") != true { endPresets() }
     }
 
     func reload() {
@@ -359,11 +663,13 @@ final class EditorModel: ObservableObject {
     // MARK: Drag and drop
 
     func dragPayload(for index: Int) -> String {
-        "coladeck-key/\(dragNonce)/\(profile.rawValue)/\(index)"
+        "coladeck-key/\(dragNonce)/\(profile.rawValue)/\(page)/\(index)"
     }
 
+    /// Moves a key to an empty slot. In a climate folder, keys may also trade places,
+    /// and Back stays where it is.
     func acceptDrop(_ items: [String], at destination: Int) -> Bool {
-        guard !editingPresets, !readOnly else {
+        guard !readOnly else {
             if isProtected { status = protectedStatus }
             return false
         }
@@ -374,26 +680,36 @@ final class EditorModel: ObservableObject {
         guard tile(at: source) != nil else {
             return reject("빈 키는 옮길 수 없습니다.")
         }
-        guard tile(at: destination) == nil else {
+        let swaps = tile(at: destination) != nil
+        if layout.climateSource(page) != nil {
+            guard slots[source]?.kind != .back, slots[destination]?.kind != .back else {
+                return reject("뒤로 키는 옮길 수 없습니다.")
+            }
+        } else if swaps {
             return reject("\(destination + 1)번 키는 이미 사용 중입니다. 빈 칸에 놓으세요.")
         }
-        guard !hasDraft(at: destination) else {
+        guard swaps || !hasDraft(at: destination) else {
             return reject("\(destination + 1)번 칸에 저장하지 않은 입력이 있습니다.")
         }
 
-        let target = page
+        let from = key(source), to = key(destination)
         let saved = commit { next in
-            try next.move(from: source, to: destination, on: target)
+            if swaps {
+                try next.swapSlots(source, destination, on: from.page)
+            } else {
+                try next.move(from: source, to: destination, on: from.page)
+            }
         }
         guard saved else { return false }
 
-        let pending = drafts[key(source)]
-        drafts[key(source)] = nil
-        drafts[key(destination)] = pending
+        let moved = drafts[from]
+        drafts[from] = drafts[to]
+        drafts[to] = moved
         selection = destination
         status = EditorStatus(
             kind: .success,
-            text: "\(source + 1)번 키를 \(destination + 1)번으로 옮겼습니다."
+            text: swaps ? "\(source + 1)번 키와 \(destination + 1)번 키를 서로 바꿨습니다."
+                : "\(source + 1)번 키를 \(destination + 1)번으로 옮겼습니다."
         )
         return true
     }
@@ -420,11 +736,8 @@ final class EditorModel: ObservableObject {
         var next = layout
         do {
             try change(&next)
-        } catch is HABindingError {
-            status = EditorStatus(kind: .failure, text: "HA 기기, 프리셋 이름과 잠금 권한을 확인하세요.")
-            return false
         } catch {
-            status = EditorStatus(kind: .failure, text: "변경할 수 없습니다. 폴더는 안쪽 키를 먼저 비워 주세요.")
+            status = EditorStatus(kind: .failure, text: Self.message(for: error))
             return false
         }
 
@@ -445,14 +758,63 @@ final class EditorModel: ObservableObject {
         }
 
         layout = next
-        drafts = drafts.filter { next.contains($0.key.page) }
+        removeStaleDrafts()
         rotateDragNonce()
+        revalidatePath()
         return true
     }
 
+    private static func message(for error: any Error) -> String {
+        switch error {
+        case is HABindingError:
+            return "HA 기기, 프리셋 이름과 잠금 권한을 확인하세요."
+        case BoardError.folderInUse:
+            return "아직 이 폴더를 여는 키가 있습니다. 연결을 먼저 해제하세요."
+        case BoardError.panelLimitExceeded:
+            return "페이지와 폴더를 더 만들 수 없습니다."
+        case BoardError.depthLimitExceeded:
+            return "폴더를 이보다 깊게 연결할 수 없습니다."
+        case BoardError.protectedBackKey:
+            return "뒤로 키는 바꾸거나 비울 수 없습니다."
+        case DeckError.invalidTitle:
+            return "이름을 확인하세요. 비어 있거나 너무 깁니다."
+        default:
+            return "변경할 수 없습니다. 키 동작과 폴더 연결을 확인하세요. 폴더 안에서 같은 폴더로 돌아가는 연결은 만들 수 없습니다."
+        }
+    }
+
+    /// Drops input for removed panels, and links to removed folders in the remaining input.
+    private func removeStaleDrafts() {
+        func isMissing(_ action: KeyAction?) -> Bool {
+            if case .folder(let id)? = action { return !layout.contains(id) }
+            return false
+        }
+        for (slot, draft) in drafts {
+            guard layout.contains(slot.page), draft.child.map(layout.contains) ?? true else {
+                drafts[slot] = nil
+                continue
+            }
+            var updated = draft
+            if isMissing(draft.action) { updated.action = nil }
+            if isMissing(draft.longAction) {
+                // Falls back to the saved choice, so no default folder is added in its place.
+                if let saved = layout.slots(slot.page)[slot.index],
+                   saved.action == draft.action || Self.sameTarget(saved.action, draft.action) {
+                    updated.longAction = saved.longAction
+                    updated.suppressDefaultLong = saved.suppressDefaultLong
+                } else {
+                    updated.longAction = nil
+                    updated.suppressDefaultLong = updated.hasBuiltInLong
+                }
+            }
+            if updated != draft { drafts[slot] = updated }
+        }
+    }
+
     private func replaceLayout(_ newLayout: Board, message: String) {
-        endPresets()
+        dropPendingSave()
         layout = newLayout
+        path = []
         page = preview ? newLayout.lockedStart : newLayout.normalStart
         drafts = [:]
         isProtected = false
@@ -467,12 +829,14 @@ final class EditorModel: ObservableObject {
     private func block(_ failure: BoardDiagnostic) {
         isProtected = true
         diagnostic = failure
-        endPresets()
+        dropPendingSave()
         let empty = Board(first: [])
         layout = empty
+        path = []
         page = empty.normalStart
         selection = 0
         drafts = [:]
+        rotateDragNonce()
         status = Self.blockedStatus
     }
 

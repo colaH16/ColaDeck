@@ -60,17 +60,29 @@ final class ServiceLauncher {
 
     /// true consumes this down event even if verification or startup fails.
     func consume(_ entry: Entry, screen: ConsoleSession) -> Bool {
-        guard entry.kind == .regular else { return false }
+        entry.kind == .regular && consume(entry.action, screen: screen)
+    }
+
+    /// For keys with a long press, call this only with the action that was chosen.
+    func consume(_ action: KeyAction?, screen: ConsoleSession) -> Bool {
         let app: DeckService
-        if entry.obs != nil { app = .obs }
-        else if entry.discord != nil { app = .discord }
-        else { return false }
+        let launchOnly: Bool
+        switch action {
+        case .obs(let value)?:
+            app = .obs
+            launchOnly = value == .launch
+        case .discord?:
+            app = .discord
+            launchOnly = false
+        default:
+            return false
+        }
         guard pending[app] == nil else { return true }
         if running(app) {
             guard app == .obs else { return false }
             guard screen == .unlocked, session() == .unlocked else { return true }
-            if entry.obs == .launch { notice?("OBS 실행 중") }
-            return entry.obs == .launch
+            if launchOnly { notice?("OBS 실행 중") }
+            return launchOnly
         }
         guard screen == .unlocked, session() == .unlocked else { return true }
         guard let url = locate(app) else {

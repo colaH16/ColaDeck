@@ -89,19 +89,27 @@ final class BoardTests: XCTestCase {
         }
         XCTAssertEqual(board.slots(inner, locked: true)[3]?.tile.title, "Leaf")
         XCTAssertEqual([board.parent(of: inner), board.parent(of: outer), board.parent(of: zero)], [outer, zero, nil])
-        assertRejected(board) { try $0.set(nil, at: 5, on: self.zero) }
-        assertRejected(board) { try $0.set(Entry(tile: self.tile("X")), at: 5, on: self.zero) }
+        // Removing or replacing the key detaches the folder without losing its contents.
+        for replacement in [nil, Entry(tile: tile("X"))] {
+            var detached = board
+            try detached.set(replacement, at: 5, on: zero)
+            XCTAssertNil(detached.parent(of: outer))
+            XCTAssertEqual(detached.slots(outer), board.slots(outer))
+            XCTAssertEqual(detached.slots(inner), board.slots(inner))
+            XCTAssertEqual(detached.slots(outer, locked: true), Array(repeating: nil, count: 15))
+        }
     }
 
-    func testFolderChildIsOwnedByBoardAndBackIsProtected() throws {
+    func testFolderLinksMustExistAndBackIsProtected() throws {
         var board = abcd()
-        let forged = UUID()
         var folder = Entry(tile: tile("Folder"), kind: .folder)
-        folder.child = forged
+        for invalid in [UUID(), zero] {
+            folder.child = invalid
+            assertRejected(board) { try $0.set(folder, at: 5, on: self.zero) }
+        }
+        folder.child = nil
         try board.set(folder, at: 5, on: zero)
         let child = try XCTUnwrap(board.slots(zero)[5]?.child)
-        XCTAssertNotEqual(child, forged)
-        XCTAssertFalse(board.contains(forged))
         folder.tile.title = "Renamed"
         try board.set(folder, at: 5, on: zero)
         XCTAssertEqual(board.slots(zero)[5]?.child, child)
@@ -113,6 +121,8 @@ final class BoardTests: XCTestCase {
         try board.move(from: 0, to: 14, on: child)
         XCTAssertEqual(board.destination(from: child, index: 14, locked: false), zero)
         try board.set(nil, at: 5, on: zero)
+        XCTAssertEqual(board.folderIDs, [child], "Only an explicit deletion removes a folder")
+        try board.deleteFolder(child)
         XCTAssertFalse(board.contains(child))
         XCTAssertEqual(try board.validated(), board)
     }

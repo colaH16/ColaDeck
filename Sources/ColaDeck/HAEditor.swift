@@ -1,66 +1,79 @@
 import DeckCore
 import SwiftUI
 
+/// Edits the Home Assistant action of one slot of the selected key: tap or long press.
+/// Inside a preset folder, the tap slot can also run a scene or script of that climate.
 @MainActor
 struct HAEditor: View {
     @ObservedObject var model: EditorModel
     @ObservedObject var home: HomeAssistant
+    let longPress: Bool
     @State private var request: Request?
 
-    /// Captured at render time, so late callbacks cannot edit another key, device or connection.
-    private struct Scope: Hashable, Sendable {
-        let page: UUID, selection: Int, server: UUID?, generation: UInt64, entityID: String?
+    init(model: EditorModel, home: HomeAssistant, longPress: Bool) {
+        self.model = model
+        self.home = home
+        self.longPress = longPress
     }
-    /// An open search sheet. `preset == nil` means the key's main entity.
+
+    private enum Slot: Hashable, Sendable {
+        case empty, other
+        case device(server: UUID, id: String)
+        case preset(server: UUID, climate: String, id: String)
+    }
+    /// Captured at render time, so late callbacks cannot edit another key, slot, device or connection.
+    private struct Scope: Hashable, Sendable {
+        let page: UUID, selection: Int, longPress: Bool, slot: Slot
+        let server: UUID?, generation: UInt64
+        let sourceServer: UUID?, sourceClimate: String?
+    }
+    private enum Target { case device, preset }
+    /// An open search sheet.
     private struct Request: Identifiable {
-        let id = UUID(), scope: Scope, preset: Int?
+        let id = UUID(), scope: Scope, target: Target
+    }
+
+    private var action: KeyAction? { longPress ? model.draft.longAction : model.draft.action }
+    private var binding: HABinding? {
+        if case .ha(let binding)? = action { binding } else { nil }
+    }
+    private var preset: ClimatePreset? {
+        if !longPress, case .preset(let preset)? = action { preset } else { nil }
+    }
+    /// The climate of the preset folder being edited.
+    private var source: HABinding? { longPress ? nil : model.layout.climateSource(model.page) }
+    private var current: HABinding? {
+        guard let binding, binding.serverID == home.serverID else { return nil }
+        return binding
+    }
+    private var slot: Slot {
+        switch action {
+        case nil: .empty
+        case .ha(let binding)?: .device(server: binding.serverID, id: binding.entityID)
+        case .preset(let preset)?:
+            .preset(server: preset.serverID, climate: preset.climateID, id: preset.item.entityID)
+        default: .other
+        }
     }
     private var scope: Scope {
-        Scope(page: model.page, selection: model.selection, server: home.serverID,
-              generation: home.generation, entityID: model.draft.ha?.entityID)
+        let source = self.source
+        return Scope(page: model.page, selection: model.selection, longPress: longPress, slot: slot,
+                     server: home.serverID, generation: home.generation,
+                     sourceServer: source?.serverID, sourceClimate: source?.entityID)
     }
-    private var current: HABinding? {
-        guard let ha = model.draft.ha, ha.serverID == home.serverID else { return nil }
-        return ha
-    }
+    /// A temporary Discord hold uses the whole press, so it cannot have a long action.
+    private var isBlocked: Bool { longPress && model.draft.discord?.action.temporary == true }
 
     var body: some View {
         let scope = self.scope
         VStack(alignment: .leading, spacing: 10) {
-            if !model.editingPresets {
-                Text("Home Assistant").font(.headline)
-                openButton(model.draft.ha == nil ? "기기 선택" : current.map { name($0.entityID) } ?? "다시 선택 필요",
-                           label: "기기", Request(scope: scope, preset: nil))
+            if isBlocked {
+                note("누르는 동안만 작동하는 Discord 키에는 길게 누르기를 지정할 수 없습니다.")
+            } else {
+                if preset != nil || (source != nil && action == nil) { presetSection(scope) }
+                if preset == nil { deviceSection(scope) }
+                if !home.ready { note("오프라인: 연결 후 기기를 선택할 수 있습니다.", .orange) }
             }
-            if model.editingPresets {
-                Text("프리셋 할당").font(.headline)
-                note("장면·스크립트는 다른 기기도 조작할 수 있습니다.", .orange)
-                ForEach(0..<6, id: \.self) { index in
-                    if index > 0 { Divider() }
-                    presetRow(scope, index)
-                }
-            } else if let ha = current {
-                stateRow(ha.entityID)
-                if haDomain(ha.entityID) == "switch" { note(haSwitchWarning, .orange) }
-                if ha.canTogglePower {
-                    Toggle("잠금 중 제어 허용", isOn: Binding(
-                        get: { model.draft.visible && current?.controlLocked == true },
-                        set: { on in edit(scope) { $0.controlLocked = on } }
-                    )).disabled(!model.draft.visible)
-                    if !model.draft.visible { note("‘잠금 중 표시’를 먼저 켜세요.") }
-                } else {
-                    note("상태만 표시합니다. 이 키를 눌러도 기기는 작동하지 않습니다.")
-                }
-                if ha.canTogglePower && haDomain(ha.entityID) == "climate" {
-                    Button { model.beginPresets() } label: {
-                        Label("길게 누르기 편집", systemImage: "square.grid.3x3")
-                    }
-                }
-            } else if model.draft.ha != nil {
-                note(home.serverID == nil ? "서버에 연결되지 않아 편집할 수 없습니다."
-                    : "이전 서버의 기기입니다. 다시 선택하세요.", .orange)
-            }
-            if !home.ready { note("오프라인: 연결 후 기기를 선택할 수 있습니다.", .orange) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .id(scope)
@@ -68,15 +81,68 @@ struct HAEditor: View {
         .sheet(item: $request) { sheet($0) }
     }
 
+    // MARK: - Sections
+
+    @ViewBuilder private func deviceSection(_ scope: Scope) -> some View {
+        Text("Home Assistant").font(.headline)
+        openButton(binding == nil ? "기기 선택" : current.map { name($0.entityID) } ?? "다시 선택 필요",
+                   label: longPress ? "길게 누르기 기기" : "기기", Request(scope: scope, target: .device))
+        if let ha = current {
+            stateRow(ha.entityID)
+            if haDomain(ha.entityID) == "switch" { note(haSwitchWarning, .orange) }
+            if ha.canTogglePower {
+                Toggle("잠금 중 제어 허용", isOn: Binding(
+                    get: { model.draft.visible && current?.controlLocked == true },
+                    set: { setDeviceLocked(scope, $0) }
+                )).disabled(!model.draft.visible)
+                if !model.draft.visible { note("‘잠금 중 표시’를 먼저 켜세요.") }
+                if !longPress && haDomain(ha.entityID) == "climate" {
+                    note("제어를 허용하면 이 키로 여는 같은 에어컨의 프리셋 폴더도 잠금 중에 열 수 있습니다.")
+                }
+            } else {
+                note("상태만 표시합니다. 이 키를 눌러도 기기는 작동하지 않습니다.")
+            }
+        } else if binding != nil {
+            note(home.serverID == nil ? "서버에 연결되지 않아 편집할 수 없습니다."
+                : "이전 서버의 기기입니다. 다시 선택하세요.", .orange)
+        }
+    }
+
+    @ViewBuilder private func presetSection(_ scope: Scope) -> some View {
+        Text("에어컨 프리셋").font(.headline)
+        openButton(preset.map { presetName($0) } ?? "장면·스크립트 선택",
+                   label: "프리셋", Request(scope: scope, target: .preset))
+        note("장면·스크립트는 다른 기기도 조작할 수 있습니다.", .orange)
+        if let source, source.serverID != home.serverID {
+            note(home.serverID == nil ? "서버에 연결되지 않아 프리셋을 선택할 수 없습니다."
+                : "다른 서버의 에어컨 폴더입니다. 원래 서버에 연결해야 프리셋을 선택할 수 있습니다.", .orange)
+        }
+        if let preset {
+            if belongs(preset) {
+                if preset.serverID == home.serverID { stateRow(preset.item.entityID) }
+                Toggle("잠금 중 제어 허용", isOn: Binding(
+                    get: { model.draft.visible && self.preset?.item.controlLocked == true },
+                    set: { setPresetLocked(scope, $0) }
+                )).disabled(!model.draft.visible)
+                note(model.draft.visible
+                    ? "잠금 중에는 제어를 허용한 같은 에어컨 키로만 이 폴더를 열 수 있습니다."
+                    : "‘잠금 중 표시’를 먼저 켜세요.")
+            } else {
+                note("이 폴더의 에어컨과 맞지 않는 프리셋입니다. 다시 선택하거나 할당을 해제하세요.", .red)
+            }
+        }
+    }
+
     private func sheet(_ request: Request) -> some View {
-        let selected = request.preset.map { preset($0)?.entityID } ?? model.draft.ha?.entityID
+        let isPreset = request.target == .preset
         return HAEntityPicker(
             home: home,
-            title: request.preset.map { "프리셋 \($0 + 1) 선택" } ?? "기기 선택",
-            presetsOnly: request.preset != nil,
-            selectedID: selected,
+            title: isPreset ? "프리셋 선택" : longPress ? "길게 누르기 기기 선택" : "기기 선택",
+            filter: isPreset ? .presets : longPress ? .controllable : .all,
+            selectedID: isPreset ? preset.flatMap { belongs($0) ? $0.item.entityID : nil } : current?.entityID,
+            canClear: isPreset ? preset != nil : binding != nil,
             onPick: { id in
-                let accepted = request.preset.map { selectPreset(request.scope, $0, id) } ?? select(request.scope, id)
+                let accepted = isPreset ? selectPreset(request.scope, id) : select(request.scope, id)
                 if accepted { self.request = nil }
                 return accepted
             },
@@ -96,32 +162,6 @@ struct HAEditor: View {
             }
         }.accessibilityLabel(label).accessibilityValue(title)
     }
-
-    @ViewBuilder private func presetRow(_ scope: Scope, _ index: Int) -> some View {
-        let preset = preset(index)
-        VStack(alignment: .leading, spacing: 5) {
-            openButton("\(index + 1). " + (preset.map { name($0.entityID) } ?? "비어 있음"),
-                       label: "프리셋 \(index + 1)", Request(scope: scope, preset: index))
-            if let preset {
-                let id = preset.entityID
-                stateRow(id)
-                TextField("이름 (최대 16자)", text: Binding(
-                    get: { self.preset(index)?.title ?? "" },
-                    set: { text in editPreset(scope, index, id) { $0.title = String(text.prefix(16)) } }
-                )).textFieldStyle(.roundedBorder)
-                if isBlank(preset.title) { note("이름을 입력하세요.", .red) }
-                Toggle("잠금 중 표시", isOn: Binding(
-                    get: { model.draft.visible && self.preset(index)?.visible == true },
-                    set: { on in editPreset(scope, index, id) { $0.visible = on } }
-                )).disabled(!model.draft.visible)
-                Toggle("잠금 중 제어 허용", isOn: Binding(
-                    get: { canControl(index) && self.preset(index)?.controlLocked == true },
-                    set: { on in editPreset(scope, index, id) { $0.controlLocked = on } }
-                )).disabled(!canControl(index))
-            }
-        }
-    }
-
     private func stateRow(_ id: String) -> some View {
         let (text, color) = status(id)
         return Label(text, systemImage: "circle.fill").font(.caption.weight(.medium)).foregroundStyle(color)
@@ -135,7 +175,7 @@ struct HAEditor: View {
         guard let item = home.entity(id) else { return ("기기를 찾을 수 없음", .red) }
         switch (haDomain(id), item.state) {
         case (_, "unavailable"): return ("기기 오프라인", .orange)
-        case ("scene", _) where id != current?.entityID: return ("실행 가능", .secondary)
+        case ("scene", _) where preset != nil: return ("실행 가능", .secondary)
         case (_, "unknown"): return ("상태 알 수 없음", .orange)
         case ("script", "on"): return ("실행 중", .green)
         case ("script", "off"): return ("대기 중", .secondary)
@@ -146,85 +186,146 @@ struct HAEditor: View {
         }
     }
 
+    // MARK: - Names
+
     private func name(_ id: String) -> String { home.entity(id)?.name ?? "찾을 수 없는 항목" }
+    /// Entity IDs from another server must not be looked up in this one.
+    private func presetName(_ preset: ClimatePreset) -> String {
+        home.ready && preset.serverID == home.serverID ? name(preset.item.entityID) : preset.item.title
+    }
     private func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private func autoName(_ item: HAEntity) -> String {
         let title = String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty ? "이름 없음" : title
     }
-    private func preset(_ index: Int) -> HAPreset? {
-        guard let list = model.draft.ha?.presets, list.indices.contains(index) else { return nil }
-        return list[index]
+    /// Whether the title was never typed: blank, or still the name of the item being replaced.
+    private func isAutomatic(_ title: String, replacing id: String?) -> Bool {
+        if isBlank(title) { return true }
+        guard let id, let item = home.entity(id) else { return false }
+        return autoName(item) == title
     }
-    private func canControl(_ index: Int) -> Bool {
-        model.draft.visible && current?.controlLocked == true && preset(index)?.visible == true
+
+    // MARK: - Edits
+
+    /// Whether late input for `scope` may still change the slot.
+    private func accepts(_ scope: Scope) -> Bool {
+        scope == self.scope && !model.readOnly && model.draft.kind == .regular && !isBlocked
+    }
+    private func belongs(_ preset: ClimatePreset) -> Bool {
+        guard let source else { return false }
+        return preset.serverID == source.serverID && preset.climateID == source.entityID
     }
 
     /// Returns false when the choice is stale, offline or rejected by DeckCore validation.
     private func select(_ scope: Scope, _ id: String) -> Bool {
-        guard scope == self.scope, home.ready, let server = home.serverID,
-              let item = home.entity(id) else { return false }
+        guard accepts(scope), home.ready, let server = home.serverID, let item = home.entity(id),
+              !longPress || item.canTogglePower else { return false }
         if current?.entityID == id { return true }
         let next = HABinding(serverID: server, entityID: id)
         guard (try? next.validate(visible: false)) != nil else { return false }
         var draft = model.draft
-        draft.visible = false
-        draft.symbol = haSymbol(id)
-        draft.ha = normalized(next, visible: false)
-        if isBlank(draft.title) { draft.title = autoName(item) }
+        if longPress {
+            // Title, icon and visibility belong to the whole key, so an existing tap action keeps them.
+            if draft.action == nil {
+                if isAutomatic(draft.title, replacing: current?.entityID) { draft.title = autoName(item) }
+                draft.symbol = haSymbol(id)
+            } else if isBlank(draft.title) {
+                draft.title = autoName(item)
+            }
+            draft.bind(.ha(next), longPress: true)
+        } else {
+            if isAutomatic(draft.title, replacing: current?.entityID) { draft.title = autoName(item) }
+            draft.symbol = haSymbol(id)
+            dropClimateLink(from: &draft, old: binding, next: next)
+            hide(&draft)
+            draft.action = .ha(next)
+        }
         model.draft = draft
         return true
     }
-    private func selectPreset(_ scope: Scope, _ index: Int, _ id: String) -> Bool {
-        guard scope == self.scope, home.ready, let ha = current, haDomain(ha.entityID) == "climate",
-              ha.presets.indices.contains(index), let item = home.entity(id), item.canRunAsPreset else { return false }
-        if preset(index)?.entityID == id { return true }
-        let next = HAPreset(entityID: id, title: autoName(item))
-        var probe = HABinding(serverID: ha.serverID, entityID: ha.entityID)
-        probe.presets[index] = next
-        guard (try? probe.validate(visible: false)) != nil else { return false }
-        edit(scope) { $0.presets[index] = next }
+    private func selectPreset(_ scope: Scope, _ id: String) -> Bool {
+        guard accepts(scope), home.ready, let source, source.serverID == home.serverID,
+              let item = home.entity(id), item.canRunAsPreset else { return false }
+        let old = preset
+        if let old, belongs(old), old.item.entityID == id { return true }
+        var draft = model.draft
+        let oldID = old.flatMap { $0.serverID == home.serverID ? $0.item.entityID : nil }
+        if isAutomatic(draft.title, replacing: oldID) { draft.title = autoName(item) }
+        draft.symbol = haSymbol(id)
+        hide(&draft)
+        draft.action = .preset(ClimatePreset(
+            serverID: source.serverID, climateID: source.entityID,
+            item: HAPreset(entityID: id, title: draft.trimmedTitle)))
+        model.draft = draft
         return true
     }
     private func clear(_ request: Request) {
-        guard request.scope == self.scope else { return }
-        if let index = request.preset {
-            edit(request.scope) { if $0.presets.indices.contains(index) { $0.presets[index] = nil } }
-        } else {
-            model.draft.ha = nil
+        guard accepts(request.scope), request.target == .preset ? preset != nil : binding != nil else { return }
+        var draft = model.draft
+        draft.bind(nil, longPress: longPress)
+        model.draft = draft
+    }
+    private func setDeviceLocked(_ scope: Scope, _ on: Bool) {
+        guard accepts(scope), var ha = current else { return }
+        ha.controlLocked = on && model.draft.visible && ha.canTogglePower
+        guard ha != binding else { return }
+        if longPress { model.draft.longAction = .ha(ha) } else { model.draft.action = .ha(ha) }
+    }
+    private func setPresetLocked(_ scope: Scope, _ on: Bool) {
+        guard accepts(scope), var next = preset, belongs(next) else { return }
+        var draft = model.draft
+        next.item.title = draft.trimmedTitle
+        next.item.visible = draft.visible
+        next.item.controlLocked = on && draft.visible
+        guard next != preset else { return }
+        draft.action = .preset(next)
+        model.draft = draft
+    }
+
+    /// Hides the key while locked, and drops the locked permissions of the long action that need it visible.
+    private func hide(_ draft: inout TileDraft) {
+        draft.visible = false
+        switch draft.longAction {
+        case .ha(var binding)?:
+            binding.controlLocked = false
+            draft.longAction = .ha(binding)
+        case .discord(var binding)?:
+            binding.muteWhileLocked = false
+            draft.longAction = .discord(binding)
+        default:
+            break
         }
     }
-    private func editPreset(_ scope: Scope, _ index: Int, _ id: String, _ change: (inout HAPreset) -> Void) {
-        edit(scope) {
-            guard $0.presets.indices.contains(index), var item = $0.presets[index], item.entityID == id else { return }
-            change(&item)
-            $0.presets[index] = item
+    /// Unlinks a preset folder that belongs to the replaced climate, or to a climate other than the
+    /// new one. Any other long action is left alone. The folder itself is kept.
+    private func dropClimateLink(from draft: inout TileDraft, old: HABinding?, next: HABinding) {
+        guard case .folder(let id)? = draft.longAction, let source = model.layout.climateSource(id) else { return }
+        func isSource(_ binding: HABinding) -> Bool {
+            binding.serverID == source.serverID && binding.entityID == source.entityID
         }
-    }
-    private func edit(_ scope: Scope, _ change: (inout HABinding) -> Void) {
-        guard scope == self.scope, var ha = model.draft.ha else { return }
-        change(&ha)
-        ha = normalized(ha, visible: model.draft.visible)
-        if ha != model.draft.ha { model.draft.ha = ha }
-    }
-    private func normalized(_ binding: HABinding, visible: Bool) -> HABinding {
-        var ha = binding
-        ha.controlLocked = ha.controlLocked && visible && ha.canTogglePower
-        for index in ha.presets.indices {
-            guard var item = ha.presets[index] else { continue }
-            item.visible = item.visible && visible
-            item.controlLocked = item.controlLocked && item.visible && ha.controlLocked
-            ha.presets[index] = item
-        }
-        return ha
+        guard !isSource(next) else { return }
+        if haDomain(next.entityID) == "climate" || old.map({ isSource($0) }) == true { draft.longAction = nil }
     }
 }
 
 /// Caches matching IDs only; visible rows read live values through the O(1) lookup.
 @MainActor
 private struct HAEntityPicker: View {
+    enum Filter {
+        case all, controllable, presets
+
+        func allows(_ item: HAEntity) -> Bool {
+            switch self {
+            case .all: true
+            case .controllable: item.canTogglePower
+            case .presets: item.canRunAsPreset
+            }
+        }
+    }
+
     @ObservedObject var home: HomeAssistant
-    let title: String, presetsOnly: Bool, selectedID: String?
+    let title: String, filter: Filter, selectedID: String?, canClear: Bool
     let onPick: (String) -> Bool
     let onClear: () -> Void
     let onClose: () -> Void
@@ -246,7 +347,7 @@ private struct HAEntityPicker: View {
             HStack {
                 Text(title).font(.title2.bold())
                 Spacer()
-                Button("할당 해제", role: .destructive, action: onClear).disabled(selectedID == nil)
+                Button("할당 해제", role: .destructive, action: onClear).disabled(!canClear)
                 Button("닫기", action: onClose).keyboardShortcut(.cancelAction)
             }
             TextField("이름, ID로 검색", text: $query)
@@ -254,7 +355,7 @@ private struct HAEntityPicker: View {
                 .onSubmit(submit)
                 .onKeyPress(.downArrow) { move(1) }
                 .onKeyPress(.upArrow) { move(-1) }
-            Text(presetsOnly ? "장면·스크립트는 다른 기기도 조작할 수 있습니다." : haSwitchWarning)
+            Text(filter == .presets ? "장면·스크립트는 다른 기기도 조작할 수 있습니다." : haSwitchWarning)
                 .font(.caption).foregroundStyle(.orange)
             if failed { Text("이 항목은 선택할 수 없습니다. 연결 상태를 확인하세요.").font(.caption).foregroundStyle(.red) }
             list.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -287,7 +388,7 @@ private struct HAEntityPicker: View {
     }
     private func row(_ id: String) -> some View {
         let item = home.entity(id)
-        let active = presetsOnly ? item?.canRunAsPreset == true : item?.canTogglePower == true
+        let active = filter == .presets ? item?.canRunAsPreset == true : item?.canTogglePower == true
         return Button { choose(id) } label: {
             HStack(spacing: 12) {
                 Image(systemName: haSymbol(id)).frame(width: 24)
@@ -298,7 +399,7 @@ private struct HAEntityPicker: View {
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(item?.displayState ?? "—").lineLimit(1)
-                    Text("\(haDomainName(id)) · \(active ? (presetsOnly ? "실행 가능" : "제어 가능") : "상태 전용")")
+                    Text("\(haDomainName(id)) · \(active ? (filter == .presets ? "실행 가능" : "제어 가능") : "상태 전용")")
                         .font(.caption).foregroundStyle(active ? Color.green : Color.secondary)
                 }
                 Image(systemName: "checkmark").opacity(id == selectedID ? 1 : 0).accessibilityHidden(true)
@@ -311,7 +412,7 @@ private struct HAEntityPicker: View {
     private func refresh() {
         let term = self.term, changed = applied != term
         results = home.ready ? home.entities.compactMap { item in
-            guard !presetsOnly || item.canRunAsPreset, term.isEmpty || item.matches(term) else { return nil }
+            guard filter.allows(item), term.isEmpty || item.matches(term) else { return nil }
             return item.id
         } : []
         if changed || highlight.map({ !results.contains($0) }) == true {

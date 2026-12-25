@@ -4,9 +4,39 @@ import DeckCore
 
 /// Navigation on the physical device is independent from the editor selection.
 struct DeviceScreen {
+    /// The key and gesture that opened the next panel. Folders are shared, so the way back
+    /// and the locked permission both depend on the key that was actually used.
+    struct Step: Equatable {
+        let page: UUID
+        let index: Int
+        let longPress: Bool
+    }
+
+    private enum Route {
+        case folder, back, page
+
+        init?(_ entry: Entry, longPress: Bool) {
+            switch entry.kind {
+            case .folder where !longPress: self = .folder
+            case .back where !longPress: self = .back
+            case .next where !longPress, .previous where !longPress: self = .page
+            case .regular:
+                switch longPress ? entry.longAction : entry.action {
+                case .folder?: self = .folder
+                case .previousPage?, .nextPage?: self = .page
+                default: return nil
+                }
+            default: return nil
+            }
+        }
+    }
+
     private(set) var session: ConsoleSession = .unknown
     private(set) var page: UUID?
+    /// From the root page to the panel before `page`. Empty on a root page.
+    private(set) var path: [Step] = []
     private(set) var entries: [Entry?] = Array(repeating: nil, count: 15)
+    private var locked: Bool { session == .locked }
 
     mutating func transition(to state: ConsoleSession, board: Board) {
         session = state
@@ -14,21 +44,62 @@ struct DeviceScreen {
         refresh(board)
     }
 
+    /// Returns to the start page unless every step to the current panel is still allowed.
     mutating func refresh(_ board: Board) {
         guard session != .unknown else {
             entries = Array(repeating: nil, count: 15)
             page = nil
+            path = []
             return
         }
-        let locked = session == .locked
-        let start = locked ? board.lockedStart : board.normalStart
-        var current = page ?? start
-        if !board.contains(current) || (locked && !board.pages.contains(current)
-            && board.slots(current, locked: true).allSatisfy({ $0 == nil })) {
-            current = start
+        let current: UUID
+        if let page, isRouteValid(to: page, board: board) {
+            current = page
+        } else {
+            current = locked ? board.lockedStart : board.normalStart
+            path = []
         }
         page = current
         entries = board.slots(current, locked: locked)
+    }
+
+    private func isRouteValid(to page: UUID, board: Board) -> Bool {
+        let panels = path.map(\.page) + [page]
+        guard board.pages.contains(panels[0]) else { return false }
+        return path.indices.allSatisfy { index in
+            let step = path[index]
+            return board.canEnter(from: step.page, index: step.index, longPress: step.longPress, locked: locked)
+                && board.destination(from: step.page, index: step.index, locked: locked, longPress: step.longPress,
+                                     path: Array(panels[..<index])) == panels[index + 1]
+        }
+    }
+
+    /// Whether the key opens a folder that this session may not enter.
+    func isFolderBlocked(_ index: Int, board: Board) -> Bool {
+        guard let page, entries.indices.contains(index), let entry = entries[index] else { return false }
+        let longPress = entry.action == nil && entry.longAction != nil
+        guard Route(entry, longPress: longPress) == .folder else { return false }
+        return !board.canEnter(from: page, index: index, longPress: longPress, locked: locked)
+    }
+
+    /// The climate and preset as one binding, or nil if the route taken does not permit it.
+    /// While locked, the permission comes from the climate key that opened this folder.
+    func presetBinding(at index: Int, board: Board) -> (binding: HABinding, visible: Bool)? {
+        guard session != .unknown, let page, isRouteValid(to: page, board: board),
+              entries.indices.contains(index), case .preset(let preset)? = entries[index]?.action,
+              var climate = board.climateSource(page),
+              climate.serverID == preset.serverID, climate.entityID == preset.climateID else { return nil }
+        var visible = true
+        if locked {
+            guard let step = path.last, let origin = board.slots(step.page, locked: true)[step.index],
+                  let parent = origin.ha, parent.serverID == climate.serverID,
+                  parent.entityID == climate.entityID else { return nil }
+            climate.controlLocked = parent.controlLocked
+            visible = origin.visible
+        }
+        climate.presets[0] = preset.item
+        guard climate.target(preset: 0, locked: locked, visible: visible) != nil else { return nil }
+        return (climate, visible)
     }
 
     // Only presentation changes on non-executable keys can reuse the input revision.
@@ -36,11 +107,30 @@ struct DeviceScreen {
         !indices.isEmpty && indices.allSatisfy { entries.indices.contains($0) && entries[$0]?.ha?.canTogglePower == false }
     }
 
-    mutating func press(_ keys: Set<Int>, board: Board) -> Bool {
-        guard session != .unknown, keys.count == 1, let index = keys.first,
-              let page, let dest = board.destination(from: page, index: index, locked: session == .locked)
-        else { return false }
-        self.page = dest
+    /// Moves on key-down. Keys with a long press wait for `open` instead.
+    /// `physical` is the full key snapshot. Any other key still down makes the press a chord.
+    /// A one-report swap from another key still counts, so a lost release cannot block it.
+    mutating func press(_ keys: Set<Int>, physical: Set<Int>? = nil, board: Board) -> Bool {
+        guard keys.count == 1, physical ?? keys == keys,
+              let index = keys.first, entries.indices.contains(index),
+              entries[index]?.longAction == nil else { return false }
+        return open(index, longPress: false, board: board)
+    }
+
+    mutating func open(_ index: Int, longPress: Bool, board: Board) -> Bool {
+        guard session != .unknown, let page, isRouteValid(to: page, board: board),
+              entries.indices.contains(index), let entry = entries[index],
+              let route = Route(entry, longPress: longPress),
+              let target = board.destination(from: page, index: index, locked: locked, longPress: longPress,
+                                             path: path.map(\.page)) else { return false }
+        switch route {
+        case .folder: path.append(Step(page: page, index: index, longPress: longPress))
+        case .back:
+            guard target == path.last?.page else { return false }
+            path.removeLast()
+        case .page: path = []
+        }
+        self.page = target
         refresh(board)
         return true
     }
@@ -94,7 +184,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             }
         }
         obs.onFeedback = { [weak self] value in
-            guard let self, self.keys.folder == nil else { return }
+            // A held custom key owns the hint around it.
+            guard let self, self.keys.press == nil else { return }
             self.showFeedback(value)
         }
         obs.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
@@ -228,12 +319,14 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         status = "MK.2 연결 중…"
         isConnected = true
         board = editor.layout
+        obs.use(.integratedOBS(common: board.usesCommonTiming))
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
             guard let self else { return }
             self.obs.cancelInput()
             self.discord.cancelInput()
             self.keys = HAKeys()
             self.board = layout
+            self.obs.use(.integratedOBS(common: layout.usesCommonTiming))
             self.screen.refresh(layout)
             self.render()
         }
@@ -269,90 +362,133 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             guard id == generation, version == revision else { return }
             pressed = held
             guard HIDReport.now - time < 0.5 else {
-                keys.cancelHold()
+                let interrupted = keys.press != nil
+                keys.cancel()
                 launcher.cancel()
                 obs.cancelInput()
                 discord.cancelInput()
+                if interrupted { follow(.interrupted, time: time) }
                 return
             }
-            if keys.folder == nil && keys.hold == nil {
+            let timed = keys.press != nil
+            var outputs = OBSKeys.Targets()
+            if !timed {
+                // Nothing may start until a key with a long press has been decided.
                 if !discord.hasPress, !obs.hasPress, down.count == 1, physical == held, down == held, let index = down.first,
-                   screen.entries.indices.contains(index), let entry = screen.entries[index],
+                   screen.entries.indices.contains(index), let entry = screen.entries[index], entry.longAction == nil,
                    launcher.consume(entry, screen: screen.session) { return }
                 if !discord.hasPress {
                     obs.input(down: down, held: physical, entries: screen.entries, screen: screen.session,
                               time: time, wasClear: wasClear)
                 }
                 discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time)
-            }
-            if keys.folder == nil && keys.hold == nil && screen.press(down, board: board) {
-                render()
-                return
-            }
-            let originalKey = keys.hold?.key
-            let action = keys.input(down: down, held: held, entries: screen.entries,
-                                    locked: screen.session == .locked, generation: home.generation, now: time)
-            perform(action, origin: originalKey)
-            if let hold = keys.hold, !down.isEmpty {
-                holdTimer?.cancel()
-                holdTimer = Task { [weak self] in
-                    let remaining = max(0, HAKeys.threshold - (HIDReport.now - hold.started))
-                    try? await Task.sleep(for: .seconds(remaining))
-                    guard !Task.isCancelled, let self, self.generation == id, self.revision == version,
-                          self.pressed.contains(hold.key), !self.stopping else { return }
-                    let action = self.keys.elapsed(now: HIDReport.now,
-                                                   generation: self.home.generation)
-                    self.perform(action, origin: hold.key)
+                if screen.press(down, physical: physical, board: board) {
+                    render()
+                    return
                 }
+                outputs = obs.targets(at: time)
             }
+            let outcome = keys.input(down: down, held: held, physical: physical, entries: screen.entries,
+                                     commonTiming: board.usesCommonTiming, generation: home.generation,
+                                     outputs: outputs, now: time)
+            follow(outcome, time: time)
+            if !timed, let press = keys.press { startTimer(press, generation: id, revision: version) }
         case .ended: break
         }
     }
 
-    private func perform(_ action: HAKeys.Action, origin: Int?) {
-        guard !stopping, editor.diagnostic == nil else { return }
-        switch action {
-        case .none: return
-        case .changed:
-            render()
-            if let origin, keys.folder != nil {
-                showFeedback(NeighborFeedback(key: origin, phase: .folderOpened))
+    private func startTimer(_ press: HAKeys.Press, generation id: UInt64, revision version: UInt64) {
+        holdTimer?.cancel()
+        holdTimer = Task { [weak self] in
+            for delay in [press.timing.long, press.timing.cancel] where delay.isFinite {
+                do { try await Task.sleep(for: .seconds(max(0, press.started + delay - HIDReport.now))) }
+                catch { return }
+                guard !Task.isCancelled, let self, self.generation == id, self.revision == version,
+                      self.keys.press == press, !self.stopping else { return }
+                let now = HIDReport.now
+                self.follow(self.keys.elapsed(now: now), time: now)
             }
-        case .power(let parent):
-            home.invoke(parent.binding, visible: parent.visible, preset: nil, session: screen.session)
-        case .preset(let parent, let slot):
-            home.invoke(parent.binding, visible: parent.visible, preset: slot, session: screen.session)
+        }
+    }
+
+    private func follow(_ outcome: HAKeys.Outcome, time: TimeInterval) {
+        switch outcome {
+        case .none: return
+        case .armed(let key): showFeedback(NeighborFeedback(key: key, phase: .warning))
+        case .cancelled(let key): showFeedback(NeighborFeedback(key: key, phase: .cancelled))
+        case .interrupted: showFeedback(nil)
+        case .run(let press, let longPress):
+            if press.entry.longAction != nil { showFeedback(nil) }
+            perform(press, longPress: longPress, time: time)
+        }
+        // Paint a frame that was put off to keep the key-up of this press.
+        if keys.press == nil && deferredRevision { render(onlyIfChanged: true) }
+    }
+
+    /// Carries out only the chosen action. The other one never launches or changes anything.
+    private func perform(_ press: HAKeys.Press, longPress: Bool, time: TimeInterval) {
+        guard !stopping, editor.diagnostic == nil, let action = press.action(longPress: longPress) else { return }
+        switch action {
+        case .folder, .previousPage, .nextPage:
+            guard screen.open(press.key, longPress: longPress, board: board) else { return }
+            render()
+            if case .folder = action {
+                showFeedback(NeighborFeedback(key: press.key, phase: .folderOpened))
+            }
+        case .ha(let binding):
+            guard press.generation == home.generation else { return }
+            home.invoke(binding, visible: press.entry.visible, preset: nil, session: screen.session)
+        case .preset:
+            guard press.generation == home.generation,
+                  let route = screen.presetBinding(at: press.key, board: board) else { return }
+            home.invoke(route.binding, visible: route.visible, preset: 0, session: screen.session)
+        case .obs(let output):
+            if let target = press.outputs[output] {
+                obs.runShort(output, expecting: target)
+            } else {
+                _ = launcher.consume(action, screen: screen.session)
+            }
+        case .discord(let binding):
+            guard !launcher.consume(action, screen: screen.session) else { return }
+            discord.run(binding, key: press.key, visible: press.entry.visible, screen: screen.session,
+                        pressed: press.started, time: time)
         }
     }
 
     private func displayTiles() -> [Face?] {
-        let locked = screen.session == .locked
-        if let folder = keys.folder {
-            var tiles = folder.tiles(locked: locked)
-            for (slot, position) in folder.binding.presetCells.enumerated() {
-                guard let item = folder.binding.presets[slot], let tile = tiles[position] else { continue }
-                let text = home.label(item.entityID, server: folder.binding.serverID, preset: true)
-                if !text.isEmpty { tiles[position]?.title = text + " " + tile.title }
-            }
-            return tiles.map { $0.map { Face(tile: $0) } }
+        screen.entries.enumerated().map { index, entry in
+            entry.map { face($0, at: index) }
         }
-        return screen.entries.map { entry in
-            guard let entry else { return nil }
-            var tile = entry.tile
-            if let action = entry.obs {
-                let face = obs.face(tile, action: action, locked: locked)
-                return Face(tile: face.0, state: face.1)
+    }
+
+    /// Shows the state of the tap action, or of the long one on a key without a tap.
+    private func face(_ entry: Entry, at index: Int) -> Face {
+        let locked = screen.session == .locked
+        var tile = entry.tile
+        switch entry.action ?? entry.longAction {
+        case .obs(let action)?:
+            let face = obs.face(tile, action: action, locked: locked)
+            return Face(tile: face.0, state: face.1)
+        case .discord(let binding)?:
+            let face = discord.face(tile, binding: binding, locked: locked)
+            return Face(tile: face.0, state: face.1)
+        case .ha(let binding)?:
+            let state = home.label(binding.entityID, server: binding.serverID)
+            if binding.canTogglePower {
+                tile.colorIndex = state == "켜짐" ? 1 : state == "꺼짐" ? 0 : 3
             }
-            if let binding = entry.discord {
-                let face = discord.face(tile, binding: binding, locked: locked)
-                return Face(tile: face.0, state: face.1)
+            return Face(tile: tile, state: String(state.prefix(48)))
+        case .preset(let preset)?:
+            if screen.presetBinding(at: index, board: board) == nil {
+                tile.symbol = "lock.fill"
+                tile.colorIndex = 0
             }
-            if let binding = entry.ha {
-                let state = home.label(binding.entityID, server: binding.serverID)
-                if binding.canTogglePower {
-                    tile.colorIndex = state == "켜짐" ? 1 : state == "꺼짐" ? 0 : 3
-                }
-                return Face(tile: tile, state: String(state.prefix(48)))
+            let state = home.label(preset.item.entityID, server: preset.serverID, preset: true)
+            return Face(tile: tile, state: state.isEmpty ? nil : state)
+        case .folder?, .previousPage?, .nextPage?, nil:
+            if screen.isFolderBlocked(index, board: board) {
+                tile.symbol = "lock.fill"
+                tile.colorIndex = 0
             }
             return Face(tile: tile)
         }
@@ -362,12 +498,12 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         guard worker != nil, generation != 0, !stopping, editor.diagnostic == nil else { return }
         if !onlyIfChanged { clearFeedback(); baseFrame = nil }
         let tiles = displayTiles()
-        let holding = discord.hasPress || obs.hasPress || keys.hold != nil
+        let holding = discord.hasPress || obs.hasPress || keys.press != nil
         let flush = deferredRevision && !holding
         if onlyIfChanged && !flush && tiles == visibleTiles { return }
         // Avoid dropping a physical release while a temporary action owns the key.
         // Once released, require a fully painted frame before accepting another down.
-        let samePage = onlyIfChanged && keys.folder == nil && visibleTiles.count == tiles.count
+        let samePage = onlyIfChanged && visibleTiles.count == tiles.count
         let presentationOnly = samePage && !flush &&
             (holding || screen.readOnlyChanges(tiles.indices.filter { tiles[$0] != visibleTiles[$0] }))
         deferredRevision = presentationOnly && holding
@@ -375,7 +511,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         if !presentationOnly {
             if !onlyIfChanged { launcher.cancel(); obs.resetFrame() }
             discord.cancelInput()
-            keys.cancelHold()
+            keys.cancel()
             holdTimer?.cancel()
             pressed = []
             revision &+= 1
@@ -400,10 +536,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             status = "세션 미확인 · 화면 차단"
             return
         }
-        let name = board.pages.firstIndex(of: page).map { "페이지 \($0 + 1)" } ?? "폴더"
+        let name = board.pages.firstIndex(of: page).map { "페이지 \($0 + 1)" } ?? board.folderName(page) ?? "폴더"
         let mode = screen.session == .locked ? "잠금" : "일반"
         status = "MK.2 · \(mode) · \(name)"
-        if self.keys.folder != nil { status += " · 프리셋" }
         if zip(keys, tiles).contains(where: { $0.0 == nil && $0.1 != nil }) {
             status += " · 이미지 오류"
         }

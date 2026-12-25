@@ -49,6 +49,39 @@ enum BoardFixtures {
     null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}]}}
     """#
 
+    /// One page with a moved, partly empty preset folder and an ordinary folder. The latter
+    /// holds a climate key that still uses the default preset positions.
+    static let v4 = #"""
+    {"version":4,"board":{
+    "pages":["00000000-0000-0000-0000-000000000000"],
+    "normalStart":"00000000-0000-0000-0000-000000000000",
+    "lockedStart":"00000000-0000-0000-0000-000000000000",
+    "panels":[
+    {"id":"00000000-0000-0000-0000-000000000000","slots":[
+    {"tile":{"title":"에어컨","symbol":"fan.fill","colorIndex":3},"kind":"regular","visible":true,
+    "action":{"ha":{"_0":{"serverID":"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA","entityID":"climate.example","controlLocked":true,
+    "presets":[{"entityID":"scene.example","title":"냉방","visible":true,"controlLocked":true},null,
+    {"entityID":"script.example","title":"제습","visible":true,"controlLocked":false},null,null,null],
+    "presetPositions":[14,2,9,6,7,8]}}}},
+    null,null,
+    {"tile":{"title":"침실","symbol":"folder.fill","colorIndex":2},"kind":"folder","visible":true,
+    "child":"22222222-2222-2222-2222-222222222222"},
+    null,null,null,
+    {"tile":{"title":"버퍼","symbol":"memories","colorIndex":1},"kind":"regular","visible":true,
+    "action":{"obs":{"_0":"buffer"}}},
+    null,null,null,null,null,null,null]},
+    {"id":"22222222-2222-2222-2222-222222222222","slots":[
+    {"tile":{"title":"뒤로","symbol":"chevron.left","colorIndex":0},"kind":"back","visible":true},
+    null,null,null,
+    {"tile":{"title":"조명","symbol":"lightbulb.fill","colorIndex":5},"kind":"regular","visible":true,
+    "action":{"ha":{"_0":{"serverID":"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA","entityID":"light.bedroom","controlLocked":true,
+    "presets":[null,null,null,null,null,null]}}}},
+    {"tile":{"title":"침실 에어컨","symbol":"fan.fill","colorIndex":3},"kind":"regular","visible":false,
+    "action":{"ha":{"_0":{"serverID":"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA","entityID":"climate.bedroom","controlLocked":false,
+    "presets":[null,null,null,null,null,{"entityID":"scene.sleep","title":"취침","visible":false,"controlLocked":false}]}}}},
+    null,null,null,null,null,null,null,null,null]}]}}
+    """#
+
     /// The v2 board plus the three OBS actions that required v3, in slots 7 to 9.
     static let v3 = #"""
     {"version":3,"board":{

@@ -25,16 +25,27 @@ struct HAPresetPositionTests {
         return try JSONDecoder().decode(HABinding.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
-    private func press(_ key: Int, in binding: HABinding, locked: Bool) throws -> HAKeys.Action {
-        var entry = Entry(tile: Tile(title: "Test Room", symbol: "snowflake", colorIndex: 1), visible: true)
-        entry.ha = binding
+    /// Builds a preset folder from the binding and returns its keys, reached by the climate key's long press.
+    private func folderSlots(_ binding: HABinding, locked: Bool) throws -> [Entry?] {
+        let entry = Entry(tile: Tile(title: "Test Room", symbol: "snowflake", colorIndex: 1), visible: true)
+        var board = Board(first: [])
+        try board.setClimateKey(entry, binding: binding, at: 0, on: board.normalStart)
+        let folder = try #require(board.destination(from: board.normalStart, index: 0, locked: locked, longPress: true))
+        #expect(board.climateSource(folder)?.entityID == binding.entityID)
+        return board.slots(folder, locked: locked)
+    }
+
+    private func preset(_ entry: Entry?) -> HAPreset? {
+        entry.flatMap { TileDraft(entry: $0).preset?.item }
+    }
+
+    /// The preset that pressing a key asks for. Permissions are checked separately.
+    private func press(_ key: Int, in slots: [Entry?]) -> HAPreset? {
         var keys = HAKeys()
-        let began = keys.input(down: [0], held: [0], entries: [entry], locked: locked, generation: 1, now: 1)
-        #expect(began == .none)
-        let opened = keys.elapsed(now: 2, generation: 1)
-        #expect(opened == .changed)
-        _ = try #require(keys.folder)
-        return keys.input(down: [key], held: [key], entries: [entry], locked: locked, generation: 1, now: 3)
+        let outcome = keys.input(down: [key], held: [key], physical: [key], entries: slots, commonTiming: true,
+                                 generation: 1, outputs: OBSKeys.Targets(), now: 1)
+        guard case .run(let press, longPress: false) = outcome else { return nil }
+        return preset(press.entry)
     }
 
     @Test func oldJSONWithoutPositionsUsesDefaults() throws {
@@ -111,13 +122,13 @@ struct HAPresetPositionTests {
         var binding = makeBinding()
         let moved = binding.movePreset(from: 1, to: 14)
         #expect(moved)
-        let folder = HAKeys.Folder(binding: binding, visible: true)
-        let tiles = folder.tiles(locked: locked)
-        #expect(tiles[14]?.title == "Alpha")
-        #expect(tiles[14]?.symbol == "sparkles")
-        #expect(tiles[1] == nil)
-        #expect(try press(14, in: binding, locked: locked) == .preset(folder, 0))
-        #expect(try press(1, in: binding, locked: locked) == .none)
+        let slots = try folderSlots(binding, locked: locked)
+        #expect(slots[0]?.kind == .back)
+        #expect(slots[14]?.tile.title == "Alpha")
+        #expect(slots[14]?.tile.symbol == "sparkles")
+        #expect(slots[1] == nil)
+        #expect(press(14, in: slots) == binding.presets[0])
+        #expect(press(1, in: slots) == nil)
     }
 
     @Test func lockedHiddenAndDeniedPresetsDoNotRun() throws {
@@ -125,14 +136,15 @@ struct HAPresetPositionTests {
         let movedDenied = binding.movePreset(from: 3, to: 12)
         let movedHidden = binding.movePreset(from: 6, to: 13)
         #expect(movedDenied && movedHidden)
-        let folder = HAKeys.Folder(binding: binding, visible: true)
-        let tiles = folder.tiles(locked: true)
-        #expect(tiles[12]?.title == "Gamma")
-        #expect(tiles[12]?.symbol == "lock.fill")
-        #expect(tiles[13] == nil)
-        #expect(try press(12, in: binding, locked: true) == .none)
-        #expect(try press(13, in: binding, locked: true) == .none)
-        #expect(try press(12, in: binding, locked: false) == .preset(folder, 2))
-        #expect(try press(13, in: binding, locked: false) == .preset(folder, 3))
+        let locked = try folderSlots(binding, locked: true)
+        #expect(locked[12]?.tile.title == "Gamma")
+        #expect(preset(locked[12])?.controlLocked == false) // Shown, but not allowed to run.
+        #expect(locked[13] == nil)
+        #expect(press(13, in: locked) == nil)
+        #expect(binding.target(preset: 2, locked: true, visible: true) == nil)
+        #expect(binding.target(preset: 3, locked: true, visible: true) == nil)
+        let unlocked = try folderSlots(binding, locked: false)
+        #expect(press(12, in: unlocked) == binding.presets[2])
+        #expect(press(13, in: unlocked) == binding.presets[3])
     }
 }

@@ -202,6 +202,47 @@ struct OBSKeysTests {
         #expect(keys.input(down: [], held: [], entries: entries, snapshot: initial, now: 3) == nil)
     }
 
+    @Test func commonTimingMovesBothBoundaries() {
+        let entries = rows(.record)
+        let cases: [(TimeInterval, OBSRequest?)] = [
+            ((10 + 0.70).nextDown, .split), (10 + 0.70, .stopRecord), (12.0.nextDown, .stopRecord), (12, nil)
+        ]
+        for (end, expected) in cases {
+            var keys = OBSKeys()
+            keys.timing = .integratedOBS(common: true)
+            #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: snapshot(), now: 10) == nil)
+            #expect(keys.input(down: [], held: [], entries: entries, snapshot: snapshot(), now: end) == expected)
+        }
+    }
+
+    @Test func customKeysNeverUseTheBuiltInGesture() {
+        var suppressed = rows(.record)
+        suppressed[0]?.suppressDefaultLong = true
+        var paired = rows(.buffer)
+        paired[0]?.longAction = .folder(UUID())
+        for entries in [suppressed, paired] {
+            var keys = OBSKeys()
+            #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: snapshot(), now: 10) == nil)
+            #expect(!keys.hasPress)
+            #expect(keys.input(down: [], held: [], entries: entries, snapshot: snapshot(), now: 12) == nil)
+        }
+    }
+
+    @Test func pausedHintOfCustomKeyLastsUntilTheNextDown() {
+        var entries = rows(.record, .buffer)
+        entries[0]?.suppressDefaultLong = true
+        let state = snapshot(.paused)
+        var keys = OBSKeys()
+        #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: state, now: 10) == nil)
+        keys.showPaused()
+        for (held, time) in [(Set([0]), 10.1), (Set<Int>(), 10.2), (Set<Int>(), 10.3)] {
+            #expect(keys.input(down: [], held: held, entries: entries, snapshot: state, now: time) == nil)
+            #expect(keys.indication == .paused && keys.feedbackAction == .record && !keys.hasPress)
+        }
+        #expect(keys.input(down: [1], held: [1], entries: entries, snapshot: state, now: 11) == nil)
+        #expect(keys.indication == nil && keys.hasPress)
+    }
+
     @Test func independentOutputsAndLaunchOnlyKey() {
         let entries = rows(.record, .buffer, .launch)
         var keys = OBSKeys()

@@ -1,10 +1,17 @@
 import DeckCore
 import Foundation
 
+extension Entry {
+    /// The output this key controls with the built-in short and stop gestures.
+    var integratedOBS: OBSAction? {
+        guard kind == .regular, longAction == nil, !suppressDefaultLong, obs != .launch else { return nil }
+        return obs
+    }
+}
+
 /// AC-023. Only a fresh, unambiguous release can issue a recording or replay command.
 struct OBSKeys {
-    static let warningDelay: TimeInterval = 1.5
-    static let cancelDelay: TimeInterval = 4
+    var timing = PressTiming.legacyOBS
 
     struct Snapshot {
         var recording: OBSRecording?
@@ -17,9 +24,23 @@ struct OBSKeys {
     }
 
     /// The revision catches a stop/restart even if the output looks unchanged.
-    private struct Target: Equatable {
+    struct Target: Equatable {
         let output: OBSOutput
         let revision: UInt64
+    }
+
+    /// The outputs that could be controlled when a custom key went down.
+    struct Targets: Equatable {
+        var record: Target?
+        var buffer: Target?
+
+        subscript(action: OBSAction) -> Target? {
+            switch action {
+            case .launch: nil
+            case .record: record
+            case .buffer: buffer
+            }
+        }
     }
 
     private struct Press {
@@ -52,24 +73,27 @@ struct OBSKeys {
         indication = nil
     }
 
+    /// A custom key has no short command while recording is paused.
+    mutating func showPaused() {
+        cancel()
+        lastAction = .record
+        indication = .paused
+    }
+
     /// Timers can warn or disarm, never send. A lost release expires here too.
     mutating func elapsed(now: TimeInterval) {
         guard let press else { return }
-        if now >= press.started + Self.cancelDelay {
+        if now >= press.started + timing.cancel {
             self.press = nil
             indication = .cancelled
-        } else if now >= press.started + Self.warningDelay {
+        } else if now >= press.started + timing.long {
             indication = press.target.output.longRequest == nil ? .cancelled : .warning
         }
     }
 
     mutating func input(down: Set<Int>, held: Set<Int>, entries: [Entry?],
                         state: OBSState, now: TimeInterval) -> OBSRequest? {
-        let snapshot = Snapshot(recording: state.recording, buffer: state.buffer,
-                                recordRevision: state.recordRevision, ready: state.ready,
-                                recordBusy: state.recordBusy, bufferBusy: state.bufferBusy,
-                                bufferRevision: state.bufferRevision)
-        return input(down: down, held: held, entries: entries, snapshot: snapshot, now: now)
+        input(down: down, held: held, entries: entries, snapshot: Snapshot(state), now: now)
     }
 
     mutating func input(down: Set<Int>, held: Set<Int>, entries: [Entry?],
@@ -91,19 +115,20 @@ struct OBSKeys {
                 return nil
             }
             cancel()
-            guard now < press.started + Self.cancelDelay else {
+            guard now < press.started + timing.cancel else {
                 // The HID release can reach the main actor just before the timer.
                 expiredOnRelease = true
                 return nil
             }
             let output = press.target.output
-            if now >= press.started + Self.warningDelay { return output.longRequest }
+            if now >= press.started + timing.long { return output.longRequest }
             // Only a paused recording has no short command.
             if output == .recording(.paused) { indication = .paused }
             return output.shortRequest
         }
 
-        if held.isEmpty || !down.isEmpty { indication = nil }
+        // A custom key shows the paused hint at key-down, so its own release must not clear it.
+        if !down.isEmpty || (held.isEmpty && indication != .paused) { indication = nil }
         guard down.count == 1, down == held, let key = down.first,
               let action = Self.action(at: key, in: entries),
               let target = Self.target(of: action, in: snapshot) else { return nil }
@@ -113,13 +138,11 @@ struct OBSKeys {
     }
 
     private static func action(at key: Int, in entries: [Entry?]) -> OBSAction? {
-        guard entries.indices.contains(key), let entry = entries[key],
-              entry.kind == .regular else { return nil }
-        return entry.obs
+        entries.indices.contains(key) ? entries[key]?.integratedOBS : nil
     }
 
     /// Reads only the selected output, so changes to the other one cannot disarm a press.
-    private static func target(of action: OBSAction, in snapshot: Snapshot) -> Target? {
+    static func target(of action: OBSAction, in snapshot: Snapshot) -> Target? {
         switch action {
         case .launch: return nil // Handled separately by ServiceLauncher.
         case .record:
@@ -132,7 +155,15 @@ struct OBSKeys {
     }
 }
 
-private extension OBSOutput {
+extension OBSKeys.Snapshot {
+    init(_ state: OBSState) {
+        self.init(recording: state.recording, buffer: state.buffer, recordRevision: state.recordRevision,
+                  ready: state.ready, recordBusy: state.recordBusy, bufferBusy: state.bufferBusy,
+                  bufferRevision: state.bufferRevision)
+    }
+}
+
+extension OBSOutput {
     var shortRequest: OBSRequest? {
         switch self {
         case .recording(.idle): return .startRecord

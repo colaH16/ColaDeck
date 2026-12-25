@@ -115,6 +115,7 @@ struct BoardDiagnosticTests {
         if version == 2 {
             #expect(model.diagnostic == nil && !model.isProtected)
             #expect(model.slots[0]?.obs == .launch)
+            #expect(!model.layout.usesCommonTiming)
             let file = try #require(JSONSerialization.jsonObject(with: after) as? [String: Any])
             #expect(file["version"] as? Int == BoardDiagnostic.targetVersion)
         } else {
@@ -127,7 +128,7 @@ struct BoardDiagnosticTests {
     @Test func summaryListsSafeFacts() {
         let value = diagnostic(BoardMigrationFailure(code: "backup-failed", stage: "backup", sourceVersion: 3,
                                                      backupVerified: true, location: "panels[1].slots[4]"))
-        for text in ["1970-01-01 09:00:00 UTC+09:00", "1.2 (빌드 34)", "macOS 15.1.0", "원본 v3 → 대상 v4",
+        for text in ["1970-01-01 09:00:00 UTC+09:00", "1.2 (빌드 34)", "macOS 15.1.0", "원본 v3 → 대상 v5",
                      "단계: backup", "코드: backup-failed", "panels[1].slots[4]", "원본 사본: 확인됨",
                      "모든 키 동작과 배치 저장 중지"] {
             #expect(value.summary.contains(text), "\(text)")

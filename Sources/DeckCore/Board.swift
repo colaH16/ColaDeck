@@ -8,7 +8,8 @@ public enum BoardError: Error, Equatable, Sendable {
     case unknownPage
     case invalidIndex
     case protectedBackKey
-    case folderNotEmpty
+    /// Keys still open the folder; see `Board.references(to:)`.
+    case folderInUse
     case panelLimitExceeded
     case depthLimitExceeded
     case invalidStructure
@@ -19,9 +20,15 @@ public struct Entry: Codable, Equatable, Sendable {
     public var kind: KeyKind
     /// User-controlled for regular keys; derived by `Board` for all other kinds.
     public var visible: Bool
-    /// Managed by `Board`; values supplied through edits are ignored.
+    /// The folder opened by a `.folder` key. `Board.set` reads nil as "keep the current folder,
+    /// or create one", and ignores this field for other kinds.
     public var child: UUID?
+    /// Tap action, or an exclusive temporary Discord hold. Regular keys only.
     public var action: KeyAction?
+    /// Long-press action. Regular keys only.
+    public var longAction: KeyAction?
+    /// Disables the long press built into some actions, such as stopping a recording.
+    public var suppressDefaultLong = false
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -30,21 +37,58 @@ public struct Entry: Codable, Equatable, Sendable {
     }
 }
 
-/// A tree of 15-key panels. Call `validated()` after decoding, before any other use.
+/// A key that opens a folder.
+public struct FolderReference: Hashable, Sendable {
+    /// The page or folder that holds the key.
+    public let page: UUID
+    public let index: Int
+    public let isLong: Bool
+}
+
+/// Root pages and shared folders of 15 keys each. Any number of keys may open the same folder,
+/// but links never form a cycle. A folder without links is kept until it is deleted.
+/// Call `validated()` after decoding, before any other use.
 public struct Board: Codable, Equatable, Sendable {
     private struct Panel: Codable, Equatable, Sendable {
         let id: UUID
         var slots: [Entry?]
+        /// Set for every folder, and never for a page.
+        var name: String?
+        /// The climate whose presets this folder may hold.
+        var source: HABinding?
 
-        init(id: UUID, slots: [Entry?] = Board.blankSlots) {
+        init(id: UUID, slots: [Entry?] = Board.blankSlots, name: String? = nil, source: HABinding? = nil) {
             self.id = id
             self.slots = slots
+            self.name = name
+            self.source = source
+        }
+
+        static func folder(named name: String, source: HABinding? = nil) -> Panel {
+            var panel = Panel(id: UUID(), name: name, source: source)
+            let tile = Tile(title: "뒤로", symbol: "chevron.left", colorIndex: 0)
+            panel.slots[0] = Entry(tile: tile, kind: .back, visible: true)
+            return panel
+        }
+
+        var links: [UUID] { slots.flatMap { $0?.links ?? [] } }
+
+        /// Relies on the derived visibility of folder keys. Navigation alone does not count.
+        var hasVisibleKey: Bool {
+            slots.contains { $0?.visible == true && ($0?.kind == .regular || $0?.kind == .folder) }
         }
     }
 
     private static let slotCount = 15
+    /// Limits pages and ordinary folders when an edit adds a panel, and all panels of files from
+    /// before v5. Climate preset folders count only toward `maxStoredPanels`.
     private static let maxPanels = 64
-    private static let maxDepth = 8 // A root page has depth 1.
+    /// The absolute limit. Converting an old board can add a preset folder for each key.
+    private static let maxStoredPanels = maxPanels * (1 + slotCount)
+    private static let legacyMaxDepth = 8 // A root page has depth 1.
+    /// One more than before v5, because converted climate presets open as a folder.
+    private static let maxDepth = legacyMaxDepth + 1
+    private static let maxNameLength = 64
     private static let blankSlots = [Entry?](repeating: nil, count: slotCount)
     private static let firstPageID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
@@ -52,7 +96,8 @@ public struct Board: Codable, Equatable, Sendable {
     public private(set) var pages: [UUID]
     public private(set) var normalStart: UUID
     public private(set) var lockedStart: UUID
-    /// Stored in depth-first order so equal boards have equal representations.
+    public var usesCommonTiming = true
+    /// Stored in depth-first order from the pages, followed by folders that no page leads to.
     private var panels: [Panel]
 
     /// Creates a single root page of hidden regular keys, ignoring tiles past the last slot.
@@ -70,35 +115,82 @@ public struct Board: Codable, Equatable, Sendable {
 
     // MARK: - Queries
 
+    /// Every folder, including those that no key opens.
+    public var folderIDs: [UUID] {
+        panels.map(\.id).filter { !pages.contains($0) }
+    }
+
     public func contains(_ id: UUID) -> Bool {
-        panels.contains { $0.id == id }
+        panel(id) != nil
     }
 
-    public func parent(of id: UUID) -> UUID? {
-        link(to: id)?.parent
+    /// Returns nil for pages and unknown IDs.
+    public func folderName(_ id: UUID) -> String? {
+        panel(id)?.name
     }
 
-    /// Always returns 15 slots; unknown panels, and hidden panels when locked, are blank.
-    public func slots(_ id: UUID, locked: Bool = false) -> [Entry?] {
-        guard let panel = panels.first(where: { $0.id == id }),
-              panel.slots.count == Self.slotCount else { return Self.blankSlots }
-        guard locked else { return panel.slots }
-        guard pages.contains(id) || link(to: id)?.entry.visible == true else {
-            return Self.blankSlots
+    /// The climate a preset folder belongs to, without presets or permissions.
+    public func climateSource(_ id: UUID) -> HABinding? {
+        panel(id)?.source
+    }
+
+    public func references(to id: UUID) -> [FolderReference] {
+        panels.flatMap { panel in
+            panel.slots.enumerated().flatMap { index, entry in
+                [false, true].filter { entry?.link(longPress: $0) == id }
+                    .map { FolderReference(page: panel.id, index: index, isLong: $0) }
+            }
         }
+    }
+
+    /// The first panel that opens this folder. Shared folders can have others.
+    public func parent(of id: UUID) -> UUID? {
+        panels.first { $0.links.contains(id) }?.id
+    }
+
+    /// Always returns 15 slots; unknown panels, and panels no locked route leads to, are blank.
+    public func slots(_ id: UUID, locked: Bool = false) -> [Entry?] {
+        guard let panel = panel(id), panel.slots.count == Self.slotCount else { return Self.blankSlots }
+        guard locked else { return panel.slots }
+        guard isOpenWhileLocked(id) else { return Self.blankSlots }
         return panel.slots.map { entry in entry?.visible == true ? entry : nil }
     }
 
-    public func destination(from id: UUID, index: Int, locked: Bool) -> UUID? {
+    /// Where a key leads. `path` holds the panels the user came through, from the root page to
+    /// the one before `id`. If it is empty, Back and page keys use the first route to `id`.
+    /// While locked, a path that contains a step not allowed while locked leads nowhere.
+    public func destination(
+        from id: UUID, index: Int, locked: Bool, longPress: Bool = false, path: [UUID] = []
+    ) -> UUID? {
+        guard !locked || path.isEmpty || isRouteOpenWhileLocked(path + [id]) else { return nil }
         let slots = slots(id, locked: locked)
         guard slots.indices.contains(index), let entry = slots[index] else { return nil }
-        switch entry.kind {
-        case .regular: return nil
-        case .folder: return entry.child
-        case .back: return parent(of: id)
-        case .next: return page(from: id, offset: 1)
-        case .previous: return page(from: id, offset: -1)
+        if let target = entry.link(longPress: longPress) {
+            return canEnter(from: id, index: index, longPress: longPress, locked: locked) ? target : nil
         }
+        if entry.kind == .regular {
+            switch longPress ? entry.longAction : entry.action {
+            case .nextPage?: return page(from: path.first ?? id, offset: 1, locked: locked)
+            case .previousPage?: return page(from: path.first ?? id, offset: -1, locked: locked)
+            default: return nil
+            }
+        }
+        guard !longPress else { return nil }
+        switch entry.kind {
+        case .regular, .folder: return nil
+        case .back: return path.isEmpty ? parent(of: id, locked: locked) : path.last.flatMap { panel($0)?.id }
+        case .next: return page(from: path.first ?? id, offset: 1, locked: locked)
+        case .previous: return page(from: path.first ?? id, offset: -1, locked: locked)
+        }
+    }
+
+    /// Whether this key opens a folder right now. Always false for keys that do not open one.
+    /// While locked, a preset folder opens only from a key that may control its climate.
+    public func canEnter(from id: UUID, index: Int, longPress: Bool, locked: Bool) -> Bool {
+        let slots = slots(id, locked: locked)
+        guard slots.indices.contains(index), let entry = slots[index],
+              let target = entry.link(longPress: longPress).flatMap(panel) else { return false }
+        return !locked || Self.opensWhileLocked(entry, target, longPress: longPress)
     }
 
     // MARK: - Edits
@@ -107,7 +199,7 @@ public struct Board: Codable, Equatable, Sendable {
         let id = UUID()
         var draft = self
         draft.pages.append(id)
-        draft.panels.append(Panel(id: id))
+        try draft.add([Panel(id: id)])
         self = try draft.validated()
         return id
     }
@@ -124,7 +216,8 @@ public struct Board: Codable, Equatable, Sendable {
         self = try draft.validated()
     }
 
-    /// Replaces a slot. New folders get a child panel, and existing folders keep theirs.
+    /// Replaces a slot. A folder that loses its last key is kept, and can be linked again.
+    /// Presets embedded in a climate binding are rejected; only importing an old file converts them.
     /// A back key's tile may be edited, but its kind may not change.
     public mutating func set(_ entry: Entry?, at index: Int, on page: UUID) throws {
         let position = try position(of: page, containing: [index])
@@ -135,23 +228,20 @@ public struct Board: Codable, Equatable, Sendable {
 
         var draft = self
         var new = entry
-        new?.child = nil
-        if new?.kind == .folder {
-            new?.child = old?.child ?? UUID()
+        if let entry {
+            if entry.kind != .folder {
+                new?.child = nil
+            } else if entry.child == nil {
+                if let child = old?.child {
+                    new?.child = child
+                } else {
+                    let folder = Panel.folder(named: try entry.tile.validated().title)
+                    try draft.add([folder])
+                    new?.child = folder.id
+                }
+            }
         }
         draft.panels[position].slots[index] = new
-
-        if let removed = old?.child, new?.child == nil {
-            guard slots(removed).allSatisfy({ $0 == nil || $0?.kind == .back }) else {
-                throw BoardError.folderNotEmpty
-            }
-            draft.panels.removeAll { $0.id == removed }
-        } else if old?.child == nil, let added = new?.child {
-            var panel = Panel(id: added)
-            let tile = Tile(title: "뒤로", symbol: "chevron.left", colorIndex: 0)
-            panel.slots[0] = Entry(tile: tile, kind: .back, visible: true)
-            draft.panels.append(panel)
-        }
         self = try draft.validated()
     }
 
@@ -160,14 +250,84 @@ public struct Board: Codable, Equatable, Sendable {
         let position = try position(of: page, containing: [source, destination])
         guard panels[position].slots[source] != nil else { throw DeckError.emptySource(source) }
         guard panels[position].slots[destination] == nil else { throw DeckError.occupiedDestination(destination) }
+        try swapSlots(source, destination, on: page)
+    }
+
+    /// Exchanges two slots of a page, either of which may be empty.
+    public mutating func swapSlots(_ first: Int, _ second: Int, on page: UUID) throws {
+        let position = try position(of: page, containing: [first, second])
         var draft = self
-        draft.panels[position].slots.swapAt(source, destination)
+        draft.panels[position].slots.swapAt(first, second)
         self = try draft.validated()
+    }
+
+    // MARK: - Folder edits
+
+    /// Creates a folder that no key opens yet. With `climate`, it can hold that climate's presets.
+    public mutating func createFolder(name: String, climate: HABinding? = nil) throws -> UUID {
+        let folder = Panel.folder(named: name, source: try climate.map(Self.source))
+        var draft = self
+        try draft.add([folder])
+        self = try draft.validated()
+        return folder.id
+    }
+
+    /// Names need not be unique. Keys that open the folder keep their own titles.
+    public mutating func renameFolder(_ id: UUID, name: String) throws {
+        let position = try folderPosition(of: id)
+        var draft = self
+        draft.panels[position].name = name
+        self = try draft.validated()
+    }
+
+    /// Deletes a folder and its keys, but not the folders they open.
+    /// Throws `folderInUse` while any key still opens it.
+    public mutating func deleteFolder(_ id: UUID) throws {
+        let position = try folderPosition(of: id)
+        guard references(to: id).isEmpty else { throw BoardError.folderInUse }
+        var draft = self
+        draft.panels.remove(at: position)
+        self = try draft.validated()
+    }
+
+    /// Copies a folder and every folder reachable from it. Nothing opens the copy yet, and
+    /// folders shared within the original are shared within the copy.
+    public mutating func duplicateFolder(_ id: UUID, name: String) throws -> UUID {
+        _ = try folderPosition(of: id)
+        let copyID = UUID()
+        var copies = [id: copyID]
+        var queue = [id]
+        while let next = queue.popLast() {
+            for target in panel(next)?.links ?? [] where copies[target] == nil {
+                copies[target] = UUID()
+                queue.append(target)
+            }
+        }
+        func relinked(_ action: KeyAction?) -> KeyAction? {
+            if case .folder(let target)? = action, let copy = copies[target] { return .folder(copy) }
+            return action
+        }
+        var added: [Panel] = []
+        for panel in panels {
+            guard let copy = copies[panel.id] else { continue }
+            let slots = panel.slots.map { entry -> Entry? in
+                guard var entry else { return nil }
+                entry.child = entry.child.flatMap { copies[$0] }
+                entry.action = relinked(entry.action)
+                entry.longAction = relinked(entry.longAction)
+                return entry
+            }
+            added.append(Panel(id: copy, slots: slots, name: panel.id == id ? name : panel.name, source: panel.source))
+        }
+        var draft = self
+        try draft.add(added)
+        self = try draft.validated()
+        return copyID
     }
 
     // MARK: - Validation
 
-    /// Checks the whole tree and returns it in canonical order with derived visibility.
+    /// Checks the whole board and returns it in canonical order with derived visibility.
     public func validated() throws -> Board {
         var location: String?
         return try validated(location: &location)
@@ -176,6 +336,174 @@ public struct Board: Codable, Equatable, Sendable {
     /// If this throws, `location` is the panel or slot being checked, by position only.
     func validated(location: inout String?) throws -> Board {
         location = nil
+        guard panels.count <= Self.maxStoredPanels else { throw BoardError.panelLimitExceeded }
+        let roots = Set(pages)
+        guard roots.count == pages.count, roots.contains(normalStart), roots.contains(lockedStart) else {
+            throw BoardError.invalidStructure
+        }
+        var positions: [UUID: Int] = [:]
+        for (index, panel) in panels.enumerated() {
+            guard positions.updateValue(index, forKey: panel.id) == nil else {
+                location = "panels[\(index)]"
+                throw BoardError.invalidStructure
+            }
+        }
+        /// The number of levels at and below each finished panel. Visiting a shared folder only
+        /// once keeps the walk linear, however many routes lead to it.
+        var heights: [UUID: Int] = [:]
+        var visibleFolders: Set<UUID> = []
+        var active: Set<UUID> = []
+        var ordered: [Panel] = []
+
+        func visit(_ id: UUID) throws -> Panel {
+            guard let source = positions[id], active.insert(id).inserted else { throw BoardError.invalidStructure }
+            defer { active.remove(id) }
+            // Bounds the recursion. Routes through finished folders are checked by height below.
+            guard active.count <= Self.maxDepth else { throw BoardError.depthLimitExceeded }
+
+            var panel = panels[source]
+            let isPage = roots.contains(id)
+            location = "panels[\(source)]"
+            guard panel.slots.count == Self.slotCount,
+                  panel.slots.filter({ $0?.kind == .back }).count == (isPage ? 0 : 1),
+                  (panel.name == nil) == isPage, !isPage || panel.source == nil
+            else { throw BoardError.invalidStructure }
+            panel.name = try panel.name.map(Self.validName)
+            if let climate = panel.source {
+                guard try Self.source(climate) == climate else { throw BoardError.invalidStructure }
+            }
+
+            let position = ordered.count
+            ordered.append(panel)
+            var height = 1
+            for index in panel.slots.indices {
+                guard var entry = panel.slots[index] else { continue }
+                let place = "panels[\(source)].slots[\(index)]"
+                location = place
+                entry.tile = try entry.tile.validated()
+                try Self.validateActions(of: &entry, in: panel.source)
+                if entry.kind != .regular { entry.visible = entry.kind != .folder }
+                for target in entry.links {
+                    location = place
+                    guard !roots.contains(target), let targetPosition = positions[target] else {
+                        throw BoardError.invalidStructure
+                    }
+                    let isVisible: Bool
+                    if let known = heights[target] {
+                        height = max(height, known + 1)
+                        isVisible = visibleFolders.contains(target)
+                    } else {
+                        isVisible = try visit(target).hasVisibleKey
+                        height = max(height, (heights[target] ?? 0) + 1)
+                    }
+                    // A folder key can never open a preset folder while locked.
+                    if entry.kind == .folder {
+                        entry.visible = isVisible && panels[targetPosition].source == nil
+                    }
+                }
+                panel.slots[index] = entry
+            }
+            // Every folder is at least one level below a page.
+            guard height <= (isPage ? Self.maxDepth : Self.maxDepth - 1) else {
+                location = "panels[\(source)]"
+                throw BoardError.depthLimitExceeded
+            }
+            heights[id] = height
+            if panel.hasVisibleKey { visibleFolders.insert(id) }
+            ordered[position] = panel
+            return panel
+        }
+
+        for page in pages {
+            location = nil
+            _ = try visit(page)
+        }
+        for panel in panels where heights[panel.id] == nil {
+            _ = try visit(panel.id)
+        }
+        location = nil
+
+        var result = self
+        result.panels = ordered
+        return result
+    }
+
+    /// Checks which action may be where, and that no permission exceeds the key's visibility.
+    private static func validateActions(of entry: inout Entry, in source: HABinding?) throws {
+        guard entry.kind == .regular else {
+            guard entry.action == nil, entry.longAction == nil, !entry.suppressDefaultLong,
+                  (entry.child != nil) == (entry.kind == .folder) else { throw BoardError.invalidStructure }
+            return
+        }
+        guard entry.child == nil else { throw BoardError.invalidStructure }
+
+        for action in [entry.action, entry.longAction] {
+            switch action {
+            case .ha(let binding)?:
+                try binding.validate(visible: entry.visible)
+                // Presets have been keys of their own since v5.
+                guard binding == binding.bare else { throw BoardError.invalidStructure }
+            case .discord(let binding)?:
+                guard !binding.muteWhileLocked || binding.permits(locked: true, visible: entry.visible),
+                      !binding.action.temporary || entry.longAction == nil
+                else { throw BoardError.invalidStructure }
+            default:
+                break
+            }
+        }
+
+        if case .preset? = entry.longAction { throw BoardError.invalidStructure }
+        if case .preset(var preset)? = entry.action {
+            preset.item.title = preset.item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard var climate = source,
+                  preset.serverID == climate.serverID, preset.climateID == climate.entityID,
+                  preset.item.title == entry.tile.title, preset.item.visible == entry.visible
+            else { throw BoardError.invalidStructure }
+            climate.presets[0] = preset.item
+            try climate.validate(visible: true)
+            entry.action = .preset(preset)
+        }
+    }
+
+    private static func validName(_ name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...maxNameLength).contains(trimmed.count), trimmed.utf8.count <= Tile.maxTitleBytes else {
+            throw DeckError.invalidTitle
+        }
+        return trimmed
+    }
+
+    // MARK: - Importing boards from before v5
+
+    /// Checks a board by the rules used before v5, where each folder belonged to one key, then
+    /// names those folders and moves the presets of every climate key into a folder of their own.
+    mutating func importLegacyFolders(location: inout String?) throws {
+        var draft = try legacyValidated(location: &location)
+        var names: [UUID: String] = [:]
+        var folders: [Panel] = []
+        for position in draft.panels.indices {
+            for index in draft.panels[position].slots.indices {
+                guard var entry = draft.panels[position].slots[index] else { continue }
+                if let child = entry.child {
+                    names[child] = entry.tile.title
+                } else if let binding = entry.ha, binding.isClimate {
+                    let folder = try Self.presetFolder(named: entry.tile.title, for: binding)
+                    folders.append(folder)
+                    entry.ha = binding.bare
+                    entry.longAction = .folder(folder.id)
+                    draft.panels[position].slots[index] = entry
+                }
+            }
+        }
+        for position in draft.panels.indices {
+            draft.panels[position].name = names[draft.panels[position].id]
+        }
+        draft.panels += folders
+        self = try draft.validated(location: &location)
+    }
+
+    private func legacyValidated(location: inout String?) throws -> Board {
+        location = nil
         guard panels.count <= Self.maxPanels else { throw BoardError.panelLimitExceeded }
         guard pages.contains(normalStart), pages.contains(lockedStart) else {
             throw BoardError.invalidStructure
@@ -183,7 +511,8 @@ public struct Board: Codable, Equatable, Sendable {
         var remaining: [UUID: Panel] = [:]
         var positions: [UUID: Int] = [:]
         for (index, panel) in panels.enumerated() {
-            guard remaining.updateValue(panel, forKey: panel.id) == nil else {
+            guard panel.name == nil, panel.source == nil,
+                  remaining.updateValue(panel, forKey: panel.id) == nil else {
                 location = "panels[\(index)]"
                 throw BoardError.invalidStructure
             }
@@ -191,9 +520,8 @@ public struct Board: Codable, Equatable, Sendable {
         }
         var ordered: [Panel] = []
 
-        /// Returns whether the panel contains a visible regular key at any depth.
-        func visit(_ id: UUID, depth: Int) throws -> Bool {
-            guard depth <= Self.maxDepth else { throw BoardError.depthLimitExceeded }
+        func visit(_ id: UUID, depth: Int) throws {
+            guard depth <= Self.legacyMaxDepth else { throw BoardError.depthLimitExceeded }
             // Each panel can be claimed once, which rejects missing, shared and cyclic links.
             guard var panel = remaining.removeValue(forKey: id),
                   panel.slots.count == Self.slotCount,
@@ -203,38 +531,35 @@ public struct Board: Codable, Equatable, Sendable {
             let source = positions[id] ?? 0
             let position = ordered.count
             ordered.append(panel)
-            var hasVisibleKey = false
             for index in panel.slots.indices {
                 guard var entry = panel.slots[index] else { continue }
                 location = "panels[\(source)].slots[\(index)]"
                 entry.tile = try entry.tile.validated()
-                guard entry.action == nil || entry.kind == .regular else { throw BoardError.invalidStructure }
-                if let discord = entry.discord, discord.muteWhileLocked,
-                   !discord.permits(locked: true, visible: entry.visible) {
+                guard entry.action == nil || entry.kind == .regular,
+                      entry.longAction == nil, !entry.suppressDefaultLong,
+                      (entry.child != nil) == (entry.kind == .folder)
+                else { throw BoardError.invalidStructure }
+                switch entry.action {
+                case nil, .obs?:
+                    break
+                case .ha(let binding)?:
+                    try binding.validate(visible: entry.visible)
+                case .discord(let binding)?:
+                    guard !binding.muteWhileLocked || binding.permits(locked: true, visible: entry.visible) else {
+                        throw BoardError.invalidStructure
+                    }
+                default:
                     throw BoardError.invalidStructure
                 }
-                try entry.ha?.validate(visible: entry.visible)
-                if entry.kind == .folder {
-                    guard let child = entry.child else { throw BoardError.invalidStructure }
-                    entry.visible = try visit(child, depth: depth + 1)
-                    hasVisibleKey = hasVisibleKey || entry.visible
-                } else {
-                    guard entry.child == nil else { throw BoardError.invalidStructure }
-                    if entry.kind == .regular {
-                        hasVisibleKey = hasVisibleKey || entry.visible
-                    } else {
-                        entry.visible = true
-                    }
-                }
                 panel.slots[index] = entry
+                if let child = entry.child { try visit(child, depth: depth + 1) }
             }
             ordered[position] = panel
-            return hasVisibleKey
         }
 
         for page in pages {
             location = nil
-            _ = try visit(page, depth: 1)
+            try visit(page, depth: 1)
         }
         location = nil
         guard remaining.isEmpty else { throw BoardError.invalidStructure }
@@ -244,22 +569,91 @@ public struct Board: Codable, Equatable, Sendable {
         return result
     }
 
-    // MARK: - Helpers
-
-    private func link(to id: UUID) -> (parent: UUID, entry: Entry)? {
-        for panel in panels {
-            for case let entry? in panel.slots where entry.child == id {
-                return (panel.id, entry)
-            }
+    /// Turns the presets of a valid climate binding into keys at the same positions.
+    private static func presetFolder(named name: String, for binding: HABinding) throws -> Panel {
+        var panel = Panel.folder(named: name, source: try source(binding))
+        for (slot, cell) in binding.presetCells.enumerated() {
+            guard var item = binding.presets[slot] else { continue }
+            item.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let symbol = item.entityID.hasPrefix("scene.") ? "sparkles" : "play.fill"
+            var entry = Entry(tile: Tile(title: item.title, symbol: symbol, colorIndex: 2), visible: item.visible)
+            entry.action = .preset(ClimatePreset(serverID: binding.serverID, climateID: binding.entityID, item: item))
+            panel.slots[cell] = entry
         }
-        return nil
+        return panel
     }
 
-    /// Steps through root pages with wraparound, starting at the root that contains `id`.
-    private func page(from id: UUID, offset: Int) -> UUID? {
+    // MARK: - Helpers
+
+    /// Reduces a climate binding to the identity stored with its preset folder.
+    private static func source(_ binding: HABinding) throws -> HABinding {
+        let source = HABinding(serverID: binding.serverID, entityID: binding.entityID)
+        guard source.isClimate else { throw BoardError.invalidStructure }
+        try source.validate(visible: true)
+        return source
+    }
+
+    private func panel(_ id: UUID) -> Panel? {
+        panels.first { $0.id == id }
+    }
+
+    private mutating func add(_ added: [Panel]) throws {
+        let all = panels + added
+        guard all.count <= Self.maxStoredPanels,
+              all.filter({ $0.source == nil }).count <= Self.maxPanels
+        else { throw BoardError.panelLimitExceeded }
+        panels = all
+    }
+
+    /// Whether this key opens `target` while locked, assuming the key itself can be reached.
+    private static func opensWhileLocked(_ entry: Entry?, _ target: Panel, longPress: Bool) -> Bool {
+        guard let entry, entry.visible, entry.link(longPress: longPress) == target.id,
+              target.hasVisibleKey else { return false }
+        guard let climate = target.source else { return true }
+        guard entry.kind == .regular, let binding = entry.ha else { return false }
+        return binding.controlLocked && binding.serverID == climate.serverID && binding.entityID == climate.entityID
+    }
+
+    private static func opensWhileLocked(_ panel: Panel, _ target: Panel) -> Bool {
+        panel.slots.contains {
+            opensWhileLocked($0, target, longPress: false) || opensWhileLocked($0, target, longPress: true)
+        }
+    }
+
+    /// Whether any locked route leads from a root page to this panel.
+    private func isOpenWhileLocked(_ id: UUID) -> Bool {
+        var seen: Set = [id]
+        var queue = [id]
+        while let next = queue.popLast() {
+            if pages.contains(next) { return true }
+            guard let target = panel(next) else { continue }
+            for panel in panels where !seen.contains(panel.id) && Self.opensWhileLocked(panel, target) {
+                seen.insert(panel.id)
+                queue.append(panel.id)
+            }
+        }
+        return false
+    }
+
+    private func isRouteOpenWhileLocked(_ route: [UUID]) -> Bool {
+        guard let root = route.first, pages.contains(root) else { return false }
+        return zip(route, route.dropFirst()).allSatisfy { source, target in
+            guard let source = panel(source), let target = panel(target) else { return false }
+            return Self.opensWhileLocked(source, target)
+        }
+    }
+
+    private func parent(of id: UUID, locked: Bool) -> UUID? {
+        guard locked else { return parent(of: id) }
+        guard let target = panel(id) else { return nil }
+        return panels.first { Self.opensWhileLocked($0, target) && isOpenWhileLocked($0.id) }?.id
+    }
+
+    /// Steps through root pages with wraparound, starting at a root that leads to `id`.
+    private func page(from id: UUID, offset: Int, locked: Bool) -> UUID? {
         var root = id
         for _ in 1..<Self.maxDepth {
-            guard let parent = parent(of: root) else { break }
+            guard let parent = parent(of: root, locked: locked) else { break }
             root = parent
         }
         guard let index = pages.firstIndex(of: root) else { return nil }
@@ -274,5 +668,38 @@ public struct Board: Codable, Equatable, Sendable {
             throw BoardError.invalidIndex
         }
         return position
+    }
+
+    private func folderPosition(of id: UUID) throws -> Int {
+        guard !pages.contains(id) else { throw BoardError.unknownPage }
+        return try position(of: id, containing: [])
+    }
+}
+
+private extension Entry {
+    /// The folder this key opens with the given gesture.
+    func link(longPress: Bool) -> UUID? {
+        switch kind {
+        case .folder:
+            return longPress ? nil : child
+        case .regular:
+            if case .folder(let id)? = longPress ? longAction : action { return id }
+            return nil
+        case .next, .previous, .back:
+            return nil
+        }
+    }
+
+    var links: [UUID] {
+        [false, true].compactMap { link(longPress: $0) }
+    }
+}
+
+private extension HABinding {
+    var isClimate: Bool { entityID.hasPrefix("climate.") }
+
+    /// The binding without presets or preset positions.
+    var bare: HABinding {
+        HABinding(serverID: serverID, entityID: entityID, controlLocked: controlLocked)
     }
 }

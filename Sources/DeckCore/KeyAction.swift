@@ -4,11 +4,30 @@ public enum OBSAction: String, Codable, Sendable, CaseIterable {
     case launch, buffer, record
 }
 
-/// Navigation belongs to the board. A regular key can have only one service action.
+/// A climate preset as its own key. Valid only as the tap action of a regular key inside a
+/// folder tagged with the same climate; the entry's title and visibility must match `item`.
+public struct ClimatePreset: Codable, Equatable, Sendable {
+    public var serverID: UUID
+    public var climateID: String
+    public var item: HAPreset
+
+    public init(serverID: UUID, climateID: String, item: HAPreset) {
+        self.serverID = serverID
+        self.climateID = climateID
+        self.item = item
+    }
+}
+
+/// What a regular key does on tap or long press. `Board` checks which slot allows which action.
 public enum KeyAction: Codable, Equatable, Sendable {
     case ha(HABinding)
     case discord(DiscordBinding)
     case obs(OBSAction)
+    /// Opens a shared folder. Any number of keys may refer to the same one.
+    case folder(UUID)
+    case preset(ClimatePreset)
+    case previousPage
+    case nextPage
 }
 
 /// An entry inside a larger file has a field this version does not know.
@@ -18,7 +37,7 @@ struct UnknownEntryField: Error {
 }
 
 private enum EntryField: String, CodingKey {
-    case tile, kind, visible, child, action
+    case tile, kind, visible, child, action, longAction, suppressDefaultLong
 }
 
 /// Matches every key. A container keyed by `EntryField` would hide unknown ones.
@@ -44,6 +63,9 @@ extension Entry {
                   visible: try fields.decode(Bool.self, forKey: .visible))
         child = try fields.decodeIfPresent(UUID.self, forKey: .child)
         action = try fields.decodeIfPresent(KeyAction.self, forKey: .action)
+        longAction = try fields.decodeIfPresent(KeyAction.self, forKey: .longAction)
+        // Absent before v5.
+        suppressDefaultLong = try fields.decodeIfPresent(Bool.self, forKey: .suppressDefaultLong) ?? false
     }
 
     public var ha: HABinding? {

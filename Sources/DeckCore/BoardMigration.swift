@@ -41,13 +41,14 @@ extension BoardMigrationFailure {
 
 /// A fully checked file of any supported version, with its board in current form.
 struct StoredBoard {
-    static let currentVersion = 4
+    static let currentVersion = 5
 
     private struct Header: Decodable {
         let version: Int
     }
 
-    /// The v4 shape. Older boards are upgraded to it before decoding.
+    /// The v5 shape. The entries of older boards are upgraded to it before decoding, and
+    /// their folders and climate presets are converted by `Board` afterwards.
     private struct File: Codable {
         let version: Int
         let board: Board
@@ -57,7 +58,8 @@ struct StoredBoard {
     let version: Int
     let board: Board
 
-    /// Reads `board.json`, v2 through v4.
+    /// Reads `board.json`, v2 through v5. Converting an older board may create new folder IDs,
+    /// so each read of the same old file can give a different board until it is saved as v5.
     init(board data: Data) throws {
         let version = try Self.version(of: data, supported: 2...Self.currentVersion)
         self.data = data
@@ -66,9 +68,7 @@ struct StoredBoard {
             var object = try JSONSerialization.jsonObject(with: data)
             var input = data
             if version < Self.currentVersion {
-                object = try Self.upgradingEntries(in: object) { entry, location in
-                    try version == 2 ? Self.upgradingV2(entry: entry, location: location) : Self.upgradingV3(entry: entry)
-                }
+                object = try Self.upgradingEntries(in: object, version: version)
                 // Serializing an invalid object raises an uncatchable Objective-C exception.
                 guard JSONSerialization.isValidJSONObject(object) else {
                     throw BoardMigrationFailure(.damaged, .decode, version: version)
@@ -77,7 +77,9 @@ struct StoredBoard {
             }
             let file = try JSONDecoder().decode(File.self, from: input)
             try Self.requireKnownFields(object, in: file, version: version)
-            return try Self.validated(file.board, version: version)
+            var board = file.board
+            if version < Self.currentVersion { try Self.importLegacyFolders(into: &board, version: version) }
+            return try Self.validated(board, version: version)
         }
     }
 
@@ -121,6 +123,17 @@ struct StoredBoard {
         }
     }
 
+    /// Checks the old tree by its own rules, then turns its private folders and embedded
+    /// climate presets into shared folders.
+    private static func importLegacyFolders(into board: inout Board, version: Int) throws {
+        var location: String?
+        do {
+            try board.importLegacyFolders(location: &location)
+        } catch {
+            throw BoardMigrationFailure(.invalidContent, .validate, version: version, location: location)
+        }
+    }
+
     /// Every stored key must survive re-encoding, or a later save would silently drop it.
     private static func requireKnownFields(_ stored: Any, in value: some Encodable, version: Int) throws {
         let known = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
@@ -153,22 +166,43 @@ struct StoredBoard {
         return nil
     }
 
-    // MARK: - Upgrading v2 and v3
+    // MARK: - Upgrading v2 through v4
 
-    /// Applies `upgrade` to each key, given its position.
+    /// Brings the board and each key to the current shape. The current decoder also knows fields and actions
+    /// that did not exist in old versions, so those are rejected here.
     /// Unexpected shapes are left for the decoder to reject.
-    private static func upgradingEntries(
-        in object: Any, _ upgrade: (_ entry: [String: Any], _ location: String) throws -> [String: Any]
-    ) throws -> Any {
+    private static func upgradingEntries(in object: Any, version: Int) throws -> Any {
+        func require(_ fields: [String: Any], only known: Set<String>, at location: String? = nil) throws {
+            guard known.isSuperset(of: fields.keys) else {
+                throw BoardMigrationFailure(.unknownField, .decode, version: version, location: location)
+            }
+        }
+        let entryFields: Set<String> = version == 2
+            ? ["tile", "kind", "visible", "child", "ha", "discord", "launchOBS"]
+            : ["tile", "kind", "visible", "child", "action"]
+
         guard var root = object as? [String: Any],
-              var board = root["board"] as? [String: Any],
-              var panels = board["panels"] as? [Any] else { return object }
+              var board = root["board"] as? [String: Any] else { return object }
+        try require(board, only: ["pages", "normalStart", "lockedStart", "panels"])
+        // Boards from before this setting keep their old timing. Only new boards start with it on.
+        board["usesCommonTiming"] = false
+        guard var panels = board["panels"] as? [Any] else { return object }
         for panelIndex in panels.indices {
-            guard var panel = panels[panelIndex] as? [String: Any],
-                  var slots = panel["slots"] as? [Any] else { continue }
+            guard var panel = panels[panelIndex] as? [String: Any] else { continue }
+            try require(panel, only: ["id", "slots"], at: "panels[\(panelIndex)]")
+            guard var slots = panel["slots"] as? [Any] else { continue }
             for slotIndex in slots.indices {
                 guard let entry = slots[slotIndex] as? [String: Any] else { continue }
-                slots[slotIndex] = try upgrade(entry, "panels[\(panelIndex)].slots[\(slotIndex)]")
+                let location = "panels[\(panelIndex)].slots[\(slotIndex)]"
+                try require(entry, only: entryFields, at: location)
+                if let action = entry["action"] as? [String: Any] {
+                    try require(action, only: ["ha", "discord", "obs"], at: location)
+                }
+                switch version {
+                case 2: slots[slotIndex] = try upgradingV2(entry: entry, location: location)
+                case 3: slots[slotIndex] = upgradingV3(entry: entry)
+                default: break
+                }
             }
             panel["slots"] = slots
             panels[panelIndex] = panel
@@ -197,7 +231,6 @@ struct StoredBoard {
             BoardMigrationFailure(code, stage, version: 2, location: location)
         }
         var entry = source
-        guard entry["action"] == nil else { throw failure(.unknownField, .decode) }
         // In v2, null in an optional field means the same as leaving it out.
         for key in ["child", "ha", "discord", "launchOBS"] where entry[key] is NSNull {
             entry[key] = nil

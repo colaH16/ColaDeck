@@ -21,7 +21,7 @@ struct BoardDiagnostic: Identifiable, Equatable, Sendable {
         }
     }
 
-    static let targetVersion = 4
+    static let targetVersion = 5
 
     /// Identifies the attempt inside the UI. It is not part of the summary.
     let id = UUID()

@@ -20,8 +20,8 @@ public enum BoardStoreError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Stores a board as v4 JSON. Older files are input only, and only `load()` converts them:
-/// `board.json` v2 or v3 is replaced in place, and v1 `layout.json` is imported when there is
+/// Stores a board as v5 JSON. Older files are input only, and only `load()` converts them:
+/// `board.json` v2 through v4 is replaced in place, and v1 `layout.json` is imported when there is
 /// no `board.json`. The v1 file itself is left untouched.
 ///
 /// Edges worth knowing:
@@ -37,7 +37,15 @@ public struct BoardStore: Sendable {
         let stored: StoredBoard
     }
 
-    private static let sizeLimit = 512 * 1024
+    private struct Header: Decodable {
+        let version: Int
+    }
+
+    /// For v5 files. Converting an old board repeats the climate and title for every preset, so
+    /// the result can be several times larger than its source.
+    private static let sizeLimit = 8 * 1024 * 1024
+    /// For v1 through v4, and for files whose version cannot be read.
+    private static let legacySizeLimit = 512 * 1024
     /// Serializes writers in this process, across all store values.
     private static let lock = NSLock()
 
@@ -69,7 +77,7 @@ public struct BoardStore: Sendable {
         return try migrate(from: source.stored.version)
     }
 
-    /// Replaces any valid v4 board. Unreadable or unconverted files are never overwritten.
+    /// Replaces any valid v5 board. Unreadable or unconverted files are never overwritten.
     public func save(_ board: Board) throws {
         try write(board, replacing: nil)
     }
@@ -90,24 +98,28 @@ public struct BoardStore: Sendable {
     }
 
     private func readSource() throws -> Source? {
-        func read(_ url: URL) throws -> Data? {
+        func read(_ url: URL, limit: Int) throws -> Data? {
             do {
-                return try Self.bytes(at: url)
+                return try Self.bytes(at: url, limit: limit)
             } catch {
                 throw Self.failure(error, at: .read)
             }
         }
-        if let data = try read(url) {
+        if let data = try read(url, limit: Self.sizeLimit) {
+            // Checked before converting anything. Only v5 files may exceed the old limit.
+            guard data.count <= Self.legacySizeLimit
+                || (try? JSONDecoder().decode(Header.self, from: data))?.version == StoredBoard.currentVersion
+            else { throw BoardMigrationFailure(.tooLarge, .read) }
             return Source(url: url, stored: try StoredBoard(board: data))
         }
-        if let data = try read(legacyURL) {
+        if let data = try read(legacyURL, limit: Self.legacySizeLimit) {
             return Source(url: legacyURL, stored: try StoredBoard(layout: data))
         }
         return nil
     }
 
-    /// Returns nil only if the file does not exist.
-    private static func bytes(at url: URL) throws -> Data? {
+    /// Returns nil only if the file does not exist. Never reads more than one byte past `limit`.
+    private static func bytes(at url: URL, limit: Int = BoardStore.sizeLimit) throws -> Data? {
         let descriptor = open(url.path(percentEncoded: false), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else {
             let code = errno
@@ -121,8 +133,8 @@ public struct BoardStore: Sendable {
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             throw BoardStoreError.notRegularFile
         }
-        let data = try handle.read(upToCount: sizeLimit + 1) ?? Data()
-        guard data.count <= sizeLimit else { throw BoardStoreError.tooLarge }
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw BoardStoreError.tooLarge }
         return data
     }
 
@@ -238,7 +250,7 @@ public struct BoardStore: Sendable {
         url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
     }
 
-    /// Writes a complete v4 file next to the board, then reads it back and validates it.
+    /// Writes a complete v5 file next to the board, then reads it back and validates it.
     private func writeStaged(_ board: Board) throws -> (url: URL, data: Data) {
         let data = try StoredBoard.encode(board)
         guard data.count <= Self.sizeLimit else { throw BoardStoreError.tooLarge }

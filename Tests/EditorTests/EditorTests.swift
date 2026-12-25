@@ -82,7 +82,7 @@ struct EditorTests {
             let initial = try store.load()
             #expect(initial == sample)
             var data = try Data(contentsOf: url)
-            data.append(Data(repeating: 32, count: 512 * 1024))
+            data.append(Data(repeating: 32, count: 8 * 1024 * 1024)) // The v5 limit, on top of the board.
             try data.write(to: url, options: .atomic)
             #expect(EditorModel(store: store).isProtected)
         }
@@ -99,8 +99,7 @@ struct EditorTests {
             ac.presets[0] = HAPreset(entityID: "scene.example", title: "One", visible: true, controlLocked: true)
             let moved = ac.movePreset(from: 1, to: 14)
             #expect(moved)
-            key.action = .ha(ac)
-            try board.set(key, at: 0, on: page)
+            try board.setClimateKey(key, binding: ac, at: 0, on: page)
             key.action = .discord(DiscordBinding(.mute, muteWhileLocked: true))
             try board.set(key, at: 1, on: page)
             key.action = .obs(.launch)
@@ -145,6 +144,7 @@ struct EditorTests {
                 key.obs = .buffer
                 try board.set(key, at: index, on: page)
             }
+            board.usesCommonTiming = false // An existing installation keeps its press delays.
             try Data(v3.utf8).write(to: url)
             model.reload()
             #expect(!model.isProtected)
@@ -262,18 +262,31 @@ struct EditorTests {
 extension EditorTests {
     @Test func bindingRoundTripAndDisablingVisibilityRevokesControl() throws {
         try usingStore { model, store, url in
-            var ac = HABinding(serverID: UUID(), entityID: "climate.room", controlLocked: true)
-            ac.presets[0] = HAPreset(entityID: "scene.cool", title: "냉방", visible: true, controlLocked: true)
+            let ac = HABinding(serverID: UUID(), entityID: "climate.room", controlLocked: true)
             model.draft.visible = true
             model.draft.ha = ac
             model.saveDraft()
             let restored = EditorModel(store: store)
+            let root = restored.page
             #expect(restored.draft.ha == ac)
+            restored.follow(0, longPress: true)
+            let folder = restored.page
+            #expect(folder != root)
+            restored.select(1)
+            restored.draft.visible = true
+            let item = HAPreset(entityID: "scene.cool", title: "냉방", visible: true, controlLocked: true)
+            restored.draft.preset = ClimatePreset(serverID: ac.serverID, climateID: ac.entityID, item: item)
+            restored.saveDraft()
+            #expect(restored.layout.destination(from: root, index: 0, locked: true, longPress: true) == folder)
+            restored.goBack()
             restored.draft.visible = false
             restored.saveDraft()
             let hidden = EditorModel(store: store)
             #expect(hidden.draft.ha?.controlLocked == false)
-            #expect(hidden.draft.ha?.presets[0]?.controlLocked == false)
+            // The preset keeps its own permission, but no locked route leads to it anymore.
+            #expect(hidden.layout.slots(folder)[1].flatMap { TileDraft(entry: $0).preset?.item } == item)
+            #expect(hidden.layout.destination(from: root, index: 0, locked: true, longPress: true) == nil)
+            #expect(hidden.layout.slots(folder, locked: true).allSatisfy { $0 == nil })
             let json = try String(contentsOf: url, encoding: .utf8)
             #expect(!json.contains("token") && !json.contains("endpoint"))
         }
@@ -307,50 +320,58 @@ extension EditorTests {
 }
 
 extension EditorTests {
-    // AC-019: assigning and moving a preset edits the parent draft only.
-    @Test func presetBoardUsesParentDraft() throws {
+    // AC-019: presets are keys of the climate folder, and move or trade places by a normal drag.
+    @Test func presetsMoveAndSwapInClimateFolder() throws {
         try usingStore { model, store, _ in
             var ac = HABinding(serverID: UUID(), entityID: "climate.test", controlLocked: true)
             for slot in 0..<6 {
                 ac.presets[slot] = HAPreset(entityID: "script.test_\(slot)", title: "P\(slot)",
                                             visible: true, controlLocked: true)
             }
-            model.draft.title = "AC"
-            model.draft.visible = true
-            model.draft.ha = ac
-            model.saveDraft()
+            var board = model.layout
+            let key = Entry(tile: Tile(title: "AC", symbol: "star", colorIndex: 1), visible: true)
+            try board.setClimateKey(key, binding: ac, at: 0, on: model.page)
+            try store.save(board)
+            model.reload()
+
             let main = model.dragPayload(for: 0)
-            model.beginPresets()
-            #expect(model.editingPresets && !model.canClear)
+            model.follow(0, longPress: true)
+            let folder = model.page
+            #expect(model.layout.climateSource(folder)?.entityID == "climate.test")
+            #expect(!model.canClear) // Back is selected.
             #expect(!model.acceptDrop([main], at: 4))
-            #expect(!model.dropPreset([main], at: 2))
-            #expect(!model.dropPreset([model.presetPayload(1)], at: 0))
-            #expect(!model.dropPreset([model.presetPayload(0)], at: 12))
-            let original = model.presetPayload(1)
-            #expect(model.dropPreset([original], at: 14))
-            #expect(!model.dropPreset([original], at: 3))
-            #expect(model.dropPreset([model.presetPayload(14)], at: 2))
-            #expect(model.presetTiles[2]?.title == "P0")
-            #expect(model.presetTiles[14]?.title == "P1")
-            let stale = model.presetPayload(2)
-            model.draft.ha?.presets[2] = nil
-            #expect(model.presetTiles[3] == nil)
-            #expect(model.presetTiles.dropFirst().compactMap { $0 }.count == 5)
-            #expect(!model.dropPreset([stale], at: 4))
-            model.endPresets()
-            #expect(model.isDirty && !model.editingPresets)
-            let persisted0 = try store.load().slots(model.page)[0]?.ha
-            #expect(persisted0 == ac)
-            model.saveDraft()
+            #expect(!model.acceptDrop([model.dragPayload(for: 1)], at: 0))
+            #expect(!model.acceptDrop([model.dragPayload(for: 0)], at: 12))
+            let original = model.dragPayload(for: 1)
+            #expect(model.acceptDrop([original], at: 14))
+            #expect(!model.acceptDrop([original], at: 3))
+            // Unsaved input follows its key when two keys trade places.
+            model.draft.colorIndex = 5
+            #expect(model.acceptDrop([model.dragPayload(for: 14)], at: 2))
+            #expect(model.tile(at: 2)?.title == "P0")
+            #expect(model.tile(at: 14)?.title == "P1")
+            #expect(model.hasDraft(at: 2) && !model.hasDraft(at: 14))
+            model.revertDraft()
+            let stale = model.dragPayload(for: 2)
+            model.select(3)
+            model.clearSelection()
+            #expect(model.tile(at: 3) == nil)
+            #expect(model.occupiedCount == 6) // Five presets and Back.
+            #expect(!model.acceptDrop([stale], at: 4))
+
             let again = EditorModel(store: store)
-            again.beginPresets()
-            #expect(again.presetTiles[2]?.title == "P0")
-            #expect(again.presetTiles[3] == nil)
-            #expect(again.presetTiles[14]?.title == "P1")
-            #expect(again.draft.ha?.presets[0]?.controlLocked == true)
-            #expect(again.dropPreset([again.presetPayload(14)], at: 4))
-            again.revertDraft()
-            #expect(again.presetTiles[14]?.title == "P1")
+            #expect(again.selectedEntry?.ha == HABinding(serverID: ac.serverID, entityID: ac.entityID, controlLocked: true))
+            again.follow(0, longPress: true)
+            #expect(again.page == folder)
+            #expect(again.tile(at: 2)?.title == "P0")
+            #expect(again.tile(at: 3) == nil)
+            #expect(again.tile(at: 14)?.title == "P1")
+            again.select(2)
+            #expect(again.draft.preset?.item == ac.presets[0])
+            #expect(again.acceptDrop([again.dragPayload(for: 14)], at: 4))
+            let persisted = try store.load()
+            #expect(persisted.slots(folder)[4]?.tile.title == "P1")
+            #expect(persisted.slots(folder)[14] == nil)
         }
     }
 

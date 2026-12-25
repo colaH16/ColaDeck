@@ -194,8 +194,19 @@ final class DiscordClient: ObservableObject {
         guard !checking, !warning, !stopping, !sleeping, let voice, time > connectedAt,
               down.count == 1, held == down, let index = down.first, entries.indices.contains(index),
               let entry = entries[index], entry.kind == .regular, let binding = entry.discord,
-              screen != .unknown, screen == session() else { return }
+              entry.longAction == nil, screen != .unknown, screen == session() else { return }
         keys.begin(binding, key: index, visible: entry.visible, session: screen, voice: voice, time: time)
+    }
+
+    /// Runs the chosen action of a key that also has a long press. Any voice change or
+    /// reconnection since the key went down at `pressed` discards it.
+    @discardableResult
+    func run(_ binding: DiscordBinding, key: Int, visible: Bool, screen: ConsoleSession,
+             pressed: Double, time: Double) -> Bool {
+        guard !keys.busy, !binding.action.temporary, !checking, !warning, !stopping, !sleeping,
+              let voice, pressed > connectedAt, screen != .unknown, screen == session() else { return false }
+        keys.begin(binding, key: key, visible: visible, session: screen, voice: voice, time: time)
+        return keys.busy
     }
 
     private func control(_ rpc: DiscordRPC, until expiry: Date) async throws {

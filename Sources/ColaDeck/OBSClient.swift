@@ -274,8 +274,8 @@ final class OBSClient: ObservableObject {
         }
         // The HID event may already have been queued when an external output changed.
         if !hasPress, let index = down.first, entries.indices.contains(index),
-           let action = entries[index]?.obs,
-           time < (action == .record ? latestRecordChange : latestBufferChange) { return }
+           let action = entries[index]?.integratedOBS,
+           time < latestChange(of: action) { return }
         let origin = keys.pressedKey
         let wasHeld = hasPress
         let previousHint = keys.hint
@@ -285,20 +285,58 @@ final class OBSClient: ObservableObject {
             updateFeedback(origin)
         }
         if wasHeld && !hasPress { hold?.cancel(); hold = nil }
-        if let request {
-            let previous = state
-            let queries = state.perform(request, now: now)
-            if (request == .stopRecord || request == .stopBuffer) && !queries.isEmpty {
-                pendingStops[request] = origin
-            }
-            refresh(previous, duringInput: true)
-            // Only a read may be scheduled here. The matching response decides whether to write.
-            Task {
-                do { try await send(queries, through: wire) }
-                catch { if connection === wire { wire.close() } }
-            }
-        }
+        if let request { perform(request, origin: origin, through: wire) }
         if previousHint != keys.hint || (wasHeld && !hasPress) { scheduleDisplay() }
+    }
+
+    private func perform(_ request: OBSRequest, origin: Int?, through wire: any OBSWire) {
+        let previous = state
+        let queries = state.perform(request, now: now)
+        if (request == .stopRecord || request == .stopBuffer) && !queries.isEmpty {
+            pendingStops[request] = origin
+        }
+        refresh(previous, duringInput: true)
+        // Only a read may be scheduled here. The matching response decides whether to write.
+        Task {
+            do { try await send(queries, through: wire) }
+            catch { if connection === wire { wire.close() } }
+        }
+    }
+
+    // MARK: Custom keys
+
+    private func latestChange(of action: OBSAction) -> TimeInterval {
+        action == .record ? latestRecordChange : latestBufferChange
+    }
+
+    func use(_ timing: PressTiming) {
+        guard keys.timing != timing else { return }
+        cancelInput()
+        keys.timing = timing
+    }
+
+    /// What a key pressed at `time` may control. Taken at key-down and required by `runShort`.
+    func targets(at time: TimeInterval) -> OBSKeys.Targets {
+        guard connection != nil, unlocked else { return OBSKeys.Targets() }
+        func target(_ action: OBSAction) -> OBSKeys.Target? {
+            guard ready, time >= latestChange(of: action) else { return nil }
+            return OBSKeys.target(of: action, in: OBSKeys.Snapshot(state))
+        }
+        return OBSKeys.Targets(record: target(.record), buffer: target(.buffer))
+    }
+
+    /// Runs only the short command, and only if the output has not changed since key-down.
+    @discardableResult
+    func runShort(_ action: OBSAction, expecting target: OBSKeys.Target) -> Bool {
+        guard ready, unlocked, !hasPress, let wire = connection,
+              OBSKeys.target(of: action, in: OBSKeys.Snapshot(state)) == target else { return false }
+        guard let request = target.output.shortRequest else {
+            keys.showPaused()
+            scheduleDisplay()
+            return false
+        }
+        perform(request, origin: nil, through: wire)
+        return true
     }
 
     private func updateFeedback(_ origin: Int) {
@@ -312,7 +350,7 @@ final class OBSClient: ObservableObject {
     private func scheduleHold(_ time: TimeInterval) {
         hold?.cancel()
         hold = Task {
-            for delay in [OBSKeys.warningDelay, OBSKeys.cancelDelay] {
+            for delay in [keys.timing.long, keys.timing.cancel] {
                 do { try await Task.sleep(for: .seconds(max(0, time + delay - now))) }
                 catch { return }
                 guard !Task.isCancelled, keys.hasPress else { return }
