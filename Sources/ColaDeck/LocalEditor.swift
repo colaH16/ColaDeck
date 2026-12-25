@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 // MARK: - Names
 
 enum LocalKind: CaseIterable, Hashable, Sendable {
-    case app, file, folder, url, media
+    case app, file, folder, url, media, shortcut
 
     var title: String {
         switch self {
@@ -15,6 +15,7 @@ enum LocalKind: CaseIterable, Hashable, Sendable {
         case .folder: "Finder 폴더 열기"
         case .url: "웹 주소 열기"
         case .media: "미디어 제어"
+        case .shortcut: "단축키"
         }
     }
 
@@ -74,7 +75,7 @@ extension MediaAction {
     var help: String {
         switch self {
         case .playPause, .previous, .next:
-            "손쉬운 사용 권한이 필요합니다. 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 ColaDeck을 켜세요. 목록에 없으면 + 버튼으로 추가하세요."
+            LocalAction.eventPermissionHelp
         case .volumeUp, .volumeDown:
             "현재 출력 기기의 음량을 바꿉니다. 일부 HDMI 모니터처럼 Mac에서 음량을 조절할 수 없는 기기에서는 동작하지 않습니다."
         case .mute:
@@ -95,6 +96,10 @@ extension MediaAction {
 }
 
 extension LocalAction {
+    /// Media keys and shortcuts are both sent as key events.
+    static let eventPermissionHelp =
+        "손쉬운 사용 권한이 필요합니다. 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 ColaDeck을 켜세요. 목록에 없으면 + 버튼으로 추가하세요."
+
     var kind: LocalKind {
         switch self {
         case .app: .app
@@ -102,19 +107,24 @@ extension LocalAction {
         case .folder: .folder
         case .url: .url
         case .media: .media
+        case .shortcut: .shortcut
         }
     }
 
-    /// What the action does, without its path or address.
+    /// What the action does, without its path, address or receiving app.
     var label: String {
-        if case .media(let media) = self { return media.title }
-        return kind.title
+        switch self {
+        case .media(let media): media.title
+        case .shortcut(let binding): "\(kind.title) \(binding.chord.label)"
+        case .app, .file, .folder, .url: kind.title
+        }
     }
 
+    /// What the action opens. A shortcut opens nothing, so its receiving app does not count.
     var path: String? {
         switch self {
         case .app(let path), .file(let path), .folder(let path): path
-        case .url, .media: nil
+        case .url, .media, .shortcut: nil
         }
     }
 
@@ -126,6 +136,7 @@ extension LocalAction {
         case .folder: "Finder 폴더를 열지 못했습니다. 편집기에서 폴더를 다시 선택하세요."
         case .url: "웹 주소를 열지 못했습니다. 편집기에서 주소를 확인하세요."
         case .media(let media): media.failureNotice
+        case .shortcut: "단축키를 보내지 못했습니다. 손쉬운 사용 권한과 받는 앱을 확인하세요."
         }
     }
 
@@ -144,6 +155,7 @@ extension LocalAction {
         case .file(let path), .folder(let path): (path as NSString).lastPathComponent
         case .url: "웹 페이지"
         case .media(let media): media.title
+        case .shortcut(let binding): binding.chord.label
         }
         return String(title.prefix(DeckSpec.maxTitleLength))
     }
@@ -155,6 +167,7 @@ extension LocalAction {
         case .folder: "folder.fill"
         case .url: "globe"
         case .media(let media): media.symbol
+        case .shortcut: "keyboard.fill"
         }
     }
 }
@@ -239,6 +252,7 @@ struct LocalActionEditor: View {
             case .app, .file, .folder: targetButton
             case .url: addressField
             case .media: mediaPicker
+            case .shortcut: ShortcutActionEditor(model: model, longPress: longPress)
             }
             if let failure { note(failure, .red) }
             if let state, let text = kind.notice(for: state) { note(text, .orange) }

@@ -82,6 +82,7 @@ enum SaveBlock: Equatable, Sendable {
             case .file: return "‘\(slot)’에서 열 파일을 다시 고르세요."
             case .folder: return "‘\(slot)’에서 열 Finder 폴더를 다시 고르세요."
             case .media: return "‘\(slot)’의 미디어 동작을 다시 고르세요."
+            case .shortcut: return "‘\(slot)’의 단축키와 받는 앱을 다시 고르세요."
             }
         case .invalidIcon: return "아이콘과 강조 색을 다시 고르세요."
         case .other: return "저장할 수 없는 설정이 있습니다. 표시와 입력 설정을 확인하세요."

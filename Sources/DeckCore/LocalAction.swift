@@ -11,6 +11,7 @@ public enum LocalAction: Codable, Hashable, Sendable {
     case folder(String)
     case url(String)
     case media(MediaAction)
+    case shortcut(ShortcutBinding)
 
     /// Syntax only. Does not look at the file system, so a missing target stays valid.
     public var isValid: Bool {
@@ -21,6 +22,7 @@ public enum LocalAction: Codable, Hashable, Sendable {
         case .folder(let path): Self.validPath(path)
         case .url(let text): Self.validURL(text)
         case .media: true
+        case .shortcut(let binding): binding.isValid
         }
     }
 

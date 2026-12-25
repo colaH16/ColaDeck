@@ -54,6 +54,14 @@ struct HAKeys {
     /// Delay of the climate folder on boards without common timing.
     static let threshold: TimeInterval = 0.65
 
+    /// The apps that the key's shortcuts may go to, as found at key-down. Nil if there was none to accept.
+    struct Shortcuts: Equatable {
+        var tap: ShortcutSnapshot?
+        var long: ShortcutSnapshot?
+
+        func recipient(longPress: Bool) -> ShortcutSnapshot? { longPress ? long : tap }
+    }
+
     /// Everything a delayed decision must still match when it is carried out.
     struct Press: Equatable {
         let key: Int
@@ -64,6 +72,7 @@ struct HAKeys {
         let generation: UInt64
         /// The OBS outputs at key-down.
         let outputs: OBSKeys.Targets
+        var shortcuts = Shortcuts()
 
         func action(longPress: Bool) -> KeyAction? { longPress ? entry.longAction : entry.action }
     }
@@ -102,9 +111,11 @@ struct HAKeys {
     }
 
     /// `held` holds the keys accepted by the current frame, `physical` all keys that are down.
+    /// `shortcuts` matters only for a new press. One in progress keeps those of its own key-down.
     mutating func input(down: Set<Int>, held: Set<Int>, physical: Set<Int>, entries: [Entry?],
                         commonTiming: Bool, settings: LongPressSettings = LongPressSettings(),
-                        generation: UInt64, outputs: OBSKeys.Targets, now: TimeInterval) -> Outcome {
+                        generation: UInt64, outputs: OBSKeys.Targets, shortcuts: Shortcuts = Shortcuts(),
+                        now: TimeInterval) -> Outcome {
         if let press {
             guard now.isFinite, now > press.started, down.isEmpty, physical.isSubset(of: [press.key]),
                   entries.indices.contains(press.key), entries[press.key] == press.entry else {
@@ -121,7 +132,7 @@ struct HAKeys {
               entries.indices.contains(key), let entry = entries[key], entry.kind == .regular else { return .none }
         let new = Press(key: key, entry: entry, started: now,
                         timing: .custom(entry, common: commonTiming, settings: settings),
-                        generation: generation, outputs: outputs)
+                        generation: generation, outputs: outputs, shortcuts: shortcuts)
         if entry.longAction != nil {
             guard physical == down else { return .none }
             press = new
@@ -137,5 +148,81 @@ struct HAKeys {
         case .discord?, .folder?, .previousPage?, .nextPage?, nil:
             return .none
         }
+    }
+}
+
+/// Finds the recipients of a key's shortcuts at key-down and sends the chosen one to the same app later.
+/// Each call sends at most once and never falls back to another app.
+@MainActor
+struct ShortcutKeys {
+    enum Outcome: Equatable {
+        case sent
+        /// With the reason to show.
+        case failed(String)
+        /// Not allowed on this screen, so nothing was asked.
+        case ignored
+    }
+
+    private let console: @MainActor () -> ConsoleSession
+    private let capture: @MainActor (ShortcutBinding) -> ShortcutSnapshot?
+    private let send: @MainActor (ShortcutBinding, ShortcutSnapshot?) -> String?
+    private let focus: ShortcutFocus?
+
+    /// The real `send` checks the console and the recipient again by itself.
+    init(focus: ShortcutFocus) {
+        self.init(console: { ConsoleSession.current() }, capture: { ShortcutDispatch().capture($0) },
+                  send: { ShortcutDispatch().send($0, expecting: $1) }, focus: focus)
+    }
+
+    /// For tests. Without `focus`, neither delays nor app changes during a press are checked here.
+    init(console: @escaping @MainActor () -> ConsoleSession,
+         capture: @escaping @MainActor (ShortcutBinding) -> ShortcutSnapshot?,
+         send: @escaping @MainActor (ShortcutBinding, ShortcutSnapshot?) -> String?,
+         focus: ShortcutFocus? = nil) {
+        self.console = console
+        self.capture = capture
+        self.send = send
+        self.focus = focus
+    }
+
+    /// Looks at running apps only for a single key with a shortcut, and only while both the screen
+    /// and the console are unlocked. `pressed` is the hardware time of the key-down. With `focus`,
+    /// a missing or old one finds nothing.
+    func recipients(down: Set<Int>, physical: Set<Int>, entries: [Entry?], screen: ConsoleSession,
+                    pressed: TimeInterval? = nil) -> HAKeys.Shortcuts {
+        guard screen == .unlocked, down.count == 1, physical == down, let key = down.first,
+              entries.indices.contains(key), let entry = entries[key], entry.kind == .regular
+        else { return HAKeys.Shortcuts() }
+        let tap = binding(entry.action), long = binding(entry.longAction)
+        guard tap != nil || long != nil, console() == .unlocked else { return HAKeys.Shortcuts() }
+        return HAKeys.Shortcuts(tap: tap.flatMap { find($0, pressed: pressed) },
+                                long: long.flatMap { find($0, pressed: pressed) })
+    }
+
+    /// Without a recipient from the key-down this always fails.
+    func run(_ binding: ShortcutBinding, for press: HAKeys.Press, longPress: Bool, screen: ConsoleSession) -> Outcome {
+        guard screen == .unlocked, binding.isValid else { return .ignored }
+        let recipient = press.shortcuts.recipient(longPress: longPress)
+        if let focus, let recipient, binding.target == .current,
+           !focus.isUnchanged(recipient, since: press.started) {
+            return .failed(ShortcutFailure.changed.rawValue)
+        }
+        guard let reason = send(binding, recipient) else { return .sent }
+        return .failed(reason)
+    }
+
+    /// Checks the delay for each binding, because finding the app of an earlier one can take a moment.
+    /// Changes of the front app matter only to a shortcut for the current app.
+    private func find(_ binding: ShortcutBinding, pressed: TimeInterval?) -> ShortcutSnapshot? {
+        guard let focus else { return capture(binding) }
+        guard let pressed, focus.isTimely(pressed), let app = capture(binding) else { return nil }
+        guard binding.target == .current else { return app }
+        focus.observe(app)
+        return focus.isUnchanged(app, since: pressed) ? app : nil
+    }
+
+    private func binding(_ action: KeyAction?) -> ShortcutBinding? {
+        guard case .local(.shortcut(let binding))? = action, binding.isValid else { return nil }
+        return binding
     }
 }

@@ -56,6 +56,9 @@ struct LocalExecutor {
             return true
         case .media(let media):
             return perform(media)
+        case .shortcut:
+            // Needs the recipient from the key-down, which only `ShortcutKeys` has.
+            return false
         }
     }
 
@@ -155,7 +158,8 @@ enum LocalPath {
         case .app(let path): target = resolve(path, as: .app)
         case .file(let path): target = resolve(path, as: .file)
         case .folder(let path): target = resolve(path, as: .folder)
-        case .url, .media: return .usable
+        // A shortcut opens nothing. Whether its app is running only matters at the key press.
+        case .url, .media, .shortcut: return .usable
         }
         guard target == nil, let path = action.path else { return .usable }
         return FileManager.default.fileExists(atPath: path) ? .unsupported : .missing

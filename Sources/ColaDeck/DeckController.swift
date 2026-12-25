@@ -295,6 +295,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var quotaBoard: AnyCancellable?
     private let launcher = ServiceLauncher()
     private let local = LocalDispatch()
+    /// Watches the front app only while a device is connected.
+    private let shortcutFocus = ShortcutFocus.mac()
+    private lazy var shortcuts = ShortcutKeys(focus: shortcutFocus)
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
     /// The latest question to the worker and what to do once it confirms the hold.
@@ -540,6 +543,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             DispatchQueue.main.async { [weak self] in self?.receive(event, from: id) }
         }
         worker = device
+        shortcutFocus.start()
         device.setBrightness(BrightnessSettings.load(from: .standard))
         device.start()
     }
@@ -613,7 +617,11 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             }
             let timed = keys.press != nil
             var outputs = OBSKeys.Targets()
+            var recipients = HAKeys.Shortcuts()
             if !timed {
+                // First, so that as little as possible can change after the key-down.
+                recipients = shortcuts.recipients(down: down, physical: physical, entries: screen.entries,
+                                                  screen: screen.session, pressed: time)
                 // Nothing may start until a key with a long press has been decided.
                 if !discord.hasPress, !obs.hasPress, down.count == 1, physical == held, down == held, let index = down.first,
                    screen.entries.indices.contains(index), let entry = screen.entries[index], entry.longAction == nil,
@@ -633,7 +641,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             }
             let outcome = keys.input(down: down, held: held, physical: physical, entries: screen.entries,
                                      commonTiming: board.usesCommonTiming, settings: board.timing,
-                                     generation: home.generation, outputs: outputs, now: time)
+                                     generation: home.generation, outputs: outputs, shortcuts: recipients,
+                                     now: time)
             follow(outcome, time: time)
             if !timed, let press = keys.press { startTimer(press, generation: id, revision: version) }
         case .ended, .brightnessFailed: break
@@ -752,6 +761,16 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             guard !launcher.consume(action, screen: screen.session) else { return }
             discord.run(binding, key: press.key, visible: press.entry.visible, screen: screen.session,
                         pressed: press.started, time: time)
+        case .local(.shortcut(let binding)):
+            switch shortcuts.run(binding, for: press, longPress: longPress, screen: screen.session) {
+            case .sent:
+                line.show("단축키 요청함", for: UUID())
+                feedback.mark(.stopRequested, key: press.key, started: press.started)
+            case .failed(let reason):
+                line.show(reason, for: UUID())
+                feedback.mark(.cancelled, key: press.key, started: press.started)
+            case .ignored: break
+            }
         case .local(let action):
             let request = UUID()
             let outcome = local.run(action, screen: screen.session) { [weak self] in
@@ -929,6 +948,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func finish() {
         baseFrame = nil
+        shortcutFocus.stop()
         displays.stop()
         feedback.clear()
         overlays.removeAll()
