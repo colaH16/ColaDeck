@@ -46,12 +46,15 @@ extension OBSAction {
     }
 
     /// Help for the integrated key, whose long press stops the output.
-    func integratedHelp(commonTiming: Bool) -> String {
+    func integratedHelp(timing: PressTiming) -> String {
         guard self != .launch else { return singleHelp }
-        let hold = commonTiming ? "0.7초 이상 2초 미만" : "1.5초 이상 4초 미만"
-        let limit = commonTiming ? "2초" : "4초"
         let stop = self == .buffer ? "저장 없이 버퍼를 종료합니다" : "녹화를 종료합니다"
-        return "짧게 누르면 \(singleHelp) \(hold)으로 누른 뒤 떼면 \(stop). \(limit)까지 누르면 취소됩니다."
+        let long = PressTiming.inspectorSeconds(timing.long)
+        if timing.actsWhileHeld {
+            return "짧게 누르면 \(singleHelp) \(long)가 되면 손을 떼기 전에 \(stop). 취소할 수 없습니다."
+        }
+        let cancel = PressTiming.inspectorSeconds(timing.cancel)
+        return "짧게 누르면 \(singleHelp) \(long) 이상 \(cancel) 미만으로 누른 뒤 떼면 \(stop). \(cancel)부터는 취소됩니다."
     }
 }
 
@@ -81,9 +84,12 @@ struct OBSEditor: View {
     }
 
     @ViewBuilder private func details(_ action: OBSAction) -> some View {
-        note(isIntegrated
-             ? action.integratedHelp(commonTiming: model.layout.usesCommonTiming)
-             : action.singleHelp)
+        if isIntegrated, let state = model.longPressState {
+            let help = action.integratedHelp(timing: state.timing)
+            note(state.needsConfirmation ? "저장 확인 후: \(help)" : help)
+        } else {
+            note(action.singleHelp)
+        }
         if action != .launch {
             note("OBS가 꺼져 있으면 첫 누름으로 실행만 합니다. 잠금 중에는 제어할 수 없습니다.")
         }

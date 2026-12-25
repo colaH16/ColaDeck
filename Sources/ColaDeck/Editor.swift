@@ -144,7 +144,7 @@ private struct TimingComparisonSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("누르기 시간이 바뀝니다").font(.title2.bold())
-            Text("길게 누르기를 직접 지정하면 모든 키가 같은 누르기 시간을 씁니다. 아래 키의 동작이 달라집니다. 확인하기 전에는 아무것도 저장하지 않습니다.")
+            Text("이 키를 저장하면 배치의 모든 키가 공통 롱클릭 타이밍을 씁니다. 아래 키의 동작이 달라집니다. 확인하기 전에는 아무것도 저장하지 않습니다.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ScrollView(.vertical) {
@@ -174,6 +174,7 @@ private struct EditorHeader: View {
     @State private var showingDiscord = false
     @State private var showingHA = false
     @State private var showingStartup = false
+    @State private var showingGeneral = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
@@ -199,8 +200,7 @@ private struct EditorHeader: View {
                 .sheet(isPresented: $showingOBS) { OBSSettings(obs: device.obs) }
             Button { showingDiscord = true } label: { Text("Discord") }
                 .sheet(isPresented: $showingDiscord) { DiscordSettings(discord: device.discord) }
-            Button { showingStartup = true } label: { Label("시작 설정", systemImage: "gearshape") }
-                .sheet(isPresented: $showingStartup) { StartupSettings() }
+            settingsMenu
             Button { showingHA = true } label: { Label("HA 설정", systemImage: "house") }
                 .sheet(isPresented: $showingHA) { HASettings(home: device.home) }
             Picker("보기", selection: $model.activeProfile) {
@@ -214,6 +214,23 @@ private struct EditorHeader: View {
         }
         .padding(.horizontal, 18)
         .frame(height: 54)
+        .sheet(isPresented: $showingGeneral) { LongPressSettingsView(model: model) }
+    }
+
+    /// One menu for the app's own settings keeps the header within the minimum window width.
+    private var settingsMenu: some View {
+        Menu {
+            Button("일반 설정…") {
+                if !model.readOnly { showingGeneral = true }
+            }
+            .disabled(model.readOnly)
+            Button("시작 설정…") { showingStartup = true }
+        } label: {
+            Label("설정", systemImage: "gearshape")
+        }
+        .fixedSize()
+        .help("일반 설정에서 롱클릭 타이밍을 바꿉니다. 일반 설정은 ‘배치 편집’에서만 열 수 있습니다.")
+        .sheet(isPresented: $showingStartup) { StartupSettings() }
     }
 }
 
@@ -870,14 +887,19 @@ private struct ActionSlotEditor: View {
             SectionLabel(text: mode == .hold ? "누르는 동안" : longPress ? "길게 누르기" : "짧게 누르기")
             picker
             detail
-            if mode == .press, let pending, pending != .unassigned, pending != action?.service {
+            if awaitsTarget {
                 ActionNote(text: pendingText, color: .orange)
             }
-            if longPress { LongPressNotes(model: model) }
+            if longPress { LongPressNotes(model: model, showsTiming: !awaitsTarget) }
         }
         .onChange(of: action) { _, new in
             if new != nil { pending = nil }
         }
+    }
+
+    private var awaitsTarget: Bool {
+        guard mode == .press, let pending else { return false }
+        return pending != .unassigned && pending != action?.service
     }
 
     private var picker: some View {
@@ -952,8 +974,108 @@ private struct ActionSlotEditor: View {
     }
 }
 
+/// The long press times of the selected key.
+struct LongPressState: Equatable {
+    /// What the saved key uses until the change is confirmed. Set only with `needsConfirmation`.
+    var previous: PressTiming?
+    /// What the key uses once the draft is saved.
+    var timing: PressTiming
+    /// Saving first asks to move the whole board from its old timing to the common one.
+    var needsConfirmation = false
+}
+
+extension EditorModel {
+    /// Nil if the draft has no long press, including keys that act for as long as they are held.
+    var longPressState: LongPressState? {
+        let current = self.draft
+        guard current.kind == .regular, !current.isHoldKey,
+              current.longAction != nil || (offersDefaultLong && !current.suppressDefaultLong) else { return nil }
+        let configured = PressTiming.configured(layout.timing, override: current.cancelOverride)
+        if layout.usesCommonTiming { return LongPressState(timing: configured) }
+        guard isDirty, current.cancelOverride != nil || !longOpensOwnPresets(current) else {
+            return LongPressState(timing: Self.legacyTiming(of: current))
+        }
+        var previous: PressTiming?
+        if let entry = selectedEntry, entry.longAction != nil || entry.integratedOBS != nil {
+            previous = Self.legacyTiming(of: TileDraft(entry: entry))
+        }
+        return LongPressState(previous: previous, timing: configured, needsConfirmation: true)
+    }
+
+    /// Whether the long press is a default that old boards already had.
+    private func longOpensOwnPresets(_ draft: TileDraft) -> Bool {
+        guard let action = draft.longAction else { return true }
+        guard case .folder(let id) = action, let climate = draft.climateBinding,
+              let source = layout.climateSource(id) else { return false }
+        return source.serverID == climate.serverID && source.entityID == climate.entityID
+    }
+
+    /// Expects a draft with a long press.
+    private static func legacyTiming(of draft: TileDraft) -> PressTiming {
+        if draft.climateBinding != nil {
+            // The default long press of a climate key is a folder, too.
+            guard let action = draft.longAction else { return .legacyClimate }
+            if case .folder = action { return .legacyClimate }
+        }
+        return draft.stopsOBSOnLongPress ? .legacyOBS : .common
+    }
+}
+
+extension PressTiming {
+    static func inspectorSeconds(_ value: TimeInterval) -> String {
+        String(format: "%.2f초", value)
+    }
+
+    var inspectorText: String {
+        let start = Self.inspectorSeconds(long)
+        if actsWhileHeld { return "\(start)가 되면 손을 떼기 전에 실행되며 취소할 수 없습니다." }
+        let end = Self.inspectorSeconds(cancel)
+        return "\(start) 이상 누르고 \(end)가 되기 전에 떼면 실행됩니다. \(end)부터는 취소됩니다."
+    }
+}
+
+/// Chooses whether holding on for too long cancels this key, and shows the resulting times.
+private struct LongPressTimingEditor: View {
+    @ObservedObject var model: EditorModel
+    let state: LongPressState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SectionLabel(text: "롱클릭 취소")
+            Picker("롱클릭 취소", selection: Binding(get: { model.draft.cancelOverride }, set: { choose($0) })) {
+                Text("롱클릭 취소 타이밍 기본값 따르기").tag(nil as Bool?)
+                Text("이 키는 항상 취소 사용").tag(Optional(true))
+                Text("이 키는 취소 사용 안 함").tag(Optional(false))
+            }
+            .labelsHidden()
+            if let previous = state.previous {
+                ActionNote(text: "현재(이전 누르기 시간): \(previous.inspectorText)")
+            }
+            ActionNote(text: timingText, color: state.timing.actsWhileHeld ? .orange : .secondary)
+            if state.needsConfirmation {
+                ActionNote(text: "저장하면 먼저 비교 화면을 보여 줍니다. 확인하면 이 배치의 모든 키가 공통 롱클릭 타이밍을 씁니다.")
+            }
+        }
+    }
+
+    private var timingText: String {
+        if state.needsConfirmation { return "저장 확인 후: \(state.timing.inspectorText)" }
+        if model.layout.usesCommonTiming { return state.timing.inspectorText }
+        return "이 배치는 이전 누르기 시간을 씁니다. \(state.timing.inspectorText)"
+    }
+
+    private func choose(_ value: Bool?) {
+        guard !model.readOnly else { return }
+        var draft = model.draft
+        draft.cancelOverride = value
+        model.draft = draft
+    }
+}
+
 private struct LongPressNotes: View {
     @ObservedObject var model: EditorModel
+    /// False while another long action is being chosen, whose timing is not known yet.
+    let showsTiming: Bool
 
     private var isDefault: Bool {
         model.draft.longAction == nil && !model.draft.suppressDefaultLong
@@ -965,8 +1087,8 @@ private struct LongPressNotes: View {
         } else if isDefault && model.draft.climateBinding != nil && model.offersDefaultLong {
             ActionNote(text: "저장하면 이 에어컨의 프리셋 폴더를 연결합니다. 이 키에 연결된 폴더가 없으면 새로 만듭니다.")
         }
-        if model.draft.longAction != nil {
-            timingNote
+        if showsTiming, let state = model.longPressState {
+            LongPressTimingEditor(model: model, state: state)
         }
     }
 
@@ -977,12 +1099,6 @@ private struct LongPressNotes: View {
             ActionNote(text: "OBS 기본 종료 동작을 대체했습니다. 짧게 누르기는 시작과 분할·저장만 하며, 이 키로는 종료할 수 없습니다.",
                        color: .orange)
         }
-    }
-
-    private var timingNote: some View {
-        ActionNote(text: model.layout.usesCommonTiming
-                   ? "0.7초 이상 누르고 2초가 되기 전에 떼면 실행됩니다. 2초를 넘기면 취소됩니다."
-                   : "이 배치는 이전 누르기 시간을 씁니다. 시간이 바뀌는 저장은 먼저 비교 화면을 보여 줍니다.")
     }
 }
 

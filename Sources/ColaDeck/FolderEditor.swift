@@ -10,15 +10,18 @@ extension TileDraft {
 
     /// Changes one gesture and keeps the other, except that a hold key cannot have a long press.
     /// A long press that was replaced or turned off stays off when the key stops being a hold key.
+    /// Removing the long press also removes its cancellation setting.
     mutating func bind(_ newAction: KeyAction?, longPress: Bool) {
         if longPress {
             longAction = newAction
             suppressDefaultLong = newAction == nil && hasBuiltInLong
+            if newAction == nil { cancelOverride = nil }
         } else {
             action = newAction
             if isHoldKey {
                 suppressDefaultLong = suppressDefaultLong || longAction != nil
                 longAction = nil
+                cancelOverride = nil
             }
         }
     }

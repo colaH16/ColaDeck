@@ -37,7 +37,7 @@ struct UnknownEntryField: Error {
 }
 
 private enum EntryField: String, CodingKey {
-    case tile, kind, visible, child, action, longAction, suppressDefaultLong
+    case tile, kind, visible, child, action, longAction, suppressDefaultLong, cancelOverride
 }
 
 /// Matches every key. A container keyed by `EntryField` would hide unknown ones.
@@ -66,6 +66,8 @@ extension Entry {
         longAction = try fields.decodeIfPresent(KeyAction.self, forKey: .longAction)
         // Absent before v5.
         suppressDefaultLong = try fields.decodeIfPresent(Bool.self, forKey: .suppressDefaultLong) ?? false
+        // Absent for keys that inherit the board's setting, and in v5 files from before it existed.
+        cancelOverride = try fields.decodeIfPresent(Bool.self, forKey: .cancelOverride)
     }
 
     public var ha: HABinding? {

@@ -14,6 +14,10 @@ final class OBSClient: ObservableObject {
     var ready: Bool { state.ready }
     var hasPress: Bool { keys.hasPress }
     var onFeedback: ((NeighborFeedback?) -> Void)?
+    /// Asks the USB worker whether the press of this key at this time is still held, and calls back
+    /// only if it is. Without it, the timer decides alone.
+    var confirmHold: ((Int, TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+    static let hintDuration: TimeInterval = 0.65
     private var pendingStops: [OBSRequest: Int] = [:]
     var onDisplayChange: (() -> Void)?
 
@@ -34,13 +38,22 @@ final class OBSClient: ObservableObject {
     private var displayScheduled = false
     private var latestRecordChange: TimeInterval = 0
     private var latestBufferChange: TimeInterval = 0
-    private var now: TimeInterval { HIDReport.now }
+    private let clock: @MainActor () -> TimeInterval
+    /// Waits before the next step of a hold.
+    private let pause: @MainActor (TimeInterval) async throws -> Void
+    private var now: TimeInterval { clock() }
     private var unlocked: Bool { !sleeping && session() == .unlocked }
 
     init(wireFactory: @escaping () -> any OBSWire = { OBSWebSocket() },
          vault: any OBSCredentialStore = OBSVault(),
          session: @escaping () -> ConsoleSession = ConsoleSession.current,
-         retryDelay: Duration = .seconds(2)) {
+         retryDelay: Duration = .seconds(2),
+         clock: @escaping @MainActor () -> TimeInterval = { HIDReport.now },
+         pause: @escaping @MainActor (TimeInterval) async throws -> Void = {
+             try await Task.sleep(for: .seconds($0))
+         }) {
+        self.clock = clock
+        self.pause = pause
         self.wireFactory = wireFactory
         self.vault = vault
         self.session = session
@@ -262,8 +275,10 @@ final class OBSClient: ObservableObject {
         if pending { scheduleDisplay() }
     }
 
+    /// `commonTiming` and `settings` belong to the board and apply to a press that starts here.
     func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], screen: ConsoleSession, time: TimeInterval,
-               wasClear: Bool = false) {
+               wasClear: Bool = false, commonTiming: Bool = false,
+               settings: LongPressSettings = LongPressSettings()) {
         physicalDown = !held.isEmpty
         // A key-up may have arrived during a frame repaint and been consumed by the worker.
         if !physicalDown || wasClear { waitForRelease = false }
@@ -279,12 +294,13 @@ final class OBSClient: ObservableObject {
         let origin = keys.pressedKey
         let wasHeld = hasPress
         let previousHint = keys.hint
-        let request = keys.input(down: down, held: held, entries: entries, state: state, now: time)
-        if !wasHeld && hasPress { scheduleHold(time) }
+        let request = keys.input(down: down, held: held, entries: entries, state: state,
+                                 commonTiming: commonTiming, settings: settings, now: time)
+        if !wasHeld, let timing = keys.pressTiming { scheduleHold(time, timing: timing, through: wire) }
         if let origin, previousHint != keys.hint || !hasPress {
             updateFeedback(origin)
         }
-        if wasHeld && !hasPress { hold?.cancel(); hold = nil }
+        if wasHeld && !hasPress { hold?.cancel(); hold = nil; expireHint() }
         if let request { perform(request, origin: origin, through: wire) }
         if previousHint != keys.hint || (wasHeld && !hasPress) { scheduleDisplay() }
     }
@@ -307,12 +323,6 @@ final class OBSClient: ObservableObject {
 
     private func latestChange(of action: OBSAction) -> TimeInterval {
         action == .record ? latestRecordChange : latestBufferChange
-    }
-
-    func use(_ timing: PressTiming) {
-        guard keys.timing != timing else { return }
-        cancelInput()
-        keys.timing = timing
     }
 
     /// What a key pressed at `time` may control. Taken at key-down and required by `runShort`.
@@ -347,21 +357,56 @@ final class OBSClient: ObservableObject {
         }
     }
 
-    private func scheduleHold(_ time: TimeInterval) {
+    private func scheduleHold(_ time: TimeInterval, timing: PressTiming, through wire: any OBSWire) {
         hold?.cancel()
         hold = Task {
-            for delay in [keys.timing.long, keys.timing.cancel] {
-                do { try await Task.sleep(for: .seconds(max(0, time + delay - now))) }
-                catch { return }
-                guard !Task.isCancelled, keys.hasPress else { return }
-                if unlocked, let origin = keys.pressedKey {
-                    let previous = keys.indication
-                    keys.elapsed(now: now)
-                    if previous != keys.indication { updateFeedback(origin) }
-                } else { cancelInput() }
+            for delay in timing.steps {
+                let due = time + delay
+                // A sleep can end slightly early on the HID clock.
+                while now < due {
+                    do { try await pause(due - now) } catch { return }
+                }
+                // Every path that ends the press also cancels this task.
+                guard !Task.isCancelled, let origin = keys.pressedKey else { return }
+                if timing.actsWhileHeld, let confirmHold {
+                    guard now - due < PressTiming.maxTimerDelay else { return }
+                    // Without an answer the press stays, and its release decides.
+                    confirmHold(origin, time) { [weak self] in
+                        guard let self, self.keys.pressedKey == origin, self.keys.pressStarted == time else { return }
+                        self.advanceHold(origin, due: due, timing: timing, through: wire)
+                        self.scheduleDisplay()
+                    }
+                    return
+                }
+                advanceHold(origin, due: due, timing: timing, through: wire)
                 scheduleDisplay()
             }
         }
+    }
+
+    /// The key-up that clears the hint can be lost while the worker paints a new frame.
+    private func expireHint() {
+        guard keys.hasLeftoverHint else { return }
+        // A new press or any cancellation also cancels this task.
+        hold = Task {
+            do { try await pause(Self.hintDuration) } catch { return }
+            guard !Task.isCancelled, keys.hasLeftoverHint else { return }
+            keys.clearLeftoverHint()
+            scheduleDisplay()
+        }
+    }
+
+    private func advanceHold(_ origin: Int, due: TimeInterval, timing: PressTiming, through wire: any OBSWire) {
+        guard unlocked, connection === wire else {
+            cancelInput()
+            return
+        }
+        if timing.actsWhileHeld && now - due >= PressTiming.maxTimerDelay { return }
+        let previous = keys.indication
+        let request = keys.elapsed(now: now, snapshot: OBSKeys.Snapshot(state))
+        if previous != keys.indication { updateFeedback(origin) }
+        if let request { perform(request, origin: origin, through: wire) }
+        expireHint()
     }
 
     private func refresh(_ previous: OBSState, duringInput: Bool = false) {

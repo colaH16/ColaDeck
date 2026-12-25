@@ -29,6 +29,9 @@ public struct Entry: Codable, Equatable, Sendable {
     public var longAction: KeyAction?
     /// Disables the long press built into some actions, such as stopping a recording.
     public var suppressDefaultLong = false
+    /// Whether holding too long cancels the long press; nil inherits `Board.timing`.
+    /// Regular keys only, and without effect while `Board.usesCommonTiming` is false.
+    public var cancelOverride: Bool?
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -96,9 +99,24 @@ public struct Board: Codable, Equatable, Sendable {
     public private(set) var pages: [UUID]
     public private(set) var normalStart: UUID
     public private(set) var lockedStart: UUID
+    /// False for boards converted from v2 through v4, which keep their old timing until the user switches.
     public var usesCommonTiming = true
+    /// Has no effect while `usesCommonTiming` is false. Checked by `validated()`.
+    public var timing: LongPressSettings {
+        get { customTiming ?? LongPressSettings() }
+        set { customTiming = newValue == LongPressSettings() ? nil : newValue }
+    }
+    /// Nil for the defaults, also in files from before this setting. `validated()` clears stored
+    /// defaults, so that boards with the same settings are equal.
+    private var customTiming: LongPressSettings?
     /// Stored in depth-first order from the pages, followed by folders that no page leads to.
     private var panels: [Panel]
+
+    private enum CodingKeys: String, CodingKey {
+        case pages, normalStart, lockedStart, usesCommonTiming
+        case customTiming = "timing"
+        case panels
+    }
 
     /// Creates a single root page of hidden regular keys, ignoring tiles past the last slot.
     /// Invalid tiles are kept rather than lost, and are reported by `validated()`.
@@ -336,6 +354,7 @@ public struct Board: Codable, Equatable, Sendable {
     /// If this throws, `location` is the panel or slot being checked, by position only.
     func validated(location: inout String?) throws -> Board {
         location = nil
+        guard timing.isValid else { throw BoardError.invalidStructure }
         guard panels.count <= Self.maxStoredPanels else { throw BoardError.panelLimitExceeded }
         let roots = Set(pages)
         guard roots.count == pages.count, roots.contains(normalStart), roots.contains(lockedStart) else {
@@ -424,6 +443,7 @@ public struct Board: Codable, Equatable, Sendable {
         location = nil
 
         var result = self
+        result.timing = timing
         result.panels = ordered
         return result
     }
@@ -432,6 +452,7 @@ public struct Board: Codable, Equatable, Sendable {
     private static func validateActions(of entry: inout Entry, in source: HABinding?) throws {
         guard entry.kind == .regular else {
             guard entry.action == nil, entry.longAction == nil, !entry.suppressDefaultLong,
+                  entry.cancelOverride == nil,
                   (entry.child != nil) == (entry.kind == .folder) else { throw BoardError.invalidStructure }
             return
         }
@@ -536,7 +557,7 @@ public struct Board: Codable, Equatable, Sendable {
                 location = "panels[\(source)].slots[\(index)]"
                 entry.tile = try entry.tile.validated()
                 guard entry.action == nil || entry.kind == .regular,
-                      entry.longAction == nil, !entry.suppressDefaultLong,
+                      entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
                       (entry.child != nil) == (entry.kind == .folder)
                 else { throw BoardError.invalidStructure }
                 switch entry.action {

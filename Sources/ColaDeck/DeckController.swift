@@ -150,6 +150,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private let launcher = ServiceLauncher()
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
+    /// The latest question to the worker and what to do once it confirms the hold.
+    private var holdCheck: (query: HoldQuery, confirmed: @MainActor () -> Void)?
     private struct Face: Hashable {
         var tile: Tile
         var state: String? = nil
@@ -187,6 +189,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             // A held custom key owns the hint around it.
             guard let self, self.keys.press == nil else { return }
             self.showFeedback(value)
+        }
+        obs.confirmHold = { [weak self] key, started, confirmed in
+            self?.confirmHold(key, started: started, then: confirmed)
         }
         obs.onDisplayChange = { [weak self] in self?.render(onlyIfChanged: true) }
         if UserDefaults.standard.bool(forKey: "restoreOBSOnLaunch") { obs.restore() }
@@ -237,7 +242,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     @objc private func sleeping() {
         worker?.suspend(true)
         showFeedback(nil)
-        keys = HAKeys()
+        resetKeys()
         launcher.cancel()
         obs.sleep(true)
         discord.sleep(true)
@@ -287,8 +292,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         launcher.cancel()
         obs.cancelInput()
         discord.cancelInput()
-        holdTimer?.cancel()
-        keys = HAKeys()
+        resetKeys()
         clearFeedback()
         baseFrame = nil
         pressed = []
@@ -319,14 +323,13 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         status = "MK.2 연결 중…"
         isConnected = true
         board = editor.layout
-        obs.use(.integratedOBS(common: board.usesCommonTiming))
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
             guard let self else { return }
             self.obs.cancelInput()
             self.discord.cancelInput()
-            self.keys = HAKeys()
+            self.resetKeys()
+            // New timing applies only to presses that start after this.
             self.board = layout
-            self.obs.use(.integratedOBS(common: layout.usesCommonTiming))
             self.screen.refresh(layout)
             self.render()
         }
@@ -350,8 +353,13 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         }
         guard !stopping, editor.diagnostic == nil else { return }
         switch event {
+        case .holding(let query):
+            guard let check = holdCheck, check.query == query else { return }
+            holdCheck = nil
+            guard query.generation == generation, query.revision == revision else { return }
+            check.confirmed()
         case .session(let state, let id):
-            keys = HAKeys()
+            resetKeys()
             launcher.cancel()
             obs.cancelInput()
             discord.cancelInput()
@@ -363,7 +371,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             pressed = held
             guard HIDReport.now - time < 0.5 else {
                 let interrupted = keys.press != nil
-                keys.cancel()
+                resetKeys()
                 launcher.cancel()
                 obs.cancelInput()
                 discord.cancelInput()
@@ -379,7 +387,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                    launcher.consume(entry, screen: screen.session) { return }
                 if !discord.hasPress {
                     obs.input(down: down, held: physical, entries: screen.entries, screen: screen.session,
-                              time: time, wasClear: wasClear)
+                              time: time, wasClear: wasClear, commonTiming: board.usesCommonTiming,
+                              settings: board.timing)
                 }
                 discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time)
                 if screen.press(down, physical: physical, board: board) {
@@ -389,8 +398,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 outputs = obs.targets(at: time)
             }
             let outcome = keys.input(down: down, held: held, physical: physical, entries: screen.entries,
-                                     commonTiming: board.usesCommonTiming, generation: home.generation,
-                                     outputs: outputs, now: time)
+                                     commonTiming: board.usesCommonTiming, settings: board.timing,
+                                     generation: home.generation, outputs: outputs, now: time)
             follow(outcome, time: time)
             if !timed, let press = keys.press { startTimer(press, generation: id, revision: version) }
         case .ended: break
@@ -400,15 +409,53 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private func startTimer(_ press: HAKeys.Press, generation id: UInt64, revision version: UInt64) {
         holdTimer?.cancel()
         holdTimer = Task { [weak self] in
-            for delay in [press.timing.long, press.timing.cancel] where delay.isFinite {
-                do { try await Task.sleep(for: .seconds(max(0, press.started + delay - HIDReport.now))) }
-                catch { return }
+            for delay in press.timing.steps {
+                let due = press.started + delay
+                // A sleep can end slightly early on the HID clock.
+                while HIDReport.now < due {
+                    do { try await Task.sleep(for: .seconds(due - HIDReport.now)) } catch { return }
+                }
                 guard !Task.isCancelled, let self, self.generation == id, self.revision == version,
                       self.keys.press == press, !self.stopping else { return }
                 let now = HIDReport.now
+                if press.timing.actsWhileHeld {
+                    guard now - due < PressTiming.maxTimerDelay else { return }
+                    // Without an answer the press stays, and its release decides.
+                    self.confirmHold(press.key, started: press.started) { [weak self] in
+                        self?.runHeld(press, due: due)
+                    }
+                    return
+                }
                 self.follow(self.keys.elapsed(now: now), time: now)
             }
         }
+    }
+
+    private func confirmHold(_ key: Int, started: TimeInterval, then confirmed: @escaping @MainActor () -> Void) {
+        guard let worker, !stopping else { return }
+        let query = HoldQuery(generation: generation, revision: revision, key: key, started: started)
+        holdCheck = (query, confirmed)
+        worker.confirm(query)
+    }
+
+    /// Runs the long action of a key that the worker has just confirmed as held.
+    private func runHeld(_ press: HAKeys.Press, due: TimeInterval) {
+        let now = HIDReport.now
+        // An input delivered before the confirmation may have decided or ended this press.
+        guard keys.press == press, !stopping, now - due < PressTiming.maxTimerDelay else { return }
+        guard ConsoleSession.current() == screen.session else {
+            resetKeys()
+            follow(.interrupted, time: now)
+            return
+        }
+        follow(keys.elapsed(now: now), time: now)
+    }
+
+    private func resetKeys() {
+        holdTimer?.cancel()
+        holdTimer = nil
+        holdCheck = nil
+        keys = HAKeys()
     }
 
     private func follow(_ outcome: HAKeys.Outcome, time: TimeInterval) {
@@ -585,8 +632,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         launcher.cancel()
         obs.cancelInput()
         discord.cancelInput()
-        holdTimer?.cancel()
-        keys = HAKeys()
+        resetKeys()
         visibleTiles = []
         deferredRevision = false
         observation = nil

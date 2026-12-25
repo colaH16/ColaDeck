@@ -9,10 +9,9 @@ extension Entry {
     }
 }
 
-/// AC-023. Only a fresh, unambiguous release can issue a recording or replay command.
+/// AC-023. Only a fresh, unambiguous release can issue a recording or replay command. The one
+/// exception is a key without cancellation, which stops the output once while it is held.
 struct OBSKeys {
-    var timing = PressTiming.legacyOBS
-
     struct Snapshot {
         var recording: OBSRecording?
         var buffer: Bool?
@@ -48,6 +47,7 @@ struct OBSKeys {
         let started: TimeInterval
         let action: OBSAction
         let target: Target
+        let timing: PressTiming
     }
 
     private var press: Press?
@@ -60,6 +60,9 @@ struct OBSKeys {
     private(set) var indication: Hint?
     var hint: String? { indication?.rawValue }
     var pressedKey: Int? { press?.key }
+    var pressStarted: TimeInterval? { press?.started }
+    /// The timing the current press started with.
+    var pressTiming: PressTiming? { press?.timing }
     private(set) var expiredOnRelease = false
     var hasPress: Bool { press != nil }
 
@@ -73,6 +76,14 @@ struct OBSKeys {
         indication = nil
     }
 
+    /// A cancelled hint with no press left. Its key-up may never arrive.
+    var hasLeftoverHint: Bool { press == nil && indication == .cancelled }
+
+    /// Leaves the hints of a held key alone.
+    mutating func clearLeftoverHint() {
+        if hasLeftoverHint { indication = nil }
+    }
+
     /// A custom key has no short command while recording is paused.
     mutating func showPaused() {
         cancel()
@@ -80,24 +91,37 @@ struct OBSKeys {
         indication = .paused
     }
 
-    /// Timers can warn or disarm, never send. A lost release expires here too.
-    mutating func elapsed(now: TimeInterval) {
-        guard let press else { return }
-        if now >= press.started + timing.cancel {
+    /// With cancellation, timers can warn or disarm, never send. A lost release expires here too.
+    /// Without it, this returns the stop command once, if the output is still the one at key-down.
+    @discardableResult
+    mutating func elapsed(now: TimeInterval, snapshot: Snapshot) -> OBSRequest? {
+        guard let press, now.isFinite else { return nil }
+        if now >= press.started + press.timing.cancel {
             self.press = nil
             indication = .cancelled
-        } else if now >= press.started + timing.long {
-            indication = press.target.output.longRequest == nil ? .cancelled : .warning
+            return nil
         }
+        guard now >= press.started + press.timing.long else { return nil }
+        let request = press.target.output.longRequest
+        guard press.timing.actsWhileHeld else {
+            indication = request == nil ? .cancelled : .warning
+            return nil
+        }
+        cancel()
+        guard snapshot.ready, Self.target(of: press.action, in: snapshot) == press.target else { return nil }
+        if request == nil { indication = .cancelled }
+        return request
     }
 
-    mutating func input(down: Set<Int>, held: Set<Int>, entries: [Entry?],
-                        state: OBSState, now: TimeInterval) -> OBSRequest? {
-        input(down: down, held: held, entries: entries, snapshot: Snapshot(state), now: now)
+    mutating func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], state: OBSState,
+                        commonTiming: Bool, settings: LongPressSettings, now: TimeInterval) -> OBSRequest? {
+        input(down: down, held: held, entries: entries, snapshot: Snapshot(state),
+              commonTiming: commonTiming, settings: settings, now: now)
     }
 
-    mutating func input(down: Set<Int>, held: Set<Int>, entries: [Entry?],
-                        snapshot: Snapshot, now: TimeInterval) -> OBSRequest? {
+    mutating func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], snapshot: Snapshot,
+                        commonTiming: Bool = false, settings: LongPressSettings = LongPressSettings(),
+                        now: TimeInterval) -> OBSRequest? {
         expiredOnRelease = false
         guard snapshot.ready, now.isFinite else {
             cancel()
@@ -110,18 +134,15 @@ struct OBSKeys {
                 cancel()
                 return nil
             }
-            guard held.isEmpty else {
-                elapsed(now: now)
-                return nil
-            }
+            guard held.isEmpty else { return elapsed(now: now, snapshot: snapshot) }
             cancel()
-            guard now < press.started + timing.cancel else {
+            guard now < press.started + press.timing.cancel else {
                 // The HID release can reach the main actor just before the timer.
                 expiredOnRelease = true
                 return nil
             }
             let output = press.target.output
-            if now >= press.started + timing.long { return output.longRequest }
+            if now >= press.started + press.timing.long { return output.longRequest }
             // Only a paused recording has no short command.
             if output == .recording(.paused) { indication = .paused }
             return output.shortRequest
@@ -130,9 +151,10 @@ struct OBSKeys {
         // A custom key shows the paused hint at key-down, so its own release must not clear it.
         if !down.isEmpty || (held.isEmpty && indication != .paused) { indication = nil }
         guard down.count == 1, down == held, let key = down.first,
-              let action = Self.action(at: key, in: entries),
+              entries.indices.contains(key), let entry = entries[key], let action = entry.integratedOBS,
               let target = Self.target(of: action, in: snapshot) else { return nil }
-        press = Press(key: key, started: now, action: action, target: target)
+        press = Press(key: key, started: now, action: action, target: target,
+                      timing: .integratedOBS(entry, common: commonTiming, settings: settings))
         lastAction = action
         return nil
     }

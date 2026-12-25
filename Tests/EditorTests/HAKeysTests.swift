@@ -8,6 +8,11 @@ struct HAKeysTests {
     private let folder = UUID()
     private let climate = HABinding(serverID: UUID(), entityID: "climate.room")
 
+    /// Tap and long actions of keys that follow the common timing in the same way.
+    private var pairs: [(KeyAction, KeyAction)] {
+        [(.ha(climate), .folder(folder)), (.obs(.record), .obs(.launch))]
+    }
+
     private func entry(_ tap: KeyAction?, long: KeyAction? = nil) -> Entry {
         var entry = Entry(tile: Tile(title: "방", symbol: "star", colorIndex: 1), visible: true)
         entry.action = tap
@@ -16,21 +21,81 @@ struct HAKeysTests {
     }
 
     private func input(_ keys: inout HAKeys, _ entry: Entry, down: Bool, at time: TimeInterval,
-                       common: Bool = true) -> HAKeys.Outcome {
+                       common: Bool = true, settings: LongPressSettings = LongPressSettings()) -> HAKeys.Outcome {
         let set: Set<Int> = down ? [0] : []
         return keys.input(down: set, held: set, physical: set, entries: [entry], commonTiming: common,
-                          generation: 1, outputs: OBSKeys.Targets(), now: time)
+                          settings: settings, generation: 1, outputs: OBSKeys.Targets(), now: time)
     }
 
     /// The outcome of a release at `end` for a press at 10.
-    private func release(_ entry: Entry, at end: TimeInterval, common: Bool = true) -> HAKeys.Outcome {
+    private func release(_ entry: Entry, at end: TimeInterval, common: Bool = true,
+                         settings: LongPressSettings = LongPressSettings()) -> HAKeys.Outcome {
         var keys = HAKeys()
-        #expect(input(&keys, entry, down: true, at: 10, common: common) == .none)
+        #expect(input(&keys, entry, down: true, at: 10, common: common, settings: settings) == .none)
         #expect(keys.press?.key == 0)
-        let outcome = input(&keys, entry, down: false, at: end, common: common)
+        let outcome = input(&keys, entry, down: false, at: end, common: common, settings: settings)
         #expect(keys.press == nil)
-        #expect(input(&keys, entry, down: false, at: end + 1, common: common) == .none)
+        #expect(input(&keys, entry, down: false, at: end + 1, common: common, settings: settings) == .none)
         return outcome
+    }
+
+    @Test func effectiveTiming() {
+        let off = LongPressSettings(recognition: 27, cancellation: 50, cancellationEnabled: false)
+        let on = LongPressSettings(recognition: 27, cancellation: 50)
+        let immediate = PressTiming(long: 0.27, cancel: .infinity, actsWhileHeld: true)
+        let limited = PressTiming(long: 0.27, cancel: 0.5)
+        #expect(PressTiming.configured(LongPressSettings()) == .common)
+        #expect(PressTiming.configured(on) == limited && PressTiming.configured(off) == immediate)
+        #expect(PressTiming.configured(on, override: false) == immediate)
+        #expect(PressTiming.configured(off, override: true) == limited)
+        // No timer may ever wait for an infinite delay.
+        #expect(immediate.steps == [0.27] && limited.steps == [0.27, 0.5])
+        #expect(PressTiming.legacyClimate.steps == [HAKeys.threshold])
+        var key = entry(.ha(climate), long: .folder(folder))
+        key.cancelOverride = true
+        #expect(PressTiming.custom(key, common: false, settings: off) == .legacyClimate)
+        #expect(PressTiming.integratedOBS(key, common: false, settings: off) == .legacyOBS)
+        #expect(PressTiming.custom(key, common: true, settings: off) == limited)
+    }
+
+    @Test(arguments: [(20, 50), (27, 50), (49, 50), (70, 200), (150, 300)])
+    func configuredBoundaries(_ recognition: Int, _ cancellation: Int) {
+        let settings = LongPressSettings(recognition: recognition, cancellation: cancellation)
+        let long = 10 + Double(recognition) / 100, limit = 10 + Double(cancellation) / 100
+        for (tap, held) in pairs {
+            let key = entry(tap, long: held)
+            #expect(action(release(key, at: long.nextDown, settings: settings)) == tap)
+            #expect(action(release(key, at: long, settings: settings)) == held)
+            #expect(action(release(key, at: limit.nextDown, settings: settings)) == held)
+            #expect(release(key, at: limit, settings: settings) == .cancelled(0))
+        }
+    }
+
+    @Test(arguments: [20, 27, 49, 70, 150])
+    func withoutCancellationRunsOnce(_ recognition: Int) {
+        let settings = LongPressSettings(recognition: recognition, cancellation: 300, cancellationEnabled: false)
+        let long = 10 + Double(recognition) / 100
+        for (tap, held) in pairs {
+            let key = entry(tap, long: held)
+            var keys = HAKeys()
+            #expect(input(&keys, key, down: true, at: 10, settings: settings) == .none)
+            #expect(keys.elapsed(now: long.nextDown) == .none)
+            #expect(action(keys.elapsed(now: long)) == held)
+            #expect(keys.elapsed(now: long + 1) == .none)
+            #expect(input(&keys, key, down: false, at: long + 2, settings: settings) == .none)
+            // A release that arrives before the timer decides instead of it.
+            #expect(action(release(key, at: long.nextDown, settings: settings)) == tap)
+            #expect(action(release(key, at: long, settings: settings)) == held)
+            #expect(action(release(key, at: 60, settings: settings)) == held)
+        }
+    }
+
+    @Test func settingsNeverDelayTapOnlyKeys() {
+        let settings = LongPressSettings(recognition: 150, cancellation: 300, cancellationEnabled: false)
+        var keys = HAKeys()
+        let key = entry(.ha(climate))
+        #expect(action(input(&keys, key, down: true, at: 10, settings: settings)) == .ha(climate))
+        #expect(keys.press == nil && keys.elapsed(now: 20) == .none)
     }
 
     private func action(_ outcome: HAKeys.Outcome) -> KeyAction? {

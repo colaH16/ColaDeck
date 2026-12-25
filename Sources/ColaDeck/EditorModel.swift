@@ -16,6 +16,8 @@ struct TileDraft: Equatable, Sendable {
     var action: KeyAction?
     var longAction: KeyAction?
     var suppressDefaultLong = false
+    /// Whether holding too long cancels this key. Nil follows the common setting.
+    var cancelOverride: Bool?
     var ha: HABinding? {
         get { if case .ha(let binding) = action { binding } else { nil } }
         set { if newValue != nil || ha != nil { action = newValue.map(KeyAction.ha) } }
@@ -49,6 +51,8 @@ struct TileDraft: Equatable, Sendable {
         action = entry.action
         longAction = entry.longAction
         suppressDefaultLong = entry.suppressDefaultLong
+        // Older saves may have left a setting behind after the long press was removed.
+        cancelOverride = entry.hasLongPress ? entry.cancelOverride : nil
     }
 
     var trimmedTitle: String {
@@ -72,6 +76,7 @@ struct TileDraft: Equatable, Sendable {
             entry.action = action
             entry.longAction = longAction
             entry.suppressDefaultLong = suppressDefaultLong
+            entry.cancelOverride = cancelOverride
             if var preset {
                 preset.item.title = tile.title
                 preset.item.visible = visible
@@ -84,6 +89,10 @@ struct TileDraft: Equatable, Sendable {
         }
         return entry
     }
+}
+
+private extension Entry {
+    var hasLongPress: Bool { longAction != nil || integratedOBS != nil }
 }
 
 struct EditorStatus: Equatable, Sendable {
@@ -412,6 +421,36 @@ final class EditorModel: ObservableObject {
         return true
     }
 
+    /// Saves reviewed press timing for the whole board, only if the board is still `expected`.
+    /// Keys keep their own settings, and unsaved input stays as it is.
+    @discardableResult
+    func applyTiming(_ settings: LongPressSettings, expected: Board) -> Bool {
+        guard !readOnly else {
+            if isProtected { status = protectedStatus }
+            return false
+        }
+        guard settings.isValid else {
+            return reject("누르기 시간을 확인하세요. 취소 시간은 길게 인식 시간보다 길어야 합니다.")
+        }
+        guard pendingSave == nil, timingComparison == nil else {
+            return reject("확인을 기다리는 키가 있습니다. 먼저 저장하거나 취소하세요.")
+        }
+        guard layout == expected else {
+            return reject("배치가 바뀌어 저장하지 않았습니다. 다시 확인하고 적용하세요.")
+        }
+        guard !layout.usesCommonTiming || layout.timing != settings else {
+            status = EditorStatus(kind: .info, text: "누르기 시간이 이미 같습니다.")
+            return true
+        }
+        let saved = commit { next in
+            next.timing = settings
+            next.usesCommonTiming = true
+        }
+        guard saved else { return false }
+        status = EditorStatus(kind: .success, text: "누르기 시간을 저장했습니다.")
+        return true
+    }
+
     /// Gives the selected key its own copy of the folder it opens. Other keys keep the original.
     func copyHere(longPress: Bool) {
         guard !readOnly else { return }
@@ -467,6 +506,7 @@ final class EditorModel: ObservableObject {
         updated.action = nil
         updated.longAction = nil
         updated.suppressDefaultLong = false
+        updated.cancelOverride = nil
         updated.visible = false
         switch kind {
         case .regular: break
@@ -506,6 +546,8 @@ final class EditorModel: ObservableObject {
            opensPresets(of: ha, saved.longAction) {
             new.longAction = saved.longAction
         }
+        // A later long press must not inherit the setting of a removed one.
+        if !keepsLongPress(new, replacing: selectedEntry) { new.cancelOverride = nil }
         return new
     }
 
@@ -557,10 +599,16 @@ final class EditorModel: ObservableObject {
             _ = reject("누르는 동안만 적용되는 Discord 키에는 길게 동작을 함께 쓸 수 없습니다.")
             return
         }
-        if !layout.usesCommonTiming, hasCustomLong(current) {
+        if !layout.usesCommonTiming, needsCommonTiming(current, replacing: layout.slots(slot.page)[slot.index]) {
+            var next = layout
+            do {
+                try apply(current, at: slot, switchingTiming: true, to: &next)
+            } catch {
+                status = EditorStatus(kind: .failure, text: Self.message(for: error))
+                return
+            }
             pendingSave = PendingSave(slot: slot, draft: current, board: layout)
-            timingComparison = TimingComparison.text(board: layout, saving: current.trimmedTitle,
-                                                     at: slot.index, on: slot.page)
+            timingComparison = TimingComparison.text(board: layout, saving: next, at: slot.index, on: slot.page)
             status = EditorStatus(kind: .info, text: "바뀌는 누르기 시간을 확인하세요. 아직 저장하지 않았습니다.")
             return
         }
@@ -590,31 +638,51 @@ final class EditorModel: ObservableObject {
         if timingComparison != nil { timingComparison = nil }
     }
 
+    /// Whether a board with the old delays must switch before this key can work as entered.
+    private func needsCommonTiming(_ draft: TileDraft, replacing old: Entry?) -> Bool {
+        if hasCustomLong(draft) { return true }
+        guard keepsLongPress(draft, replacing: old) else { return false }
+        // The old delays ignore the key's own cancellation setting.
+        return draft.cancelOverride != old.flatMap { TileDraft(entry: $0).cancelOverride }
+    }
+
+    /// Whether the key has a long press once saved, including defaults that saving fills in.
+    private func keepsLongPress(_ draft: TileDraft, replacing old: Entry?) -> Bool {
+        let resolved = resolvingDefaultLong(draft, replacing: old)
+        return resolved.entry.hasLongPress || climateNeedingFolder(resolved, replacing: old) != nil
+    }
+
     /// The preset folder of a climate key already had its own delay before common timing.
     private func hasCustomLong(_ draft: TileDraft) -> Bool {
         guard draft.kind == .regular, let action = draft.longAction else { return false }
         return !(draft.ha.map { opensPresets(of: $0, action) } ?? false)
     }
 
+    /// The default of an unchanged climate is the preset folder it already opens.
+    private func resolvingDefaultLong(_ draft: TileDraft, replacing old: Entry?) -> TileDraft {
+        guard let ha = defaultLongClimate(draft), Self.sameTarget(old?.action, draft.action),
+              opensPresets(of: ha, old?.longAction) else { return draft }
+        var resolved = draft
+        resolved.longAction = old?.longAction
+        return resolved
+    }
+
+    /// Stores the draft in a copy of `layout`, with the preset folder it needs.
+    private func apply(_ draft: TileDraft, at slot: SlotKey, switchingTiming: Bool, to board: inout Board) throws {
+        let old = board.slots(slot.page)[slot.index]
+        let resolved = resolvingDefaultLong(draft, replacing: old)
+        var entry = resolved.entry
+        if let climate = climateNeedingFolder(resolved, replacing: old) {
+            entry.longAction = .folder(try board.createFolder(name: entry.tile.title, climate: climate))
+        }
+        if !entry.hasLongPress { entry.cancelOverride = nil }
+        if switchingTiming { board.usesCommonTiming = true }
+        try board.set(entry, at: slot.index, on: slot.page)
+    }
+
     private func write(_ draft: TileDraft, at slot: SlotKey, switchingTiming: Bool = false) {
         let old = layout.slots(slot.page)[slot.index]
-        var draft = draft
-        // The default of an unchanged climate is the preset folder it already opens.
-        if let ha = defaultLongClimate(draft), Self.sameTarget(old?.action, draft.action),
-           opensPresets(of: ha, old?.longAction) {
-            draft.longAction = old?.longAction
-        }
-        let entryDraft = draft
-        let climate = climateNeedingFolder(entryDraft, replacing: old)
-        let saved = commit { next in
-            var entry = entryDraft.entry
-            if let climate {
-                entry.longAction = .folder(try next.createFolder(name: entry.tile.title, climate: climate))
-            }
-            if switchingTiming { next.usesCommonTiming = true }
-            try next.set(entry, at: slot.index, on: slot.page)
-        }
-        guard saved else { return }
+        guard commit({ try apply(draft, at: slot, switchingTiming: switchingTiming, to: &$0) }) else { return }
         drafts[slot] = nil
         let verb = old != nil ? "저장했습니다" : "추가했습니다"
         status = EditorStatus(kind: .success, text: "\(slot.index + 1)번 키를 \(verb).")
@@ -802,9 +870,11 @@ final class EditorModel: ObservableObject {
                    saved.action == draft.action || Self.sameTarget(saved.action, draft.action) {
                     updated.longAction = saved.longAction
                     updated.suppressDefaultLong = saved.suppressDefaultLong
+                    updated.cancelOverride = TileDraft(entry: saved).cancelOverride
                 } else {
                     updated.longAction = nil
                     updated.suppressDefaultLong = updated.hasBuiltInLong
+                    updated.cancelOverride = nil
                 }
             }
             if updated != draft { drafts[slot] = updated }

@@ -13,11 +13,33 @@ struct PressTiming: Equatable {
     static let legacyOBS = PressTiming(long: 1.5, cancel: 4)
     static let legacyClimate = PressTiming(long: HAKeys.threshold, cancel: .infinity, actsWhileHeld: true)
 
+    /// Without cancellation there is nothing to wait for, so the long action runs once at `long`.
+    static func configured(_ settings: LongPressSettings, override: Bool? = nil) -> PressTiming {
+        let long = TimeInterval(settings.recognition) / 100
+        guard settings.allowsCancellation(override) else {
+            return PressTiming(long: long, cancel: .infinity, actsWhileHeld: true)
+        }
+        return PressTiming(long: long, cancel: TimeInterval(settings.cancellation) / 100)
+    }
+
+    /// When a timer has something to do. Never contains an infinite delay.
+    var steps: [TimeInterval] { [long, cancel].filter(\.isFinite) }
+
+    /// How late a timer may still act on a held key. After a longer stall the key may have been
+    /// released without a report yet, so only a real release can decide.
+    static let maxTimerDelay: TimeInterval = 0.5
+
     static func integratedOBS(common: Bool) -> PressTiming { common ? .common : .legacyOBS }
 
+    /// Settings and overrides apply only once the board uses common timing.
+    static func integratedOBS(_ entry: Entry, common: Bool, settings: LongPressSettings) -> PressTiming {
+        common ? .configured(settings, override: entry.cancelOverride) : .legacyOBS
+    }
+
     /// For a key with its own long action.
-    static func custom(_ entry: Entry, common: Bool) -> PressTiming {
-        if common { return .common }
+    static func custom(_ entry: Entry, common: Bool,
+                       settings: LongPressSettings = LongPressSettings()) -> PressTiming {
+        if common { return .configured(settings, override: entry.cancelOverride) }
         if case .folder? = entry.longAction, entry.ha?.entityID.hasPrefix("climate.") == true { return .legacyClimate }
         return entry.obs == .record || entry.obs == .buffer ? .legacyOBS : .common
     }
@@ -79,8 +101,8 @@ struct HAKeys {
 
     /// `held` holds the keys accepted by the current frame, `physical` all keys that are down.
     mutating func input(down: Set<Int>, held: Set<Int>, physical: Set<Int>, entries: [Entry?],
-                        commonTiming: Bool, generation: UInt64, outputs: OBSKeys.Targets,
-                        now: TimeInterval) -> Outcome {
+                        commonTiming: Bool, settings: LongPressSettings = LongPressSettings(),
+                        generation: UInt64, outputs: OBSKeys.Targets, now: TimeInterval) -> Outcome {
         if let press {
             guard now.isFinite, now > press.started, down.isEmpty, physical.isSubset(of: [press.key]),
                   entries.indices.contains(press.key), entries[press.key] == press.entry else {
@@ -95,7 +117,8 @@ struct HAKeys {
 
         guard now.isFinite, down.count == 1, held == down, let key = down.first,
               entries.indices.contains(key), let entry = entries[key], entry.kind == .regular else { return .none }
-        let new = Press(key: key, entry: entry, started: now, timing: .custom(entry, common: commonTiming),
+        let new = Press(key: key, entry: entry, started: now,
+                        timing: .custom(entry, common: commonTiming, settings: settings),
                         generation: generation, outputs: outputs)
         if entry.longAction != nil {
             guard physical == down else { return .none }

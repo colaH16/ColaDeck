@@ -34,6 +34,16 @@ private final class EventLog: @unchecked Sendable {
             return Input(generation: generation, revision: revision, down: down, highlighted: highlighted)
         }
     }
+    /// Inputs as "keys" and confirmations as "holding", in delivery order.
+    var order: [String] {
+        lock.withLock { events }.compactMap { event -> String? in
+            switch event {
+            case let .input(_, _, _, _, physical, _, _): return "\(physical.sorted())"
+            case let .holding(hold): return "holding \(hold.key)"
+            case .session, .ended: return nil
+            }
+        }
+    }
     var generations: [UInt64] {
         lock.withLock { events }.compactMap {
             guard case let .session(_, generation) = $0 else { return nil }
@@ -274,6 +284,79 @@ extension DeckWorkerTests {
             expected += try imageWrites(key: 0, byte: byte)
         }
         XCTAssertEqual(device.writes, expected + [reset])
+    }
+}
+
+// A held key may act only after every waiting report has been read.
+extension DeckWorkerTests {
+    /// Presses key 0, asks about it after `change`, and gives the worker two more ticks.
+    private func holdOrder(drain: @escaping (FakeTransport) -> Bool = { _ in true },
+                           change: (DeckWorker, FakeTransport, inout HoldQuery) -> Void = { _, _, _ in })
+        -> (order: [String], drains: Int) {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        var query = HoldQuery(generation: 1, revision: 1, key: 0, started: 0)
+        var step = 0, drains = 0
+        XCTAssertNil(worker.run(device, session: { device.console }, drain: {
+            drains += 1
+            return drain(device)
+        }, pump: {
+            step += 1
+            switch step {
+            case 1:
+                query.started = HIDReport.now
+                device.press([0], at: query.started)
+            case 2:
+                change(worker, device, &query)
+                worker.confirm(query)
+            case 3: break
+            default: worker.stop()
+            }
+        }))
+        return (log.order, drains)
+    }
+
+    func testHoldIsConfirmedOnceWithoutAnotherReport() {
+        let result = holdOrder()
+        XCTAssertEqual(result.order, ["[0]", "holding 0"])
+        XCTAssertEqual(result.drains, 1)
+    }
+
+    func testReleaseStillInTheRunLoopIsDeliveredInsteadOfAConfirmation() {
+        let result = holdOrder(drain: { $0.press([]); return true })
+        XCTAssertEqual(result.order, ["[0]", "[]"])
+        // More reports may be waiting, so nothing is confirmed.
+        XCTAssertEqual(holdOrder(drain: { _ in false }).order, ["[0]"])
+    }
+
+    func testHoldIsNotConfirmedForAnythingButTheSamePress() {
+        let next = frame(1, 2, byte: 2)
+        typealias Change = (DeckWorker, FakeTransport, inout HoldQuery) -> Void
+        let queryCases: [(String, Change)] = [
+            ("key", { _, _, query in query.key = 1 }),
+            ("press", { _, _, query in query.started -= 0.001 }),
+            ("generation", { _, _, query in query.generation = 2 }),
+            ("revision", { _, _, query in query.revision = 2 }),
+        ]
+        let deviceCases: [(String, Change)] = [
+            ("released", { _, device, _ in device.press([]) }),
+            ("pressed again", { _, device, _ in device.press([]); device.press([0]) }),
+            ("chord", { _, device, _ in device.press([0, 1]) }),
+            ("after chord", { _, device, _ in device.press([0, 5]); device.press([0]) }),
+            ("locked", { _, device, _ in device.console = .locked }),
+        ]
+        let workerCases: [(String, Change)] = [
+            ("suspended", { worker, _, _ in worker.suspend(true) }),
+            ("stopped", { worker, _, _ in worker.stop() }),
+            ("new layout", { worker, _, _ in worker.present(next) }),
+            ("asked for new layout", { worker, _, query in worker.present(next); query.revision = 2 }),
+        ]
+        for (name, change) in queryCases + deviceCases + workerCases {
+            let order = holdOrder(change: change).order
+            XCTAssertEqual(order.first, "[0]", name)
+            XCTAssertFalse(order.contains { $0.hasPrefix("holding") }, name)
+        }
     }
 }
 
