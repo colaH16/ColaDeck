@@ -150,10 +150,10 @@ struct OBSClientTests {
         client.connect(port: 4556, password: "mock-obs-login", remember: remember)
     }
 
-    // Keep both persisted replay actions on distinct physical keys.
+    // Two replay keys, as on boards that had separate buffer and save keys before v4.
     private func input(_ client: OBSClient, key: Int? = nil, screen: ConsoleSession = .unlocked,
                        time: TimeInterval = HIDReport.now, continuing: Bool = false) {
-        let actions: [OBSAction] = [.record, .saveReplay, .buffer]
+        let actions: [OBSAction] = [.record, .buffer, .buffer]
         let entries: [Entry?] = actions.map { action in
             var entry = Entry(tile: Tile(title: "OBS", symbol: "video", colorIndex: 0), visible: true)
             entry.obs = action
@@ -366,7 +366,7 @@ struct OBSClientTests {
         #expect(host.first.controls == [.saveReplay])
     }
 
-    // Exercise both saved key types through the full client, including the
+    // Exercise both replay keys through the full client, including the
     // status recheck. Synthetic key-up timestamps avoid racing the hold timer.
     @Test(arguments: [1, 2], [false, true])
     func replayActsOnlyOnRelease(key: Int, active: Bool) async throws {
@@ -437,7 +437,7 @@ struct OBSClientTests {
         #expect(client.hasPress && host.first.controls.isEmpty)
         #expect(feedback.last == .some(warning))
         let tile = Tile(title: "OBS", symbol: "video", colorIndex: 0)
-        for action in [OBSAction.record, .buffer, .saveReplay] {
+        for action in [OBSAction.record, .buffer] {
             let isTarget = (key == 0) == (action == .record)
             let label = client.face(tile, action: action, locked: false).1
             #expect((label == "떼면 종료") == isTarget)
@@ -591,7 +591,7 @@ struct OBSClientTests {
 
     enum HoldEnd: CaseIterable, Sendable { case timeout, cancelled, externalChange }
 
-    @Test(arguments: [OBSAction.record, .buffer, .saveReplay], HoldEnd.allCases)
+    @Test(arguments: [OBSAction.record, .buffer], HoldEnd.allCases)
     func feedbackTracksTheHeldKeyAndClearsOnInterruption(action: OBSAction, end: HoldEnd) async throws {
         let host = ClientTestHost()
         let client = host.client()

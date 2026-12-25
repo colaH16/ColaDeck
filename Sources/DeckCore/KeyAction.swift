@@ -1,7 +1,7 @@
 import Foundation
 
 public enum OBSAction: String, Codable, Sendable, CaseIterable {
-    case launch, buffer, saveReplay, record
+    case launch, buffer, record
 }
 
 /// Navigation belongs to the board. A regular key can have only one service action.
@@ -11,11 +11,41 @@ public enum KeyAction: Codable, Equatable, Sendable {
     case obs(OBSAction)
 }
 
-extension CodingUserInfoKey {
-    static let boardVersion = CodingUserInfoKey(rawValue: "ColaDeck.boardVersion")!
+/// An entry inside a larger file has a field this version does not know.
+/// Holds only the entry's position, never the field's name.
+struct UnknownEntryField: Error {
+    let codingPath: [any CodingKey]
+}
+
+private enum EntryField: String, CodingKey {
+    case tile, kind, visible, child, action
+}
+
+/// Matches every key. A container keyed by `EntryField` would hide unknown ones.
+private struct AnyField: CodingKey {
+    let stringValue: String
+    var intValue: Int? { nil }
+
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
 }
 
 extension Entry {
+    /// Rejects unknown fields, including the separate action fields used before v3.
+    public init(from decoder: any Decoder) throws {
+        let stored = try decoder.container(keyedBy: AnyField.self).allKeys
+        guard stored.allSatisfy({ EntryField(rawValue: $0.stringValue) != nil }) else {
+            if decoder.codingPath.isEmpty { throw BoardError.invalidStructure }
+            throw UnknownEntryField(codingPath: decoder.codingPath)
+        }
+        let fields = try decoder.container(keyedBy: EntryField.self)
+        self.init(tile: try fields.decode(Tile.self, forKey: .tile),
+                  kind: try fields.decode(KeyKind.self, forKey: .kind),
+                  visible: try fields.decode(Bool.self, forKey: .visible))
+        child = try fields.decodeIfPresent(UUID.self, forKey: .child)
+        action = try fields.decodeIfPresent(KeyAction.self, forKey: .action)
+    }
+
     public var ha: HABinding? {
         get { if case .ha(let binding) = action { binding } else { nil } }
         set { if newValue != nil || ha != nil { action = newValue.map(KeyAction.ha) } }
@@ -27,50 +57,5 @@ extension Entry {
     public var obs: OBSAction? {
         get { if case .obs(let binding) = action { binding } else { nil } }
         set { if newValue != nil || obs != nil { action = newValue.map(KeyAction.obs) } }
-    }
-
-    private enum Keys: CodingKey {
-        case tile, kind, visible, child, action, ha, discord, launchOBS
-    }
-
-    public init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: Keys.self)
-        self.init(tile: try values.decode(Tile.self, forKey: .tile),
-                  kind: try values.decode(KeyKind.self, forKey: .kind),
-                  visible: try values.decode(Bool.self, forKey: .visible))
-        child = try values.decodeIfPresent(UUID.self, forKey: .child)
-        if decoder.userInfo[.boardVersion] as? Int == 3 {
-            guard !values.contains(.ha), !values.contains(.discord), !values.contains(.launchOBS)
-            else { throw BoardError.invalidStructure }
-            action = try values.decodeIfPresent(KeyAction.self, forKey: .action)
-        } else {
-            guard !values.contains(.action) else { throw BoardError.invalidStructure }
-            let legacy: [KeyAction] = try [
-                values.decodeIfPresent(HABinding.self, forKey: .ha).map(KeyAction.ha),
-                values.decodeIfPresent(DiscordBinding.self, forKey: .discord).map(KeyAction.discord),
-                values.decodeIfPresent(Bool.self, forKey: .launchOBS) == true ? .obs(.launch) : nil
-            ].compactMap { $0 }
-            guard legacy.count <= 1 else { throw BoardError.invalidStructure }
-            action = legacy.first
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var values = encoder.container(keyedBy: Keys.self)
-        try values.encode(tile, forKey: .tile)
-        try values.encode(kind, forKey: .kind)
-        try values.encode(visible, forKey: .visible)
-        try values.encodeIfPresent(child, forKey: .child)
-        if encoder.userInfo[.boardVersion] as? Int == 3 {
-            try values.encodeIfPresent(action, forKey: .action)
-        } else {
-            switch action {
-            case .ha(let binding): try values.encode(binding, forKey: .ha)
-            case .discord(let binding): try values.encode(binding, forKey: .discord)
-            case .obs(.launch): try values.encode(true, forKey: .launchOBS)
-            case .obs: throw BoardError.invalidStructure
-            case nil: break
-            }
-        }
     }
 }

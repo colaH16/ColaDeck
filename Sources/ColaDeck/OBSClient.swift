@@ -368,7 +368,7 @@ final class OBSClient: ObservableObject {
         var face = tile
         let record = action == .record
         let badge = record ? state.recordBadge : state.bufferBadge
-        if keys.feedbackAction == action.unified, let hint = keys.hint {
+        if keys.feedbackAction == action, let hint = keys.hint {
             if keys.indication == .warning { face.title = "유지 시 취소"; face.colorIndex = 4 }
             return (face, hint)
         }

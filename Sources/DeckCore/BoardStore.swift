@@ -1,35 +1,40 @@
+import CryptoKit
 import Foundation
 
 public enum BoardStoreError: LocalizedError, Equatable, Sendable {
-    /// The file on disk is not the one the caller started from.
+    /// The file on disk is not the one the caller started from, or still needs `load()` to convert it.
     case conflict
     /// Written bytes could not be read back unchanged.
     case unverifiedWrite
+    /// Symbolic links, folders and special files are never followed or replaced.
+    case notRegularFile
+    case tooLarge
 
     public var errorDescription: String? {
         switch self {
         case .conflict: "다른 곳에서 보드가 변경되었습니다. 다시 불러온 후 시도해 주세요."
         case .unverifiedWrite: "저장한 내용을 확인할 수 없어 변경하지 않았습니다."
+        case .notRegularFile: "보드 파일이 일반 파일이 아니어서 사용할 수 없습니다."
+        case .tooLarge: "보드가 허용된 크기를 넘었습니다."
         }
     }
 }
 
-/// v1 files are read only for migration. No previous lock visibility is inferred.
-/// v2 files stay v2 until a board needs v3, and v3 files are never downgraded.
+/// Stores a board as v4 JSON. Older files are input only, and only `load()` converts them:
+/// `board.json` v2 or v3 is replaced in place, and v1 `layout.json` is imported when there is
+/// no `board.json`. The v1 file itself is left untouched.
+///
+/// Edges worth knowing:
+/// - A `board.json` that exists but cannot be used is an error, never a reason to import v1.
+///   If it is deleted, however, a remaining `layout.json` is imported again.
+/// - ColaDeck processes exclude each other with a folder lock. Other programs do not take it,
+///   so the bytes are compared again right before the rename. A write that lands between
+///   those two calls cannot be detected.
+/// - A failure after the rename does not roll back, since that could undo a newer write.
 public struct BoardStore: Sendable {
-    private struct Header: Decodable {
-        let version: Int
-    }
-
-    private struct File: Codable {
-        let version: Int
-        let board: Board
-    }
-
-    private struct Snapshot {
-        let data: Data
-        let version: Int
-        let board: Board
+    private struct Source {
+        let url: URL
+        let stored: StoredBoard
     }
 
     private static let sizeLimit = 512 * 1024
@@ -38,105 +43,162 @@ public struct BoardStore: Sendable {
 
     private let url: URL
     private let legacyURL: URL
+    /// Lets tests interfere at the last moment before the file is replaced.
+    private let beforeCommit: @Sendable () throws -> Void
 
     public init(url: URL) {
+        self.init(url: url, beforeCommit: {})
+    }
+
+    init(url: URL, beforeCommit: @escaping @Sendable () throws -> Void) {
         self.url = url
         self.legacyURL = url.deletingLastPathComponent().appending(path: "layout.json")
+        self.beforeCommit = beforeCommit
     }
 
+    /// Returns the stored board, first converting an older file, or the sample if there is none.
+    /// Every failure is a `BoardMigrationFailure`.
     public func load() throws -> Board {
-        try checkLocation()
-        return try snapshot()?.board ?? legacyBoard()
+        do {
+            try checkLocation()
+        } catch {
+            throw BoardMigrationFailure(.invalidLocation, .read)
+        }
+        guard let source = try readSource() else { return Self.fresh }
+        guard source.stored.version < StoredBoard.currentVersion else { return source.stored.board }
+        return try migrate(from: source.stored.version)
     }
 
-    /// Used before committing a draft so the editor can explain the first migration.
-    public func usesV3() throws -> Bool {
-        try checkLocation()
-        guard let data = try Self.bytes(at: url) else { return false }
-        return try JSONDecoder().decode(Header.self, from: data).version == 3
-    }
-
-    /// Replaces any valid stored board. Unreadable or unsupported files are never overwritten.
+    /// Replaces any valid v4 board. Unreadable or unconverted files are never overwritten.
     public func save(_ board: Board) throws {
         try write(board, replacing: nil)
     }
 
-    /// Saves only if the stored board, or its v1 fallback, still equals `expected`.
+    /// Saves only if the stored board, or the sample if there is none, still equals `expected`.
     public func save(_ board: Board, replacing expected: Board) throws {
         try write(board, replacing: expected)
     }
 
     // MARK: - Reading
 
+    private static var fresh: Board {
+        Board(first: Layout.sample.tiles(.normal))
+    }
+
     private func checkLocation() throws {
         guard url.isFileURL, url != legacyURL else { throw DeckError.notAFileURL }
     }
 
-    private func legacyBoard() throws -> Board {
-        Board(first: try LayoutStore(url: legacyURL).load().tiles(.normal))
+    private func readSource() throws -> Source? {
+        func read(_ url: URL) throws -> Data? {
+            do {
+                return try Self.bytes(at: url)
+            } catch {
+                throw Self.failure(error, at: .read)
+            }
+        }
+        if let data = try read(url) {
+            return Source(url: url, stored: try StoredBoard(board: data))
+        }
+        if let data = try read(legacyURL) {
+            return Source(url: legacyURL, stored: try StoredBoard(layout: data))
+        }
+        return nil
     }
 
-    private func snapshot() throws -> Snapshot? {
-        guard let data = try Self.bytes(at: url) else { return nil }
-        return try Self.decode(data)
-    }
-
-    /// Returns nil only if the file does not exist. Symlinks and special files are rejected.
+    /// Returns nil only if the file does not exist.
     private static func bytes(at url: URL) throws -> Data? {
         let descriptor = open(url.path(percentEncoded: false), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else {
             let code = errno
             if code == ENOENT { return nil }
-            if code == ELOOP { throw DeckError.corruptData("Invalid board file") }
+            if code == ELOOP { throw BoardStoreError.notRegularFile }
             throw posixError(code)
         }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-            throw DeckError.corruptData("Invalid board file")
+            throw BoardStoreError.notRegularFile
         }
         let data = try handle.read(upToCount: sizeLimit + 1) ?? Data()
-        guard data.count <= sizeLimit else { throw DeckError.corruptData("Board too large") }
+        guard data.count <= sizeLimit else { throw BoardStoreError.tooLarge }
         return data
     }
 
-    private static func decode(_ data: Data) throws -> Snapshot {
-        let version = try JSONDecoder().decode(Header.self, from: data).version
-        guard version == 2 || version == 3 else { throw DeckError.unsupportedVersion(version) }
-        let decoder = JSONDecoder()
-        decoder.userInfo[.boardVersion] = version
-        let file = try decoder.decode(File.self, from: data)
-        let stored = try JSONSerialization.jsonObject(with: data)
-        let known = try JSONSerialization.jsonObject(with: encode(file))
-        guard covers(known, stored, version: version) else {
-            throw DeckError.corruptData("Unknown board field")
-        }
-        return Snapshot(data: data, version: version, board: try file.board.validated())
-    }
+    // MARK: - Migrating
 
-    private static func encode(_ file: File) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.userInfo[.boardVersion] = file.version
-        return try encoder.encode(file)
-    }
+    private func migrate(from knownVersion: Int) throws -> Board {
+        var version = knownVersion
+        var stage = BoardMigrationFailure.Stage.lock
+        var backupVerified = false
+        do {
+            return try exclusively { folder in
+                guard let source = try readSource() else { throw BoardStoreError.conflict }
+                version = source.stored.version
+                let board = source.stored.board
+                // Another reader may have converted the file before this one got the lock.
+                guard version < StoredBoard.currentVersion else { return board }
 
-    /// Every stored key must survive re-encoding, or a later save would silently drop it.
-    /// In v2, nulls and `launchOBS: false` carry no information and may disappear.
-    private static func covers(_ known: Any, _ stored: Any, version: Int) -> Bool {
-        if let stored = stored as? [String: Any] {
-            guard let known = known as? [String: Any] else { return false }
-            return stored.allSatisfy { key, value in
-                if let match = known[key] { return covers(match, value, version: version) }
-                return version == 2
-                    && (value is NSNull || (key == "launchOBS" && (value as? Bool) == false))
+                stage = .backup
+                try backUp(source, folder: folder)
+                backupVerified = true
+
+                stage = .staging
+                let staged = try writeStaged(board)
+                defer { try? FileManager.default.removeItem(at: staged.url) }
+
+                stage = .commit
+                try beforeCommit()
+                guard try Self.bytes(at: source.url) == source.stored.data else {
+                    throw BoardStoreError.conflict
+                }
+                try commit(staged.url, replacing: source.url == url ? source.stored.data : nil)
+
+                stage = .verify
+                guard try Self.bytes(at: url) == staged.data else { throw BoardStoreError.unverifiedWrite }
+                return board
             }
+        } catch {
+            throw Self.failure(error, at: stage, version: version, backupVerified: backupVerified)
         }
-        if let stored = stored as? [Any] {
-            guard let known = known as? [Any], known.count == stored.count else { return false }
-            return zip(known, stored).allSatisfy { covers($0, $1, version: version) }
+    }
+
+    /// The name is derived from the contents, so retrying a failed migration reuses the backup
+    /// instead of adding another. A file with that name but other contents is an error.
+    private func backUp(_ source: Source, folder: Int32) throws {
+        let data = source.stored.data
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let name = "\(source.url.lastPathComponent).v\(source.stored.version)-\(digest).backup"
+        let backup = url.deletingLastPathComponent().appending(path: name)
+        if try Self.bytes(at: backup) == nil {
+            // Written elsewhere first, so a crash cannot leave a partial file under this name.
+            let staged = temporaryURL()
+            try Self.create(data, at: staged)
+            defer { try? FileManager.default.removeItem(at: staged) }
+            try Self.rename(staged, to: backup, flags: UInt32(RENAME_EXCL))
         }
-        return true
+        let path = backup.path(percentEncoded: false)
+        guard fchmodat(AT_FDCWD, path, 0o600, AT_SYMLINK_NOFOLLOW) == 0 else { throw Self.posixError(errno) }
+        guard try Self.bytes(at: backup) == data else { throw BoardStoreError.unverifiedWrite }
+        // The backup's name must be on disk before the original can go away.
+        guard fsync(folder) == 0 else { throw Self.posixError(errno) }
+    }
+
+    private static func failure(
+        _ error: any Error, at stage: BoardMigrationFailure.Stage,
+        version: Int? = nil, backupVerified: Bool = false
+    ) -> BoardMigrationFailure {
+        // Already specific. These come only from reading the source, before any backup.
+        if let error = error as? BoardMigrationFailure { return error }
+        let code: BoardMigrationFailure.Code = switch error as? BoardStoreError {
+        case .conflict?: .conflict
+        case .unverifiedWrite?: .unverified
+        case .notRegularFile?: .notRegularFile
+        case .tooLarge?: .tooLarge
+        case nil: .ioFailed
+        }
+        return BoardMigrationFailure(code, stage, version: version, backupVerified: backupVerified)
     }
 
     // MARK: - Writing
@@ -144,43 +206,64 @@ public struct BoardStore: Sendable {
     private func write(_ board: Board, replacing expected: Board?) throws {
         try checkLocation()
         let board = try board.validated()
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try exclusively { _ in
+            let current = try readSource()?.stored
+            if let current, current.version < StoredBoard.currentVersion { throw BoardStoreError.conflict }
+            if let expected, (current?.board ?? Self.fresh) != expected {
+                throw BoardStoreError.conflict
+            }
+            let staged = try writeStaged(board)
+            defer { try? FileManager.default.removeItem(at: staged.url) }
+            try beforeCommit()
+            try commit(staged.url, replacing: current?.data)
+        }
+    }
+
+    /// Locks the folder, not the inode about to be replaced.
+    private func exclusively<T>(_ body: (Int32) throws -> T) throws -> T {
         try Self.lock.withLock {
-            let folder = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            // Lock the directory, not the inode about to be replaced. Older writers do
-            // not cooperate, so also compare the bytes immediately before rename.
-            let directory = open(folder.path(percentEncoded: false), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard directory >= 0 else { throw Self.posixError(errno) }
-            defer { _ = close(directory) }
-            guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw BoardStoreError.conflict }
-            let current = try snapshot()
-            if let expected {
-                let stored = try current?.board ?? legacyBoard()
-                guard stored == expected else {
-                    throw BoardStoreError.conflict
-                }
-            }
+            let path = url.deletingLastPathComponent().path(percentEncoded: false)
+            let folder = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard folder >= 0 else { throw Self.posixError(errno) }
+            defer { _ = close(folder) }
+            guard flock(folder, LOCK_EX | LOCK_NB) == 0 else { throw BoardStoreError.conflict }
+            return try body(folder)
+        }
+    }
 
-            let version = board.requiresV3 ? 3 : (current?.version ?? 2)
-            let data = try Self.encode(File(version: version, board: board))
-            guard data.count <= Self.sizeLimit else { throw DeckError.corruptData("Board too large") }
-            guard try Self.decode(data).board == board else { throw BoardStoreError.unverifiedWrite }
+    private func temporaryURL() -> URL {
+        url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+    }
 
-            let name = url.lastPathComponent
-            let staged = folder.appending(path: ".\(name).\(UUID().uuidString).tmp")
-            try Self.create(data, at: staged)
-            defer { try? FileManager.default.removeItem(at: staged) }
+    /// Writes a complete v4 file next to the board, then reads it back and validates it.
+    private func writeStaged(_ board: Board) throws -> (url: URL, data: Data) {
+        let data = try StoredBoard.encode(board)
+        guard data.count <= Self.sizeLimit else { throw BoardStoreError.tooLarge }
+        let staged = temporaryURL()
+        try Self.create(data, at: staged)
+        guard let reread = try? Self.bytes(at: staged),
+              (try? StoredBoard(board: reread))?.board == board else {
+            try? FileManager.default.removeItem(at: staged)
+            throw BoardStoreError.unverifiedWrite
+        }
+        return (staged, data)
+    }
 
-            if let current, current.version < version {
-                let backup = folder.appending(path: "\(name).v\(current.version)-\(UUID().uuidString).backup")
-                try Self.create(current.data, at: backup)
-            }
-            // Catches other processes that wrote after the snapshot was taken.
-            guard try Self.bytes(at: url) == current?.data else { throw BoardStoreError.conflict }
-            let flags = current == nil ? UInt32(RENAME_EXCL) : 0
-            guard renamex_np(staged.path(percentEncoded: false), url.path(percentEncoded: false), flags) == 0 else {
-                throw Self.posixError(errno)
-            }
+    /// Atomically moves a staged file into place if the board still has the given contents.
+    private func commit(_ staged: URL, replacing old: Data?) throws {
+        guard try Self.bytes(at: url) == old else { throw BoardStoreError.conflict }
+        try Self.rename(staged, to: url, flags: old == nil ? UInt32(RENAME_EXCL) : 0)
+    }
+
+    private static func rename(_ source: URL, to destination: URL, flags: UInt32) throws {
+        let from = source.path(percentEncoded: false), to = destination.path(percentEncoded: false)
+        guard renamex_np(from, to, flags) == 0 else {
+            let code = errno
+            if code == EEXIST { throw BoardStoreError.conflict }
+            throw posixError(code)
         }
     }
 

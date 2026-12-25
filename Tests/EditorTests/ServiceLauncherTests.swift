@@ -46,7 +46,7 @@ struct ServiceLauncherTests {
     }
 
     // AC-020. A release belonging to the launch is not a fresh control key.
-    @Test(arguments: [OBSAction.buffer, .saveReplay, .record])
+    @Test(arguments: [OBSAction.buffer, .record])
     func controlsLaunchOnlyUntilRunning(_ action: OBSAction) async throws {
         var key = entry(.obs)
         key.obs = action

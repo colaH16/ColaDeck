@@ -81,10 +81,11 @@ final class EditorModel: ObservableObject {
 
     private enum ReadResult {
         case loaded(Board)
-        case unreadable
+        case failed(BoardDiagnostic)
     }
 
-    @Published private(set) var usesV3 = false
+    /// Set while no valid board is loaded. Nothing may run or be saved until it clears.
+    @Published private(set) var diagnostic: BoardDiagnostic?
     @Published private(set) var layout: Board
     @Published private(set) var profile: Profile = .normal
     @Published private(set) var page: UUID
@@ -100,27 +101,38 @@ final class EditorModel: ObservableObject {
     @Published private var dragNonce: String = UUID().uuidString
 
     private let store: BoardStore
+    private let load: () throws -> Board
 
-    private static let protectedStatus = EditorStatus(
+    private static let conflictStatus = EditorStatus(
         kind: .failure,
-        text: "파일이 바뀌었거나 읽을 수 없어 저장을 중단했습니다."
+        text: "다른 곳에서 파일이 바뀌어 저장을 중단했습니다."
     )
+    private static let blockedStatus = EditorStatus(
+        kind: .failure,
+        text: "배치를 열지 못해 모든 키 동작과 저장을 중지했습니다."
+    )
+    private var protectedStatus: EditorStatus {
+        diagnostic == nil ? Self.conflictStatus : Self.blockedStatus
+    }
 
-    init(store: BoardStore) {
+    /// Tests may replace `load` to simulate migration failures.
+    init(store: BoardStore, load: (() throws -> Board)? = nil) {
+        let load = load ?? { try store.load() }
         self.store = store
-        usesV3 = (try? store.usesV3()) == true
-        switch Self.read(store) {
+        self.load = load
+        switch Self.read(load) {
         case .loaded(let saved):
             page = saved.normalStart
             layout = saved
             isProtected = false
             status = EditorStatus(kind: .info, text: "편집할 키를 선택하세요.")
-        case .unreadable:
-            let fallback = Board(first: DeckCore.Layout.sample.tiles(.normal))
-            page = fallback.normalStart
-            layout = fallback
+        case .failed(let failure):
+            let empty = Board(first: [])
+            page = empty.normalStart
+            layout = empty
             isProtected = true
-            status = Self.protectedStatus
+            status = Self.blockedStatus
+            diagnostic = failure
         }
     }
 
@@ -336,13 +348,11 @@ final class EditorModel: ObservableObject {
     }
 
     func reload() {
-        usesV3 = (try? store.usesV3()) == true
-        switch Self.read(store) {
+        switch Self.read(load) {
         case .loaded(let saved):
             replaceLayout(saved, message: "저장된 배치를 다시 불러왔습니다.")
-        case .unreadable:
-            isProtected = true
-            status = Self.protectedStatus
+        case .failed(let failure):
+            block(failure)
         }
     }
 
@@ -354,7 +364,7 @@ final class EditorModel: ObservableObject {
 
     func acceptDrop(_ items: [String], at destination: Int) -> Bool {
         guard !editingPresets, !readOnly else {
-            if isProtected { status = Self.protectedStatus }
+            if isProtected { status = protectedStatus }
             return false
         }
         guard isSlot(destination), items.count == 1, let source = sourceIndex(for: items[0]) else {
@@ -403,7 +413,7 @@ final class EditorModel: ObservableObject {
     /// Applies a change to a copy and publishes it only after the save succeeds.
     private func commit(_ change: (inout Board) throws -> Void) -> Bool {
         guard !readOnly else {
-            if isProtected { status = Self.protectedStatus }
+            if isProtected { status = protectedStatus }
             return false
         }
 
@@ -422,16 +432,18 @@ final class EditorModel: ObservableObject {
             try store.save(next, replacing: layout)
         } catch {
             // Only inspect again on failure. The store verified the snapshot under its writer lock.
-            guard case .loaded(let current) = Self.read(store), current == layout else {
+            switch Self.read(load) {
+            case .failed(let failure):
+                block(failure)
+            case .loaded(let current) where current == layout:
+                status = EditorStatus(kind: .failure, text: "저장하지 못했습니다. 이전 배치를 유지합니다.")
+            case .loaded:
                 isProtected = true
-                status = Self.protectedStatus
-                return false
+                status = Self.conflictStatus
             }
-            status = EditorStatus(kind: .failure, text: "저장하지 못했습니다. 이전 배치를 유지합니다.")
             return false
         }
 
-        usesV3 = usesV3 || next.requiresV3
         layout = next
         drafts = drafts.filter { next.contains($0.key.page) }
         rotateDragNonce()
@@ -446,13 +458,29 @@ final class EditorModel: ObservableObject {
         isProtected = false
         rotateDragNonce()
         status = EditorStatus(kind: .info, text: message)
+        // Published last, so observers never see an unblocked stale board.
+        if diagnostic != nil { diagnostic = nil }
     }
 
-    private static func read(_ store: BoardStore) -> ReadResult {
+    /// Drops the board and all input. The diagnostic is published first, so the
+    /// device stops before observers see the empty layout.
+    private func block(_ failure: BoardDiagnostic) {
+        isProtected = true
+        diagnostic = failure
+        endPresets()
+        let empty = Board(first: [])
+        layout = empty
+        page = empty.normalStart
+        selection = 0
+        drafts = [:]
+        status = Self.blockedStatus
+    }
+
+    private static func read(_ load: () throws -> Board) -> ReadResult {
         do {
-            return .loaded(try store.load())
+            return .loaded(try load())
         } catch {
-            return .unreadable
+            return .failed(BoardDiagnostic(error))
         }
     }
 

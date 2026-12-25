@@ -68,15 +68,6 @@ public struct Board: Codable, Equatable, Sendable {
         panels = [Panel(id: Self.firstPageID, slots: slots)]
     }
 
-    public var requiresV3: Bool {
-        panels.contains { panel in
-            panel.slots.contains { entry in
-                guard let obs = entry?.obs else { return false }
-                return obs != .launch
-            }
-        }
-    }
-
     // MARK: - Queries
 
     public func contains(_ id: UUID) -> Bool {
@@ -178,15 +169,25 @@ public struct Board: Codable, Equatable, Sendable {
 
     /// Checks the whole tree and returns it in canonical order with derived visibility.
     public func validated() throws -> Board {
+        var location: String?
+        return try validated(location: &location)
+    }
+
+    /// If this throws, `location` is the panel or slot being checked, by position only.
+    func validated(location: inout String?) throws -> Board {
+        location = nil
         guard panels.count <= Self.maxPanels else { throw BoardError.panelLimitExceeded }
         guard pages.contains(normalStart), pages.contains(lockedStart) else {
             throw BoardError.invalidStructure
         }
         var remaining: [UUID: Panel] = [:]
-        for panel in panels {
+        var positions: [UUID: Int] = [:]
+        for (index, panel) in panels.enumerated() {
             guard remaining.updateValue(panel, forKey: panel.id) == nil else {
+                location = "panels[\(index)]"
                 throw BoardError.invalidStructure
             }
+            positions[panel.id] = index
         }
         var ordered: [Panel] = []
 
@@ -199,11 +200,13 @@ public struct Board: Codable, Equatable, Sendable {
                   panel.slots.filter({ $0?.kind == .back }).count == (depth == 1 ? 0 : 1)
             else { throw BoardError.invalidStructure }
 
+            let source = positions[id] ?? 0
             let position = ordered.count
             ordered.append(panel)
             var hasVisibleKey = false
             for index in panel.slots.indices {
                 guard var entry = panel.slots[index] else { continue }
+                location = "panels[\(source)].slots[\(index)]"
                 entry.tile = try entry.tile.validated()
                 guard entry.action == nil || entry.kind == .regular else { throw BoardError.invalidStructure }
                 if let discord = entry.discord, discord.muteWhileLocked,
@@ -230,8 +233,10 @@ public struct Board: Codable, Equatable, Sendable {
         }
 
         for page in pages {
+            location = nil
             _ = try visit(page, depth: 1)
         }
+        location = nil
         guard remaining.isEmpty else { throw BoardError.invalidStructure }
 
         var result = self

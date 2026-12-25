@@ -88,7 +88,7 @@ struct EditorTests {
         }
     }
 
-    // AC-022. Migrate a mixed board through the editor, then reopen it.
+    // AC-022. Add an OBS control to a mixed board through the editor, then reopen it.
     @Test func firstOBSControlPreservesOtherActions() throws {
         try usingStore { model, store, url in
             let page = model.page
@@ -113,11 +113,9 @@ struct EditorTests {
             model.select(8)
             model.draft.title = "OBS"
             model.draft.action = .obs(.record)
-            #expect(!model.usesV3)
             #expect(try Data(contentsOf: url) == original)
             model.saveDraft()
             let reopened = EditorModel(store: store)
-            #expect(reopened.usesV3)
             #expect(!reopened.isProtected)
             #expect(reopened.layout.slots(page)[8]?.obs == .record)
             var restored = reopened.layout
@@ -126,25 +124,37 @@ struct EditorTests {
         }
     }
 
-    // AC-022, AC-023. Only the picker and runtime unify the two stored actions.
-    @Test func replayChoicesPreserveBothV3Slots() throws {
+    // AC-022, AC-023. Both v3 replay actions become buffer keys and keep their slots.
+    @Test func replayChoicesPreserveBothStoredSlots() throws {
         try usingStore { model, store, url in
-            let page = model.page
-            var board = model.layout
-            for (index, action) in [(7, OBSAction.buffer), (8, OBSAction.saveReplay)] {
-                let tile = Tile(title: "Custom \(index)", symbol: action.symbol, colorIndex: 1)
-                var key = Entry(tile: tile, visible: index == 7)
-                key.obs = action
+            let v3 = #"""
+            {"version":3,"board":{"pages":["00000000-0000-0000-0000-000000000000"],
+            "normalStart":"00000000-0000-0000-0000-000000000000","lockedStart":"00000000-0000-0000-0000-000000000000",
+            "panels":[{"id":"00000000-0000-0000-0000-000000000000","slots":[null,null,null,null,null,null,null,
+            {"tile":{"title":"Custom 7","symbol":"arrow.triangle.2.circlepath","colorIndex":1},"kind":"regular",
+            "visible":true,"action":{"obs":{"_0":"buffer"}}},
+            {"tile":{"title":"saveReplay","symbol":"square.and.arrow.down.fill","colorIndex":1},"kind":"regular",
+            "visible":false,"action":{"obs":{"_0":"saveReplay"}}},
+            null,null,null,null,null,null]}]}}
+            """#
+            var board = Board(first: [])
+            let page = board.normalStart
+            let stored = [(7, "Custom 7", "arrow.triangle.2.circlepath"), (8, "saveReplay", "square.and.arrow.down.fill")]
+            for (index, title, symbol) in stored {
+                var key = Entry(tile: Tile(title: title, symbol: symbol, colorIndex: 1), visible: index == 7)
+                key.obs = .buffer
                 try board.set(key, at: index, on: page)
             }
-            try store.save(board)
-            let original = try Data(contentsOf: url)
+            try Data(v3.utf8).write(to: url)
             model.reload()
-            #expect(model.usesV3)
+            #expect(!model.isProtected)
+            // Includes the title, which only looks like the old action.
+            #expect(model.layout == board)
+            let original = try Data(contentsOf: url)
             #expect(OBSAction.choices == [.launch, .buffer, .record])
             for index in [7, 8] {
                 model.select(index)
-                #expect(model.draft.obs?.unified == .buffer)
+                #expect(model.draft.obs == .buffer)
             }
             #expect(try Data(contentsOf: url) == original)
             model.draft.title = "Edited"
@@ -157,6 +167,25 @@ struct EditorTests {
         }
     }
 
+    // AC-022. Only v3 had the separate replay action, so a v4 file using it is invalid.
+    @Test func retiredReplayActionIsRejectedInCurrentVersion() throws {
+        try usingStore { model, store, url in
+            var board = Board(first: [])
+            var key = Entry(tile: Tile(title: "OBS", symbol: "star", colorIndex: 1))
+            key.obs = .buffer
+            try board.set(key, at: 8, on: board.normalStart)
+            try store.save(board)
+            let valid = try String(contentsOf: url, encoding: .utf8)
+            let invalid = Data(valid.replacingOccurrences(of: #""buffer""#, with: #""saveReplay""#).utf8)
+            #expect(invalid != Data(valid.utf8))
+            try invalid.write(to: url)
+            model.reload()
+            #expect(model.isProtected && model.diagnostic?.location == "panels[0].slots[8]")
+            #expect(throws: (any Error).self) { try store.save(board) }
+            #expect(try Data(contentsOf: url) == invalid)
+        }
+    }
+
     @Test func corruptOrChangedFileIsNotOverwritten() throws {
         try usingStore { model, store, url in
             let damaged = Data("broken".utf8)
@@ -165,6 +194,8 @@ struct EditorTests {
             model.draft.title = "예시"
             model.saveDraft()
             #expect(model.isProtected)
+            #expect(model.diagnostic != nil)
+            #expect(model.slots.allSatisfy { $0 == nil })
             let preserved = try Data(contentsOf: url)
             #expect(preserved == damaged)
             #expect(throws: (any Error).self) { try store.save(sample) }
@@ -174,11 +205,14 @@ struct EditorTests {
             try store.save(sample)
             model.reload()
             #expect(!model.isProtected)
+            #expect(model.diagnostic == nil)
             var changed = sample
             try changed.set(nil, at: 0, on: sample.normalStart)
             try store.save(changed)
             model.clearSelection()
+            // A valid external change is an edit conflict, not a load failure.
             #expect(model.isProtected)
+            #expect(model.diagnostic == nil)
             #expect(model.layout == sample)
             let reread = try store.load()
             #expect(reread == changed)

@@ -73,6 +73,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var screen = DeviceScreen()
     private var board = Board(first: [])
     private var observation: AnyCancellable?
+    private var protection: AnyCancellable?
+    private static let blockedStatus = "배치 보호 중 · 모든 키 중지"
     private var applications: NSKeyValueObservation?
     private var activity: NSObjectProtocol?
     private var generation: UInt64 = 0
@@ -82,6 +84,15 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         launcher.notice = { [weak self] message in self?.status = message }
+        // Load the board before anything else can start.
+        protection = editor.$diagnostic.sink { [weak self] failure in
+            guard let self else { return }
+            if failure != nil {
+                self.blockKeys()
+            } else if self.worker == nil, self.status == Self.blockedStatus {
+                self.status = "배치를 불러왔습니다. MK.2를 다시 연결하세요."
+            }
+        }
         obs.onFeedback = { [weak self] value in
             guard let self, self.keys.folder == nil else { return }
             self.showFeedback(value)
@@ -104,7 +115,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                                    elgatoRunning: officialAppRunning)
         switch policy.usb {
         case .skip: break
-        case .occupied: status = StartupPolicy.elgatoNotice
+        case .occupied: if editor.diagnostic == nil { status = StartupPolicy.elgatoNotice }
         case .connect: if worker == nil { toggle(editor: editor) }
         }
         if policy.restoreHA {
@@ -177,6 +188,25 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         finish()
     }
 
+    /// Releases active holds and returns USB. A reload never reconnects by itself,
+    /// so no key held across the failure can reach the new board.
+    private func blockKeys() {
+        // Set first: cancelling input can request a feedback frame of the old board.
+        if worker != nil { stopping = true }
+        launcher.cancel()
+        obs.cancelInput()
+        discord.cancelInput()
+        holdTimer?.cancel()
+        keys = HAKeys()
+        clearFeedback()
+        baseFrame = nil
+        pressed = []
+        board = Board(first: [])
+        screen.refresh(board)
+        status = Self.blockedStatus
+        worker?.stop()
+    }
+
     func toggle(editor: EditorModel) {
         if let worker {
             launcher.cancel()
@@ -188,7 +218,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
         guard !editor.isProtected else {
-            status = "배치 파일을 확인하세요."
+            status = editor.diagnostic == nil ? "배치 파일을 확인하세요." : Self.blockedStatus
             return
         }
         guard !officialAppRunning else {
@@ -220,11 +250,12 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private func receive(_ event: DeckEvent) {
         if case .ended(let error) = event {
             finish()
-            status = error?.message ?? (returnedToElgato ? StartupPolicy.elgatoNotice : "USB 반납 완료")
+            let ended = editor.diagnostic == nil ? "USB 반납 완료" : Self.blockedStatus
+            status = error?.message ?? (returnedToElgato ? StartupPolicy.elgatoNotice : ended)
             returnedToElgato = false
             return
         }
-        guard !stopping else { return }
+        guard !stopping, editor.diagnostic == nil else { return }
         switch event {
         case .session(let state, let id):
             keys = HAKeys()
@@ -279,6 +310,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func perform(_ action: HAKeys.Action, origin: Int?) {
+        guard !stopping, editor.diagnostic == nil else { return }
         switch action {
         case .none: return
         case .changed:
@@ -327,7 +359,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func render(onlyIfChanged: Bool = false) {
-        guard worker != nil, generation != 0, !stopping else { return }
+        guard worker != nil, generation != 0, !stopping, editor.diagnostic == nil else { return }
         if !onlyIfChanged { clearFeedback(); baseFrame = nil }
         let tiles = displayTiles()
         let holding = discord.hasPress || obs.hasPress || keys.hold != nil

@@ -42,7 +42,7 @@ struct OBSKeys {
     private(set) var expiredOnRelease = false
     var hasPress: Bool { press != nil }
 
-    /// The output that feedback belongs to: `.record`, or `.buffer` for both replay actions.
+    /// The output that feedback belongs to: `.record` or `.buffer`.
     var feedbackAction: OBSAction? {
         hasPress || indication != nil ? lastAction : nil
     }
@@ -108,7 +108,7 @@ struct OBSKeys {
               let action = Self.action(at: key, in: entries),
               let target = Self.target(of: action, in: snapshot) else { return nil }
         press = Press(key: key, started: now, action: action, target: target)
-        lastAction = action.unified
+        lastAction = action
         return nil
     }
 
@@ -125,7 +125,7 @@ struct OBSKeys {
         case .record:
             guard !snapshot.recordBusy, let recording = snapshot.recording else { return nil }
             return Target(output: .recording(recording), revision: snapshot.recordRevision)
-        case .buffer, .saveReplay:
+        case .buffer:
             guard !snapshot.bufferBusy, let active = snapshot.buffer else { return nil }
             return Target(output: .buffer(active), revision: snapshot.bufferRevision)
         }

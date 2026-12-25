@@ -101,33 +101,42 @@ struct Editor: View {
     var body: some View {
         VStack(spacing: 0) {
             EditorHeader(model: model, device: device)
-            if model.editingPresets {
-                HStack {
-                    Button { model.endPresets() } label: { Label("배치로 돌아가기", systemImage: "chevron.left") }
-                    Text(model.draft.title).fontWeight(.semibold).lineLimit(1)
-                    Text("길게 누르기 · 프리셋 편집").foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(model.draft.ha?.presets.compactMap { $0 }.count ?? 0)/6개 할당")
-                        .monospacedDigit().foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 18).frame(height: 48)
-            } else {
-                PageControls(model: model)
-            }
-            Divider()
-            HStack(spacing: 0) {
-                DeckPreview(model: model)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let diagnostic = model.diagnostic {
                 Divider()
-                InspectorView(home: device.home, model: model)
-                    .frame(width: 288)
-                    .frame(maxHeight: .infinity)
+                BoardFailureView(model: model, diagnostic: diagnostic)
+            } else {
+                board
             }
             Divider()
             StatusBar(model: model)
         }
         .background(Palette.window)
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder private var board: some View {
+        if model.editingPresets {
+            HStack {
+                Button { model.endPresets() } label: { Label("배치로 돌아가기", systemImage: "chevron.left") }
+                Text(model.draft.title).fontWeight(.semibold).lineLimit(1)
+                Text("길게 누르기 · 프리셋 편집").foregroundStyle(.secondary)
+                Spacer()
+                Text("\(model.draft.ha?.presets.compactMap { $0 }.count ?? 0)/6개 할당")
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 18).frame(height: 48)
+        } else {
+            PageControls(model: model)
+        }
+        Divider()
+        HStack(spacing: 0) {
+            DeckPreview(model: model)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            InspectorView(home: device.home, model: model)
+                .frame(width: 288)
+                .frame(maxHeight: .infinity)
+        }
     }
 }
 
@@ -156,7 +165,7 @@ private struct EditorHeader: View {
                 Text("\(key + 1)번 눌림").foregroundStyle(.cyan)
             }
             Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: model) }
-                .disabled(device.stopping)
+                .disabled(device.stopping || (!device.isConnected && model.diagnostic != nil))
                 .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크, OBS 녹화를 제어합니다.")
             Spacer()
             Button("OBS") { showingOBS = true }
@@ -171,7 +180,7 @@ private struct EditorHeader: View {
                 Text("배치 편집").tag(Profile.normal)
                 Text("잠금 미리보기").tag(Profile.locked)
             }
-            .disabled(model.editingPresets)
+            .disabled(model.editingPresets || model.diagnostic != nil)
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 210)
@@ -754,17 +763,19 @@ private struct StatusBar: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .help(model.status.text)
-            if model.isProtected {
+            if model.isProtected && model.diagnostic == nil {
                 Button("편집 취소 후 다시 불러오기") {
                     model.reload()
                 }
                 .controlSize(.small)
             }
             Spacer(minLength: 12)
-            Text(model.editingPresets ? "프리셋 편집" : "\(model.occupiedCount)/\(DeckSpec.slotCount)칸 사용")
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .fixedSize()
+            if model.diagnostic == nil {
+                Text(model.editingPresets ? "프리셋 편집" : "\(model.occupiedCount)/\(DeckSpec.slotCount)칸 사용")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
         }
         .font(.system(size: 11))
         .padding(.horizontal, 18)

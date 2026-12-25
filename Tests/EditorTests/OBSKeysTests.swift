@@ -122,10 +122,10 @@ struct OBSKeysTests {
         }
     }
 
-    // AC-023. Both persisted identifiers now use the same release-only gesture.
-    @Test(arguments: [OBSAction.buffer, .saveReplay], [false, true])
-    func replayReleaseBoundaries(_ action: OBSAction, active: Bool) {
-        let entries = rows(action)
+    // AC-023. Boards may hold two replay keys. Each position uses the same release-only gesture.
+    @Test(arguments: [0, 1], [false, true])
+    func replayReleaseBoundaries(_ key: Int, active: Bool) {
+        let entries = rows(.buffer, .buffer)
         let state = snapshot(buffer: active, bufferRevision: 12)
         let short: OBSRequest = active ? .saveReplay : .startBuffer
         let long: OBSRequest? = active ? .stopBuffer : nil
@@ -134,9 +134,9 @@ struct OBSKeysTests {
         ]
         for (end, expected) in cases {
             var keys = OBSKeys()
-            #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: state, now: 10) == nil)
-            #expect(keys.hasPress && keys.pressedKey == 0)
-            #expect(keys.input(down: [], held: [0], entries: entries, snapshot: state, now: 11) == nil)
+            #expect(keys.input(down: [key], held: [key], entries: entries, snapshot: state, now: 10) == nil)
+            #expect(keys.hasPress && keys.pressedKey == key)
+            #expect(keys.input(down: [], held: [key], entries: entries, snapshot: state, now: 11) == nil)
             let result = keys.input(down: [], held: [], entries: entries, snapshot: state, now: end)
             #expect(result == expected)
             #expect(!keys.hasPress)
@@ -146,18 +146,18 @@ struct OBSKeysTests {
     }
 
     // AC-024. The timer can warn or cancel, but never issue a command on its own.
-    @Test(arguments: [OBSAction.buffer, .saveReplay], [false, true])
-    func replayWarningAndMissingRelease(_ action: OBSAction, active: Bool) {
-        let entries = rows(.record, action)
+    @Test(arguments: [1, 2], [false, true])
+    func replayWarningAndMissingRelease(_ key: Int, active: Bool) {
+        let entries = rows(.record, .buffer, .buffer)
         let state = snapshot(buffer: active)
         var keys = OBSKeys()
-        #expect(keys.input(down: [1], held: [1], entries: entries, snapshot: state, now: 10) == nil)
+        #expect(keys.input(down: [key], held: [key], entries: entries, snapshot: state, now: 10) == nil)
         keys.elapsed(now: 11.5.nextDown)
         #expect(keys.indication == nil)
         keys.elapsed(now: 11.5)
-        #expect(keys.feedbackAction == .buffer && keys.pressedKey == 1)
+        #expect(keys.feedbackAction == .buffer && keys.pressedKey == key)
         #expect(keys.indication == (active ? .warning : .cancelled))
-        #expect(keys.input(down: [], held: [1], entries: entries, snapshot: state, now: 14.0.nextDown) == nil)
+        #expect(keys.input(down: [], held: [key], entries: entries, snapshot: state, now: 14.0.nextDown) == nil)
         #expect(keys.hasPress)
         keys.elapsed(now: 14)
         #expect(!keys.hasPress && keys.indication == .cancelled)
@@ -165,21 +165,21 @@ struct OBSKeysTests {
         #expect(keys.indication == nil)
     }
 
-    @Test(arguments: [OBSAction.buffer, .saveReplay])
-    func unavailableReplayNeverArmsOnRecovery(_ action: OBSAction) {
-        let entries = rows(action)
+    @Test(arguments: [0, 1])
+    func unavailableReplayNeverArmsOnRecovery(_ key: Int) {
+        let entries = rows(.buffer, .buffer)
         for initial in [snapshot(buffer: nil), snapshot(ready: false), snapshot(bufferBusy: true)] {
             var keys = OBSKeys()
-            #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: initial, now: 1) == nil)
+            #expect(keys.input(down: [key], held: [key], entries: entries, snapshot: initial, now: 1) == nil)
             #expect(!keys.hasPress)
-            #expect(keys.input(down: [], held: [0], entries: entries, snapshot: snapshot(), now: 2) == nil)
+            #expect(keys.input(down: [], held: [key], entries: entries, snapshot: snapshot(), now: 2) == nil)
             #expect(keys.input(down: [], held: [], entries: entries, snapshot: snapshot(), now: 3) == nil)
         }
     }
 
-    @Test(arguments: [OBSAction.buffer, .saveReplay], [false, true])
-    func replayInterruptionsDiscardBothActions(_ action: OBSAction, active: Bool) {
-        let entries = rows(action)
+    @Test(arguments: [0, 1], [false, true])
+    func replayInterruptionsDiscardBothActions(_ key: Int, active: Bool) {
+        let entries = rows(.buffer, .buffer)
         let initial = snapshot(buffer: active)
         // A matching value with a new revision still indicates an observed transition.
         let changes = [
@@ -189,13 +189,13 @@ struct OBSKeysTests {
         for changed in changes {
             for end in [1.4, 3.0] {
                 var keys = OBSKeys()
-                #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: initial, now: 1) == nil)
+                #expect(keys.input(down: [key], held: [key], entries: entries, snapshot: initial, now: 1) == nil)
                 #expect(keys.input(down: [], held: [], entries: entries, snapshot: changed, now: end) == nil)
                 #expect(!keys.hasPress)
             }
         }
         var keys = OBSKeys()
-        #expect(keys.input(down: [0], held: [0], entries: entries, snapshot: initial, now: 1) == nil)
+        #expect(keys.input(down: [key], held: [key], entries: entries, snapshot: initial, now: 1) == nil)
         keys.elapsed(now: 2.5)
         keys.cancel()
         #expect(keys.indication == nil && !keys.hasPress)

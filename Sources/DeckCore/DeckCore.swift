@@ -207,7 +207,8 @@ public struct LayoutStore: Sendable {
         let version: Int
     }
 
-    private struct Document: Codable {
+    /// Also decoded by board migration, which reads the file itself.
+    struct Document: Codable {
         let version: Int
         let layout: Layout
     }
