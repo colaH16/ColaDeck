@@ -200,7 +200,7 @@ struct QuotaSettings: View {
             Button("같은 계정입니다") { session.confirm(review) }
             Button("취소", role: .cancel) { session.cancelReview() }
         } message: { review in
-            Text(verbatim: question(review))
+            Text(verbatim: Self.question(review, now: Date(), timeZone: .current))
         }
     }
 
@@ -341,15 +341,15 @@ struct QuotaSettings: View {
         Binding(get: { session.review != nil }, set: { if !$0, session.review != nil { session.cancelReview() } })
     }
 
-    private func question(_ review: QuotaPairReview) -> String {
+    /// The alert is narrow, so each source is a heading followed by short lines in the same order.
+    static func question(_ review: QuotaPairReview, now: Date, timeZone: TimeZone) -> String {
         let sides = [(QuotaSource.mac, review.mac), (.ha, review.ha)].map { source, sample in
-            let shown = QuotaPresentation.make(target: review.target, reading: QuotaReading(sample: sample),
-                                               source: source, message: nil, now: Date())
-            let time = QuotaPresentation.clockText(sample.measuredAt, in: .current)
-            return "\(source.settingsTitle): \(Self.summary(shown))\n\(time) 측정"
+            let lines = QuotaPresentation.comparisonLines(target: review.target, sample: sample, source: source,
+                                                          now: now, timeZone: timeZone)
+            return ([source.settingsTitle] + lines).joined(separator: "\n")
         }
         return """
-        \(review.target.editorTitle)
+        \(review.target.editorTitle) 남은 사용량
 
         \(sides.joined(separator: "\n\n"))
 
@@ -362,11 +362,7 @@ struct QuotaSettings: View {
     /// Leaves out the note of a paused automatic choice, because the same message is shown right below.
     static func keySummary(_ quota: QuotaPresentation, status: QuotaStatus) -> String {
         let isRepeated = status.effective == nil && quota.note == status.message
-        return summary(quota, showsNote: !isRepeated)
-    }
-
-    private static func summary(_ quota: QuotaPresentation, showsNote: Bool = true) -> String {
-        [quota.primary, quota.countdown, quota.secondary, showsNote ? quota.note : nil]
+        return [quota.primary, quota.countdown, quota.secondary, isRepeated ? nil : quota.note]
             .compactMap { $0 }.joined(separator: " · ")
     }
 

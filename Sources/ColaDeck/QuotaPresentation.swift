@@ -57,7 +57,7 @@ struct QuotaPresentation: Hashable, Sendable {
         let windows = sample.windows.sorted { $0.minutes < $1.minutes }
         let elapsed = now.timeIntervalSince(sample.measuredAt)
         let age = ageText(elapsed)
-        let isStale = !(-clockTolerance..<origin.staleAfter).contains(elapsed)
+        let isStale = Self.isStale(elapsed, origin: origin)
 
         var lines = ["\(fullName(account)) 사용량", "출처: \(origin.label)"]
         lines += windows.map { describe($0, measuredAt: sample.measuredAt, now: now) }
@@ -79,6 +79,10 @@ struct QuotaPresentation: Hashable, Sendable {
 
     /// Small clock corrections are not treated as a measurement from the future.
     private static let clockTolerance: TimeInterval = 60
+
+    private static func isStale(_ elapsed: TimeInterval, origin: Origin) -> Bool {
+        !(-clockTolerance..<origin.staleAfter).contains(elapsed)
+    }
 
     /// Once the login is gone or different, the old numbers no longer belong to this key.
     private static func usable(
@@ -163,6 +167,30 @@ struct QuotaPresentation: Hashable, Sendable {
         return "\(label): \(usage), \(clock(resetAt)) 초기화 (\(longDuration(left)) 남음)"
     }
 
+    /// Two short lines per window, what is left and when it resets, then the measurement time.
+    /// For comparing two sources in a narrow alert.
+    static func comparisonLines(
+        target: QuotaTarget, sample: MacQuotaSample, source: QuotaSource, now: Date, timeZone: TimeZone
+    ) -> [String] {
+        guard let account = MacQuotaAccount(rawValue: target.rawValue),
+              let sample = usable(sample, for: account, error: nil) else { return ["측정값 없음"] }
+        let origin: Origin = source == .ha ? .homeAssistant : .mac(account)
+        let elapsed = now.timeIntervalSince(sample.measuredAt)
+
+        var lines = sample.windows.sorted { $0.minutes < $1.minutes }.flatMap { window -> [String] in
+            let label = lengthLabel(window.minutes)
+            let reset = window.resetAt.flatMap { shortClock($0, now: now, in: timeZone) }
+            let isExpired = window.isExpired(at: now, measuredAt: sample.measuredAt)
+            let usage = isExpired ? "갱신 대기" : percent(window) ?? "사용량 확인 불가"
+            let time = reset.map { isExpired ? "\($0) 지남" : $0 } ?? "미정"
+            return ["\(label) 잔여  \(usage)", "\(label) 초기화  \(time)"]
+        }
+        let measured = shortClock(sample.measuredAt, now: now, in: timeZone) ?? unknownTime
+        lines.append("측정: \(measured) (\(ageText(elapsed)))")
+        if isStale(elapsed, origin: origin) { lines.append("오래된 값: 현재와 다를 수 있음") }
+        return lines
+    }
+
     private static func statusLines(
         origin: Origin, error: MacQuotaError?, loading: Bool, message: String?
     ) -> [String] {
@@ -177,15 +205,30 @@ struct QuotaPresentation: Hashable, Sendable {
 
     private static func clock(_ date: Date) -> String { clockText(date, in: .current) }
 
-    /// Dates outside years 1 to 9999 are not passed to the calendar.
     static func clockText(_ date: Date, in timeZone: TimeZone) -> String {
-        guard (-62_135_596_800..<253_402_300_800).contains(date.timeIntervalSince1970) else { return unknownTime }
+        guard let parts = clockParts(date, in: timeZone) else { return unknownTime }
+        return "\(parts.year)년 \(parts.month)월 \(parts.day)일 "
+            + String(format: "%02d:%02d", parts.hour, parts.minute)
+    }
+
+    /// "MM/dd HH:mm", with the year only when it is not the current one.
+    private static func shortClock(_ date: Date, now: Date, in timeZone: TimeZone) -> String? {
+        guard let parts = clockParts(date, in: timeZone) else { return nil }
+        let text = String(format: "%02d/%02d %02d:%02d", parts.month, parts.day, parts.hour, parts.minute)
+        return parts.year == clockParts(now, in: timeZone)?.year ? text : "\(parts.year)/\(text)"
+    }
+
+    /// Dates outside years 1 to 9999 are not passed to the calendar.
+    private static func clockParts(
+        _ date: Date, in timeZone: TimeZone
+    ) -> (year: Int, month: Int, day: Int, hour: Int, minute: Int)? {
+        guard (-62_135_596_800..<253_402_300_800).contains(date.timeIntervalSince1970) else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
         guard let year = parts.year, let month = parts.month, let day = parts.day,
-              let hour = parts.hour, let minute = parts.minute else { return unknownTime }
-        return "\(year)년 \(month)월 \(day)일 " + String(format: "%02d:%02d", hour, minute)
+              let hour = parts.hour, let minute = parts.minute else { return nil }
+        return (year, month, day, hour, minute)
     }
 
     // MARK: - Names
@@ -267,12 +310,16 @@ struct QuotaPresentation: Hashable, Sendable {
     }
 
     private static func fullLabel(_ minutes: Int) -> String {
+        minutes > 0 ? "\(lengthLabel(minutes)) 한도" : lengthLabel(minutes)
+    }
+
+    private static func lengthLabel(_ minutes: Int) -> String {
         switch minutes {
         case ...0: "한도"
-        case 10080: "주간 한도"
-        case _ where minutes % 1440 == 0: "\(minutes / 1440)일 한도"
-        case _ where minutes % 60 == 0: "\(minutes / 60)시간 한도"
-        default: "\(minutes)분 한도"
+        case 10080: "주간"
+        case _ where minutes % 1440 == 0: "\(minutes / 1440)일"
+        case _ where minutes % 60 == 0: "\(minutes / 60)시간"
+        default: "\(minutes)분"
         }
     }
 
