@@ -128,6 +128,12 @@ struct ServiceFace: Equatable, Sendable {
                           automatic: Look(colorIndex: 0), heading: "버퍼 꺼짐")
     }
 
+    // MARK: Usage
+
+    /// Account usage is no status: the key draws it from `DeviceFace.quota`. This only takes part in
+    /// deciding whether a warning needs the key instead.
+    static let usage = ServiceFace("", look: .unchanged)
+
     // MARK: Keys
 
     /// A key that follows its action without a choice. Once its text is hidden the icon has to tell the
@@ -139,7 +145,8 @@ struct ServiceFace: Equatable, Sendable {
     private func fitted(to tile: Tile, captioned: Bool) -> (tile: Tile, state: String?) {
         var result = tile
         if let title = instruction ?? (captioned ? context : nil) { result.title = title }
-        return (result, captioned || priority > .ordinary ? status : nil)
+        let isShown = !status.isEmpty && (captioned || priority > .ordinary)
+        return (result, isShown ? status : nil)
     }
 
     /// A key with a choice. The icon always tells the state that was chosen, or stays the user's own
@@ -177,6 +184,7 @@ struct ServiceSource {
         case .deafen?: return "듣기"
         case .recording?: return "녹화"
         case .replay?: return "리플레이"
+        case .claudeMax?, .claudePro?, .codex?: return "사용량"
         case .fixed?, nil: return "가전"
         }
     }
@@ -209,11 +217,13 @@ extension Entry {
     }
 }
 
-/// Reads what keys show about Discord and OBS. Never connects or sends anything.
+/// Reads what keys show about Discord, OBS and account usage. Never connects or sends anything.
 @MainActor
 struct ServiceReader {
     let discord: DiscordClient
     let obs: OBSClient
+    /// Called only for an account that the key may show right now.
+    var quota: @MainActor (QuotaTarget, Date) -> QuotaPresentation? = { _, _ in nil }
 
     /// A key without a choice follows its action, with the permission of that action while locked.
     /// Nil if the action belongs to neither service.
@@ -270,6 +280,7 @@ struct ServiceReader {
         case .deafen: face = discord.serviceFace(deafen: true)
         case .recording: face = obs.serviceFace(of: .record, withHints: false)
         case .replay: face = obs.serviceFace(of: .buffer, withHints: false)
+        case .claudeMax, .claudePro, .codex: face = .usage
         }
         return face.map { ServiceSource(display: display, face: $0) }
     }

@@ -88,6 +88,7 @@ struct LiveDisplayEditorTests {
         }
         #expect(DisplayInformation.discord.services == [.microphone, .deafen])
         #expect(DisplayInformation.obs.services == [.recording, .replay])
+        #expect(DisplayInformation.aiUsage.services == [.claudeMax, .claudePro, .codex])
     }
 
     @Test func sensorReplacesTheServiceAndItsPermission() throws {
@@ -168,18 +169,17 @@ struct LiveDisplayEditorTests {
         }
     }
 
-    @Test func unavailableInformationAndPreviewChangeNothing() throws {
+    @Test func lockedPreviewChangesNothing() throws {
         try usingStore { model, _ in
             model.draft.title = "키"
             model.chooseServiceDisplay(.recording)
             model.saveDraft()
             let draft = model.draft
-            model.chooseInformation(.aiUsage, server: server)
-            #expect(model.draft == draft)
 
             model.activeProfile = .locked
             let locked = model.draft
             model.chooseInformation(.discord, server: server)
+            model.chooseInformation(.aiUsage, server: server)
             model.chooseStaticDisplay()
             model.chooseDynamicDisplay(server: server)
             #expect(model.draft == locked)
@@ -242,6 +242,22 @@ struct LiveDisplayEditorTests {
         #expect(entry(.microphone).followsService && entry(nil, .obs(.record)).followsService)
         // The shared helper decides what a static service key shows, including warnings.
         #expect(entry(.fixed, mute).followsService)
+    }
+
+    @Test func usageYieldsToAWarningAboutTheAction() {
+        let obs = OBSClient(wireFactory: { RecordingWire() }, vault: EmptyVault(), session: { .unlocked },
+                            retryDelay: .seconds(60))
+        let discord = offlineDiscord()
+        let usage = QuotaPresentation(account: "Codex", primary: "5h 80%", countdown: "3시간", secondary: nil,
+                                      note: nil, detail: "Codex 사용량")
+        func preview(_ action: KeyAction?) -> KeyPreview {
+            let entry = self.entry(.codex, action)
+            return KeyPreview(entry, face: DeviceFace.preview(entry, locked: false, discord: discord, obs: obs),
+                              quota: usage)
+        }
+        #expect(preview(nil).quota == usage && preview(nil).state == nil)
+        #expect(preview(.quota(QuotaBinding(.all))).quota == usage)
+        #expect(preview(mute).quota == nil && preview(mute).state != nil) // Discord is not connected.
     }
 
     @Test func previewShowsTheRealStateWithoutControllingAnything() async throws {

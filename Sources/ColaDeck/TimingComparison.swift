@@ -237,6 +237,7 @@ enum TimingComparison {
         case .previousPage: "이전 페이지"
         case .nextPage: "다음 페이지"
         case .local(let action): action.label
+        case .quota(let binding): binding.target.refreshTitle
         }
     }
 

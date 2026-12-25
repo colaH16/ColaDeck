@@ -23,7 +23,7 @@ struct TileDraft: Equatable, Sendable {
     /// Shows a Home Assistant value on the key. Nil shows only the static icon.
     /// An empty entity ID means that the source is not chosen yet, which cannot be saved.
     var display: KeyDisplay? = nil
-    /// The Discord or OBS state to show. Nil follows the action, and `.fixed` never shows one.
+    /// The Discord or OBS state, or the AI usage, to show. Nil follows the action, and `.fixed` never shows one.
     /// Always nil together with `display`.
     var serviceDisplay: ServiceDisplay? = nil
     /// Shows the chosen state while locked. Independent of any permission to control.
@@ -675,6 +675,11 @@ final class EditorModel: ObservableObject {
         case .discord(var binding)?:
             if !visible { binding.muteWhileLocked = false }
             return .discord(binding)
+        case .quota(var binding)?:
+            var isRetargeted = false
+            if case .quota(let previous)? = old { isRetargeted = previous.target != binding.target }
+            binding.allowLocked = binding.allowLocked && visible && !isRetargeted
+            return .quota(binding)
         default:
             return action
         }

@@ -130,7 +130,7 @@ struct Editor: View {
     }
 
     private var sources: PreviewSources {
-        PreviewSources(home: device.home, discord: device.discord, obs: device.obs)
+        PreviewSources(home: device.home, discord: device.discord, obs: device.obs, quota: device.quota)
     }
 
     @ViewBuilder private var board: some View {
@@ -446,11 +446,12 @@ private struct PanelBackground: View {
 
 // MARK: - Live keys
 
-/// The clients whose state previews read. Previews never send anything through them.
+/// The clients whose state previews read. Previews never send or fetch anything through them.
 private struct PreviewSources {
     let home: HomeAssistant
     let discord: DiscordClient
     let obs: OBSClient
+    let quota: MacQuotaMonitor
 }
 
 /// Everything drawn on a key in the editor, by the same rules as on the device.
@@ -460,13 +461,18 @@ struct KeyPreview: Equatable {
     let state: String?
     /// The Home Assistant value.
     let value: String?
+    /// The AI usage, drawn between a small icon and the captions.
+    let quota: QuotaPresentation?
 
-    init(_ entry: Entry, face: (tile: Tile, state: String?)? = nil, value: String? = nil) {
+    init(_ entry: Entry, face: (tile: Tile, state: String?)? = nil, value: String? = nil,
+         quota: QuotaPresentation? = nil) {
         let shown = face?.tile ?? entry.tile
         tile = shown
         state = face?.state
         // A title changed by the service is a warning, which outranks the value.
         self.value = shown.title == entry.tile.title ? value : nil
+        // Usage has no state of its own, so any state here is a warning about something the key controls.
+        self.quota = face?.state == nil && shown.title == entry.tile.title ? quota : nil
     }
 
     /// Next to a state, the value takes the place of the title. With two captions, both of them stay.
@@ -482,12 +488,18 @@ struct KeyPreview: Equatable {
     var captions: String { [tile.title, subtitle].compactMap { $0 }.joined(separator: " ") }
 
     var accessibilityText: String {
-        [tile.title, subtitle, state, value].compactMap { $0 }.joined(separator: ", ")
+        [tile.title, subtitle, state, value, quota?.detail].compactMap { $0 }.joined(separator: ", ")
     }
 }
 
 extension Entry {
-    /// Whether Discord or OBS may decide how the device draws this key.
+    /// The account whose usage the preview may show. While locked, that takes a chosen display with its
+    /// own permission; the permission to refresh never counts.
+    func previewQuota(locked: Bool) -> QuotaTarget? {
+        (locked ? shownService(locked: true) : effectiveService)?.quotaTarget
+    }
+
+    /// Whether Discord, OBS or AI usage may decide how the device draws this key.
     var followsService: Bool {
         if effectiveService != nil { return true }
         switch action ?? longAction {
@@ -523,8 +535,9 @@ private struct LiveKey<Content: View>: View {
     var body: some View {
         LiveValue(home: sources.home, display: entry?.shownDisplay(locked: locked)) { value in
             if let entry, entry.followsService {
-                ObservedFace(discord: sources.discord, obs: sources.obs, entry: entry, locked: locked) { face in
-                    content(KeyPreview(entry, face: face, value: value))
+                ObservedFace(discord: sources.discord, obs: sources.obs, quota: sources.quota,
+                             entry: entry, locked: locked) { face, usage in
+                    content(KeyPreview(entry, face: face, value: value, quota: usage))
                 }
             } else {
                 content(entry.map { KeyPreview($0, value: value) })
@@ -538,13 +551,15 @@ private struct LiveKey<Content: View>: View {
 private struct ObservedFace<Content: View>: View {
     @ObservedObject var discord: DiscordClient
     @ObservedObject var obs: OBSClient
+    @ObservedObject var quota: MacQuotaMonitor
     let entry: Entry
     let locked: Bool
-    @ViewBuilder let content: ((tile: Tile, state: String?)) -> Content
+    @ViewBuilder let content: ((tile: Tile, state: String?), QuotaPresentation?) -> Content
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: DisplayRefresh.spacing)) { _ in
-            content(DeviceFace.preview(entry, locked: locked, discord: discord, obs: obs))
+            content(DeviceFace.preview(entry, locked: locked, discord: discord, obs: obs),
+                    entry.previewQuota(locked: locked).map { quota.presentation($0, at: Date()) })
         }
     }
 }
@@ -651,7 +666,7 @@ private struct SlotView: View {
     }
 
     private var helpText: String {
-        key?.captions ?? "빈 칸"
+        key?.quota?.detail ?? key?.captions ?? "빈 칸"
     }
 
     private var accessibilityText: String {
@@ -692,7 +707,11 @@ private struct KeyFace: View {
         ZStack {
             if let key {
                 filledBackground(shape)
-                content(key)
+                if let quota = key.quota {
+                    usage(quota, on: key)
+                } else {
+                    content(key)
+                }
             } else {
                 shape.fill(Color.white.opacity(0.025))
                 shape.strokeBorder(Palette.hairline, lineWidth: 1)
@@ -731,6 +750,36 @@ private struct KeyFace: View {
                 if let subtitle = key.subtitle { caption(subtitle, fontSize: captionSize) }
             }
         }
+    }
+
+    /// Uses the rows of the device.
+    private func usage(_ quota: QuotaPresentation, on key: KeyPreview) -> some View {
+        let layout = KeyLayout.quota(hasSecondary: quota.secondary != nil, hasNote: quota.note != nil, badge: .none)
+        return ZStack {
+            if let icon = layout.icon {
+                usageRow(Text(Image(systemName: key.tile.symbol)), in: icon, color: Palette.accent(key.tile.colorIndex))
+            }
+            usageRow(Text(quota.account), in: layout.account, alignment: .leading)
+            usageRow(Text(quota.primary), in: layout.primary)
+            usageRow(Text(quota.countdown), in: layout.countdown)
+            if let secondary = quota.secondary, let row = layout.secondary { usageRow(Text(secondary), in: row) }
+            if let note = quota.note, let row = layout.note { usageRow(Text(note), in: row, color: .orange) }
+            usageRow(Text(key.captions), in: layout.captions)
+        }
+    }
+
+    /// `row` has its origin at the bottom left of a 72pt key.
+    private func usageRow(_ text: Text, in row: NSRect, color: Color = .white,
+                          alignment: Alignment = .center) -> some View {
+        let scale = size / 72
+        return text
+            .font(.system(size: row.height * scale * 0.95, weight: .semibold).monospacedDigit())
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+            .fixedSize(horizontal: false, vertical: true) // Lines are higher than their glyphs.
+            .frame(width: row.width * scale, height: row.height * scale, alignment: alignment)
+            .position(x: row.midX * scale, y: (72 - row.midY) * scale)
     }
 
     private func liveRow(_ text: String, fontSize: CGFloat) -> some View {
@@ -938,12 +987,12 @@ private struct InspectorView: View {
 
     private var iconSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            DisplaySection(home: home, model: model, actionText: actionText)
+            DisplaySection(home: home, quota: sources.quota, model: model, actionText: actionText)
                 .padding(.bottom, 6)
             SectionLabel(text: model.draft.display == nil ? "아이콘" : "대체 아이콘")
             if model.draft.display != nil {
                 ActionNote(text: "값을 숨길 때 이 아이콘을 표시합니다.")
-            } else if model.draft.effectiveService != nil {
+            } else if let service = model.draft.effectiveService, service.quotaTarget == nil {
                 ActionNote(text: "상태를 표시하는 동안에는 아이콘이나 색이 달라질 수 있습니다.")
             }
             IconGrid(
@@ -1048,7 +1097,7 @@ private struct PreviewLinks: View {
 // MARK: - Key actions
 
 enum ActionService: Hashable {
-    case unassigned, standard, ha, discord, obs, folder, previousPage, nextPage
+    case unassigned, standard, ha, discord, obs, folder, previousPage, nextPage, quota
     case local(LocalKind)
 }
 
@@ -1062,6 +1111,7 @@ private extension KeyAction {
         case .previousPage: return .previousPage
         case .nextPage: return .nextPage
         case .local(let action): return .local(action.kind)
+        case .quota: return .quota
         }
     }
 }
@@ -1086,6 +1136,7 @@ private extension EditorModel {
         case .previousPage: return "이전 페이지"
         case .nextPage: return "다음 페이지"
         case .local(let action): return action.label
+        case .quota(let binding): return binding.target.refreshTitle
         }
     }
 }
@@ -1294,6 +1345,7 @@ private struct ActionSlotEditor: View {
             option("이전 페이지", .previousPage)
             option("다음 페이지", .nextPage)
             ForEach(LocalKind.allCases, id: \.self) { option($0.title, .local($0)) }
+            option(QuotaTarget.actionTitle, .quota)
         }
     }
 
@@ -1304,6 +1356,7 @@ private struct ActionSlotEditor: View {
         case .obs: OBSEditor(model: model, longPress: longPress)
         case .folder: FolderTargetEditor(model: model, longPress: longPress)
         case .local(let kind): LocalActionEditor(model: model, kind: kind, longPress: longPress).id(kind)
+        case .quota: QuotaEditor(model: model, longPress: longPress)
         case .unassigned, .standard, .previousPage, .nextPage: EmptyView()
         }
     }
@@ -1329,6 +1382,7 @@ private struct ActionSlotEditor: View {
     private func choose(_ service: ActionService) {
         // A hold key has a single service, so there is nothing else to choose here.
         guard mode == .press, service != self.service else { return }
+        if service == .quota { return model.openQuota(longPress: longPress, with: &modeSwitch) }
         model.chooseService(service, longPress: longPress, with: &modeSwitch)
     }
 }

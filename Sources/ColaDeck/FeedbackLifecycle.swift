@@ -10,7 +10,7 @@ enum FeedbackService: Hashable, Sendable {
         switch action {
         case .ha?, .preset?: self = .home
         case .discord?: self = .discord
-        case .obs(.launch)?, .folder?, .previousPage?, .nextPage?, .local?, nil: return nil
+        case .obs(.launch)?, .folder?, .previousPage?, .nextPage?, .local?, .quota?, nil: return nil
         case .obs?: self = .obs
         }
     }

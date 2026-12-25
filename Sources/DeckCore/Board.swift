@@ -34,7 +34,7 @@ public struct Entry: Codable, Equatable, Sendable {
     public var cancelOverride: Bool?
     /// A live value to show. Every kind fits every key, whatever the key does and wherever it is.
     public var display: KeyDisplay? = nil
-    /// The Discord or OBS state to show; nil follows the action. Never set together with `display`.
+    /// The Discord or OBS state, or account usage, to show; nil follows the action. Never set together with `display`.
     public var serviceDisplay: ServiceDisplay? = nil
     /// Whether that state may appear while locked. True only for a visible key with a chosen state;
     /// a state that merely follows the action gets no permission from this.
@@ -220,6 +220,50 @@ public struct Board: Codable, Equatable, Sendable {
         guard slots.indices.contains(index), let entry = slots[index],
               let target = entry.link(longPress: longPress).flatMap(panel) else { return false }
         return !locked || Self.opensWhileLocked(entry, target, longPress: longPress)
+    }
+
+    /// The accounts whose usage is shown by keys on any page or in a folder reachable from one.
+    /// Keys that only refresh usage do not count, and `.all` is never included.
+    /// While locked, only visible keys with a chosen state and its lock permission count, and only
+    /// on pages that visible keys lead to from `lockedStart`.
+    public func quotaAccounts(locked: Bool) -> Set<QuotaTarget> {
+        let known = Dictionary(panels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var accounts: Set<QuotaTarget> = []
+        /// The page steps offered by each visited panel and the folders it opens. They are relative
+        /// to the root page the user came from, so a shared folder needs only one visit.
+        var steps: [UUID: Set<Int>] = [:]
+
+        func visit(_ id: UUID) -> Set<Int> {
+            if let finished = steps[id] { return finished }
+            steps[id] = [] // Ends cycles in unchecked boards.
+            var found: Set<Int> = []
+            for case let entry? in known[id]?.slots ?? [] {
+                let isShown = !locked || (entry.visible && entry.serviceDisplay != nil && entry.serviceLocked == true)
+                if isShown, let account = entry.effectiveService?.quotaTarget { accounts.insert(account) }
+                for longPress in [false, true] {
+                    if !locked || entry.visible, let step = entry.pageStep(longPress: longPress) { found.insert(step) }
+                    // The rule of `canEnter`, without searching a route to `id` again: the walk is one.
+                    guard let target = entry.link(longPress: longPress).flatMap({ known[$0] }),
+                          !locked || Self.opensWhileLocked(entry, target, longPress: longPress)
+                    else { continue }
+                    found.formUnion(visit(target.id))
+                }
+            }
+            steps[id] = found
+            return found
+        }
+
+        guard locked else {
+            for page in pages { _ = visit(page) }
+            return accounts
+        }
+        var reached: Set<Int> = []
+        var queue = pages.indices.filter { pages[$0] == lockedStart }
+        while let index = queue.popLast() {
+            guard reached.insert(index).inserted else { continue }
+            queue += visit(pages[index]).map { (index + $0 + pages.count) % pages.count }
+        }
+        return accounts
     }
 
     // MARK: - Edits
@@ -486,6 +530,8 @@ public struct Board: Codable, Equatable, Sendable {
             case .local(let action)?:
                 // Syntax only: a target that is missing right now must not block the whole board.
                 guard action.isValid else { throw BoardError.invalidStructure }
+            case .quota(let binding)?:
+                guard !binding.allowLocked || entry.visible else { throw BoardError.invalidStructure }
             default:
                 break
             }
@@ -733,6 +779,21 @@ private extension Entry {
 
     var links: [UUID] {
         [false, true].compactMap { link(longPress: $0) }
+    }
+
+    /// The offset of the root page this key leads to with the given gesture, as in `Board.destination`.
+    func pageStep(longPress: Bool) -> Int? {
+        switch kind {
+        case .next: return longPress ? nil : 1
+        case .previous: return longPress ? nil : -1
+        case .regular:
+            switch longPress ? longAction : action {
+            case .nextPage?: return 1
+            case .previousPage?: return -1
+            default: return nil
+            }
+        case .folder, .back: return nil
+        }
     }
 }
 

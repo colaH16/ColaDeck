@@ -1,11 +1,12 @@
 import Foundation
 
-/// The Discord or OBS state a key shows. Independent of what the key does, and never a
-/// permission to control anything.
+/// The Discord or OBS state, or the account usage, a key shows. Independent of what the key does,
+/// and never a permission to control anything.
 public enum ServiceDisplay: String, Codable, CaseIterable, Hashable, Sendable {
     /// Always the key's own icon and captions, even if its action has a state.
     case fixed
     case microphone, deafen, recording, replay
+    case claudeMax, claudePro, codex
 
     /// The state that belongs to an action, or nil if it has none.
     public static func suggested(for action: KeyAction?) -> ServiceDisplay? {
@@ -21,6 +22,8 @@ public enum ServiceDisplay: String, Codable, CaseIterable, Hashable, Sendable {
             case .buffer: return .replay
             case .launch: return nil
             }
+        case .quota(let binding)?:
+            return binding.target.quotaDisplay
         case .ha?, .folder?, .preset?, .previousPage?, .nextPage?, .local?, nil:
             return nil
         }

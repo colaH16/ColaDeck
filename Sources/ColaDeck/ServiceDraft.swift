@@ -140,7 +140,7 @@ extension TileDraft {
 }
 
 extension EditorModel {
-    /// Shows a Discord or OBS state, or with `.fixed` always the static icon, whatever the key does.
+    /// Shows a Discord or OBS state or AI usage, or with `.fixed` always the static icon, whatever the key does.
     /// Replaces a Home Assistant value. A key that gets a state starts without its status line.
     func chooseServiceDisplay(_ source: ServiceDisplay) {
         guard !readOnly else { return }

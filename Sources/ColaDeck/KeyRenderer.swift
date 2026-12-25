@@ -147,6 +147,56 @@ enum KeyLayout {
                             title: row(15.5, 11.5), subtitle: row(4, 11.5))
         }
     }
+
+    /// A key with account usage. From the top: icon and account, usage, countdown, longer window,
+    /// note and captions.
+    struct Quota: Equatable, Sendable {
+        /// Nil only beside a large badge, where a note may need the room.
+        let icon: NSRect?
+        let account: NSRect
+        let primary: NSRect
+        let countdown: NSRect
+        let secondary: NSRect?
+        let note: NSRect?
+        /// Title and subtitle side by side.
+        let captions: NSRect
+    }
+
+    /// Only a large badge moves the rows. If everything is shown beside one, the note moves up next to it.
+    static func quota(hasSecondary: Bool, hasNote: Bool, badge: Badge) -> Quota {
+        let isLarge = badge == .large
+        let raisesNote = isLarge && hasSecondary && hasNote
+        let hasLowerNote = hasNote && !raisesNote
+        // `extra` is the height of the longer window and of the note.
+        let heights: (captions: CGFloat, extra: CGFloat, countdown: CGFloat, primary: CGFloat)
+        switch (isLarge, hasSecondary, hasLowerNote) {
+        case (false, false, false): heights = (11.5, 0, 15, 20)
+        case (false, true, true): heights = (9, 8.5, 9, 13.5)
+        case (false, _, _): heights = (10, 10, 11.5, 17)
+        case (true, false, false): heights = (10, 0, 11, 17.5)
+        case (true, _, _): heights = (9, 8.5, 8.5, 12.5)
+        }
+
+        // Stacked from the bottom. Everything up to `primary` stays below the badge.
+        var y: CGFloat = 4
+        func row(_ height: CGFloat) -> NSRect {
+            let inset: CGFloat = y < 5 ? 6 : 5
+            defer { y += height }
+            return NSRect(x: inset, y: y, width: 72 - 2 * inset, height: height)
+        }
+        let captions = row(heights.captions)
+        let lowerNote = hasLowerNote ? row(heights.extra) : nil
+        let secondary = hasSecondary ? row(heights.extra) : nil
+        let countdown = row(heights.countdown)
+        let primary = row(heights.primary)
+
+        let icon = NSRect(x: 5, y: 55, width: 11, height: 11)
+        let besideBadge = NSRect(x: 5, y: 43, width: 37, height: 11)
+        let account = !isLarge ? NSRect(x: 18, y: 54.5, width: 34, height: 12.5)
+            : raisesNote ? NSRect(x: 5, y: 55, width: 37, height: 12) : besideBadge
+        return Quota(icon: raisesNote ? nil : icon, account: account, primary: primary, countdown: countdown,
+                     secondary: secondary, note: raisesNote ? besideBadge : lowerNote, captions: captions)
+    }
 }
 
 enum KeyRenderer {
@@ -169,13 +219,15 @@ enum KeyRenderer {
     /// `pressed` draws the main key, badged with `feedback ?? .pressed`. Otherwise a
     /// `feedback` draws a neighbor. `isolated` enlarges the badge of a main key that
     /// has no neighbor to carry the color. `value` takes the title's place if there is a `state`,
-    /// unless the tile has a subtitle: then both captions stay.
+    /// unless the tile has a subtitle: then both captions stay. `quota` is only drawn without a
+    /// visible `state` or `value`, so it can never cover a warning.
     @MainActor static func jpeg(_ tile: Tile?, pressed: Bool, state: String? = nil, value: String? = nil,
                                 feedback: NeighborFeedback.Phase? = nil,
                                 strength: FeedbackStrength = .standard,
-                                isolated: Bool = false) -> Data? {
+                                isolated: Bool = false,
+                                quota: QuotaPresentation? = nil) -> Data? {
         bitmap(tile, pressed: pressed, state: state, value: value, feedback: feedback,
-               strength: strength, isolated: isolated)?
+               strength: strength, isolated: isolated, quota: quota)?
             .representation(using: .jpeg, properties: [.compressionFactor: 0.92])
     }
 
@@ -183,7 +235,8 @@ enum KeyRenderer {
     @MainActor static func bitmap(_ tile: Tile?, pressed: Bool, state: String? = nil, value: String? = nil,
                                   feedback: NeighborFeedback.Phase? = nil,
                                   strength: FeedbackStrength = .standard,
-                                  isolated: Bool = false) -> NSBitmapImageRep? {
+                                  isolated: Bool = false,
+                                  quota: QuotaPresentation? = nil) -> NSBitmapImageRep? {
         guard let base = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -218,8 +271,12 @@ enum KeyRenderer {
         }
         if let tile {
             let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
-            drawKey(tile, tint: phase == nil ? tint : tint.legible(on: background),
-                    state: state, value: value, badge: badge, cg: cg)
+            let legibleTint = phase == nil ? tint : tint.legible(on: background)
+            if let quota, visibleText(state) == nil, visibleText(value) == nil {
+                drawQuota(quota, on: tile, tint: legibleTint, background: background, badge: badge, cg: cg)
+            } else {
+                drawKey(tile, tint: legibleTint, state: state, value: value, badge: badge, cg: cg)
+            }
         }
         if let phase, let rect = KeyLayout.badge(badge) {
             drawBadge(phase, in: rect, background: background)
@@ -288,10 +345,14 @@ enum KeyRenderer {
         return (size, min(size, lineSize(subtitle, live: false, in: layout.subtitle)))
     }
 
+    /// The largest font size for the height of a row. Korean glyphs are almost as high as the font size.
+    private static func largestSize(in row: NSRect) -> CGFloat {
+        (row.height / 1.045 * 2).rounded(.down) / 2
+    }
+
     /// The largest font size that shows the whole text in a caption row, or the smallest allowed one.
     @MainActor static func lineSize(_ text: String, live: Bool, in row: NSRect) -> CGFloat {
-        // Korean glyphs are almost as high as the font size.
-        let largest = (row.height / 1.045 * 2).rounded(.down) / 2
+        let largest = largestSize(in: row)
         let smallest = min(live ? smallestValue : smallestCaption, largest)
         var size = largest
         while size > smallest, lineWidth(makeLine(text, size: size, live: live)) > row.width { size -= 0.5 }
@@ -299,29 +360,32 @@ enum KeyRenderer {
     }
 
     /// Ends in an ellipsis if the text is wider than `width`.
-    @MainActor static func fittedLine(_ text: String, size: CGFloat, live: Bool, width: CGFloat) -> CTLine {
-        let line = makeLine(text, size: size, live: live)
+    @MainActor static func fittedLine(_ text: String, size: CGFloat, live: Bool, width: CGFloat,
+                                      color: KeyColor = .white) -> CTLine {
+        let line = makeLine(text, size: size, live: live, color: color)
         guard lineWidth(line) > width else { return line }
-        return CTLineCreateTruncatedLine(line, Double(width), .end, makeLine("…", size: size, live: live)) ?? line
+        let ellipsis = makeLine("…", size: size, live: live, color: color)
+        return CTLineCreateTruncatedLine(line, Double(width), .end, ellipsis) ?? line
     }
 
     static func lineWidth(_ line: CTLine) -> CGFloat {
         CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
     }
 
-    @MainActor private static func makeLine(_ text: String, size: CGFloat, live: Bool) -> CTLine {
+    @MainActor private static func makeLine(_ text: String, size: CGFloat, live: Bool,
+                                            color: KeyColor = .white) -> CTLine {
         let font = live ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
             : NSFont.systemFont(ofSize: size, weight: .semibold)
         return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
             .font: font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): KeyColor.white.nsColor.cgColor,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.nsColor.cgColor,
         ]))
     }
 
     @MainActor private static func drawLine(
-        _ text: String, size: CGFloat, live: Bool, in row: NSRect, cg: CGContext
+        _ text: String, size: CGFloat, live: Bool, in row: NSRect, color: KeyColor = .white, cg: CGContext
     ) {
-        let line = fittedLine(text, size: size, live: live, width: row.width)
+        let line = fittedLine(text, size: size, live: live, width: row.width, color: color)
         cg.saveGState()
         // Keeps emoji and stacked marks out of the other rows.
         cg.clip(to: row.insetBy(dx: -1, dy: -1))
@@ -331,6 +395,87 @@ enum KeyRenderer {
         cg.textPosition = CGPoint(x: row.midX - lineWidth(line) / 2, y: (row.midY - 0.36 * size).rounded())
         CTLineDraw(line, cg)
         cg.restoreGState()
+    }
+
+    // MARK: Account usage
+
+    /// Tells an old value or a fetch status from the usage itself. As legible as white text.
+    static func quotaNoteColor(on background: KeyColor) -> KeyColor {
+        KeyColor(0xffcf70).legible(on: background, ratio: 4.3)
+    }
+
+    @MainActor private static func drawQuota(
+        _ quota: QuotaPresentation, on tile: Tile, tint: KeyColor, background: KeyColor,
+        badge: KeyLayout.Badge, cg: CGContext
+    ) {
+        let secondary = visibleText(quota.secondary), note = visibleText(quota.note)
+        let layout = KeyLayout.quota(hasSecondary: secondary != nil, hasNote: note != nil, badge: badge)
+        if let icon = layout.icon { drawSymbol(tile.symbol, tint: tint.nsColor, in: icon, cg: cg) }
+        if let account = visibleText(quota.account) {
+            let size = lineSize(account, live: true, in: layout.account)
+            // Lines are centered in their row. A row as wide as the text starts right after the icon.
+            var row = layout.account
+            row.size.width = min(row.width, lineWidth(makeLine(account, size: size, live: true)))
+            drawLine(account, size: size, live: true, in: row, cg: cg)
+        }
+
+        let captions = quotaCaptions([tile.title, tile.subtitle].compactMap { visibleText($0) }, in: layout.captions)
+        for caption in captions {
+            drawLine(caption.text, size: caption.size, live: false, in: caption.row, cg: cg)
+        }
+
+        func draw(_ text: String?, in row: NSRect?, color: KeyColor) {
+            guard let text, let row else { return }
+            drawLine(text, size: lineSize(text, live: true, in: row), live: true, in: row, color: color, cg: cg)
+        }
+        draw(note, in: layout.note, color: quotaNoteColor(on: background))
+        draw(secondary, in: layout.secondary, color: .white)
+        draw(visibleText(quota.countdown), in: layout.countdown, color: .white)
+        draw(visibleText(quota.primary) ?? "--", in: layout.primary, color: .white)
+    }
+
+    struct QuotaCaption: Equatable {
+        let text: String
+        let size: CGFloat
+        let row: NSRect
+    }
+
+    /// Places a title and an optional subtitle side by side at one size. If they do not fit, each
+    /// keeps at least half of the row.
+    @MainActor static func quotaCaptions(_ texts: [String], in row: NSRect) -> [QuotaCaption] {
+        guard let title = texts.first else { return [] }
+        guard texts.count > 1 else {
+            return [QuotaCaption(text: title, size: lineSize(title, live: false, in: row), row: row)]
+        }
+        let subtitle = texts[1]
+        let gap: CGFloat = 4
+        let room = row.width - gap
+        func width(_ text: String, _ size: CGFloat) -> CGFloat {
+            lineWidth(makeLine(text, size: size, live: false))
+        }
+        var size = largestSize(in: row)
+        let smallest = min(smallestCaption, size)
+        while size > smallest, width(title, size) + width(subtitle, size) > room { size -= 0.5 }
+        size = max(size, smallest)
+
+        var first = width(title, size), second = width(subtitle, size)
+        if first + second > room {
+            if second <= room / 2 {
+                first = room - second
+            } else if first <= room / 2 {
+                second = room - first
+            } else {
+                first = room / 2
+                second = room / 2
+            }
+        }
+        let x = row.midX - (first + gap + second) / 2
+        return [
+            QuotaCaption(text: title, size: size,
+                         row: NSRect(x: x, y: row.minY, width: first, height: row.height)),
+            QuotaCaption(text: subtitle, size: size,
+                         row: NSRect(x: x + first + gap, y: row.minY, width: second, height: row.height)),
+        ]
     }
 
     // MARK: Live values

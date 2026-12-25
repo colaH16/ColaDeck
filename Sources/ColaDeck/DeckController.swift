@@ -119,6 +119,47 @@ struct DeviceScreen {
         return service
     }
 
+    /// The account whose usage a key may show here. A key without a choice follows its action,
+    /// but never while locked: that takes a chosen display with its own permission.
+    func quotaTarget(at index: Int, board: Board) -> QuotaTarget? {
+        if let service = service(at: index, board: board) { return service.quotaTarget }
+        guard session == .unlocked, entries.indices.contains(index),
+              let target = entries[index]?.effectiveService?.quotaTarget,
+              let page, isRouteValid(to: page, board: board) else { return nil }
+        return target
+    }
+
+    /// The usage refresh that a decided press may start right now, or nil. The key, the route to it and
+    /// the session must still be those of the press. `console` is the session just read from the system.
+    func quotaBinding(for press: HAKeys.Press, longPress: Bool, console: ConsoleSession,
+                      board: Board) -> QuotaBinding? {
+        guard let binding = permittedQuota(for: press, longPress: longPress, console: console, board: board)
+        else { return nil }
+        guard locked else { return binding }
+        // While locked, refreshing never reaches beyond what the lock screen may show.
+        let shown = board.quotaAccounts(locked: true)
+        guard binding.target == .all ? !shown.isEmpty : shown.contains(binding.target) else { return nil }
+        return binding
+    }
+
+    /// Whether a current press may refresh by its own permission, but the lock screen shows none of its accounts.
+    /// False for outdated presses and keys without permission, which must not react at all.
+    func refusesQuota(for press: HAKeys.Press, longPress: Bool, console: ConsoleSession, board: Board) -> Bool {
+        permittedQuota(for: press, longPress: longPress, console: console, board: board) != nil
+            && quotaBinding(for: press, longPress: longPress, console: console, board: board) == nil
+    }
+
+    /// Checks the press and the permission of its key, but not whether the account may be shown.
+    private func permittedQuota(for press: HAKeys.Press, longPress: Bool, console: ConsoleSession,
+                                board: Board) -> QuotaBinding? {
+        guard session != .unknown, console == session,
+              let page, isRouteValid(to: page, board: board),
+              entries.indices.contains(press.key), entries[press.key] == press.entry,
+              board.slots(page, locked: locked)[press.key] == press.entry, press.entry.kind == .regular,
+              case .quota(let binding)? = press.action(longPress: longPress) else { return nil }
+        return !locked || (press.entry.visible && binding.allowLocked) ? binding : nil
+    }
+
     // Only presentation changes on non-executable keys can reuse the input revision.
     func readOnlyChanges(_ indices: [Int]) -> Bool {
         !indices.isEmpty && indices.allSatisfy { entries.indices.contains($0) && entries[$0]?.ha?.canTogglePower == false }
@@ -153,6 +194,85 @@ struct DeviceScreen {
     }
 }
 
+/// Keeps the usage monitor on the accounts that saved keys show, whether or not a device or the editor
+/// is open. Without a valid board or a known session, and during sleep, there is nothing to follow.
+@MainActor
+final class QuotaFollower {
+    struct Scope: Equatable {
+        let accounts: Set<QuotaTarget>
+        let session: ConsoleSession
+    }
+
+    static let interval: TimeInterval = 2
+
+    /// Called only for changes. Nil means stop.
+    var onChange: ((Scope?) -> Void)?
+    private(set) var scope: Scope?
+    private let console: @MainActor () -> ConsoleSession
+    private let pause: @MainActor (TimeInterval) async throws -> Void
+    private var accounts: (unlocked: Set<QuotaTarget>, locked: Set<QuotaTarget>)?
+    private var asleep = false
+    private var timer: Task<Void, Never>?
+
+    init(console: @escaping @MainActor () -> ConsoleSession = { ConsoleSession.current() },
+         pause: @escaping @MainActor (TimeInterval) async throws -> Void = {
+             try await Task.sleep(for: .seconds($0), tolerance: .milliseconds(500))
+         }) {
+        self.console = console
+        self.pause = pause
+    }
+
+    /// Takes the saved board, or nil while there is no valid one.
+    func follow(_ board: Board?) {
+        accounts = board.map { (unlocked: $0.quotaAccounts(locked: false), locked: $0.quotaAccounts(locked: true)) }
+        check()
+    }
+
+    func sleep(_ value: Bool) {
+        asleep = value
+        check()
+    }
+
+    /// Reads the session now instead of waiting for the timer.
+    @discardableResult
+    func check() -> Scope? {
+        var next: Scope?
+        if let accounts, !asleep {
+            switch console() {
+            case .unlocked: next = Scope(accounts: accounts.unlocked, session: .unlocked)
+            case .locked: next = Scope(accounts: accounts.locked, session: .locked)
+            case .unknown: break
+            }
+        }
+        watch()
+        if next != scope {
+            scope = next
+            onChange?(next)
+        }
+        return next
+    }
+
+    var isPolling: Bool { timer != nil }
+
+    /// No device may be connected to report a lock, so the session is polled while any saved key shows usage
+    /// in either session. Without one nothing refreshes by itself, and a manual refresh checks the session first.
+    private func watch() {
+        guard let accounts, !accounts.unlocked.isEmpty || !accounts.locked.isEmpty, !asleep else {
+            timer?.cancel()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        timer = Task { [weak self, pause] in
+            while !Task.isCancelled {
+                do { try await pause(Self.interval) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.check()
+            }
+        }
+    }
+}
+
 @MainActor
 final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private var line = StatusLine("USB 연결 안 됨")
@@ -170,6 +290,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     let home = HomeAssistant()
     let discord = DiscordClient()
     let obs = OBSClient()
+    let quota = MacQuotaMonitor()
+    private let quotaFollower = QuotaFollower()
+    private var quotaBoard: AnyCancellable?
     private let launcher = ServiceLauncher()
     private let local = LocalDispatch()
     private var keys = HAKeys()
@@ -239,6 +362,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         obs.onDisplayChange = { [weak self] in self?.serviceChanged() }
         discord.onDisplayChange = { [weak self] in self?.serviceChanged() }
         home.onDisplayChange = { [weak self] in self?.serviceChanged() }
+        followQuota()
         let center = NSWorkspace.shared.notificationCenter
         applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
             DispatchQueue.main.async { self?.checkOwnership() }
@@ -254,6 +378,22 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         case .connect: if worker == nil { toggle(editor: editor) }
         }
         policy.restoreServices(home: home, discord: discord, obs: obs)
+    }
+
+    /// Independent of USB: saved keys keep their usage current even before a device connects.
+    private func followQuota() {
+        quota.onChange = { [weak self] in self?.batch { self?.render(onlyIfChanged: true) } }
+        quotaFollower.onChange = { [weak self] scope in
+            guard let self else { return }
+            if let scope {
+                self.quota.configure(accounts: scope.accounts, session: scope.session)
+            } else {
+                self.quota.stop()
+            }
+        }
+        quotaBoard = editor.$layout.combineLatest(editor.$diagnostic).sink { [weak self] layout, failure in
+            self?.quotaFollower.follow(failure == nil ? layout : nil)
+        }
     }
 
     private func serviceChanged() {
@@ -291,6 +431,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     @objc private func sleeping() {
         worker?.suspend(true)
+        quotaFollower.sleep(true)
         feedback.clear()
         resetKeys()
         launcher.cancel()
@@ -300,12 +441,15 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     }
     @objc private func waking() {
         worker?.suspend(false)
+        quotaFollower.sleep(false)
         obs.sleep(false)
         discord.sleep(false)
         home.systemDidWake()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        quotaBoard = nil
+        quotaFollower.follow(nil)
         guard discord.needsShutdown else { return .terminateNow }
         discord.disconnect()
         Task { @MainActor in
@@ -327,6 +471,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         launcher.cancel()
+        quota.stop()
         discord.disconnect()
         obs.disconnect()
         home.disconnect()
@@ -442,6 +587,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             images.removeAll()
             overlays.removeAll()
             generation = id
+            quotaFollower.check()
             screen.transition(to: state, board: board)
             render()
         case .physical(let physical, let time):
@@ -620,6 +766,25 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 feedback.mark(.cancelled, key: press.key, started: press.started)
             case .ignored: break
             }
+        case .quota:
+            // Also moves the monitor to a session that changed since the key-down.
+            guard let console = quotaFollower.check()?.session else { return }
+            // Never tells why, since the reason would reveal something about the accounts.
+            let refusal = "지금은 사용량을 새로 확인할 수 없습니다."
+            guard let binding = screen.quotaBinding(for: press, longPress: longPress, console: console,
+                                                    board: board) else {
+                if screen.refusesQuota(for: press, longPress: longPress, console: console, board: board) {
+                    line.show(refusal, for: UUID())
+                    feedback.mark(.cancelled, key: press.key, started: press.started)
+                }
+                return
+            }
+            if quota.request(binding.target, session: console) {
+                line.show("사용량 확인 요청함", for: UUID())
+                feedback.mark(.stopRequested, key: press.key, started: press.started)
+            } else {
+                line.show(refusal, for: UUID())
+            }
         }
     }
 
@@ -644,10 +809,11 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                 next[tile] = cached
                 return cached
             }
-            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state, value: tile.value),
+            guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.state, value: tile.value,
+                                            quota: tile.quota),
                   let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.state, value: tile.value,
                                               feedback: .pressed, strength: strength,
-                                              isolated: tile.isolated) else { return nil }
+                                              isolated: tile.isolated, quota: tile.quota) else { return nil }
             let pair = KeyBitmaps(up: up, down: down)
             next[tile] = pair
             return pair
@@ -658,7 +824,9 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func face(_ entry: Entry, at index: Int) -> DeviceFace {
         DeviceFace(entry, at: index, screen: screen, board: board, home: home,
-                   services: ServiceReader(discord: discord, obs: obs))
+                   services: ServiceReader(discord: discord, obs: obs, quota: { [quota] target, now in
+                       quota.presentation(target, at: now)
+                   }))
     }
 
     private func render(onlyIfChanged: Bool = false) {
@@ -674,7 +842,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         if plan.valuesOnly && !displays.admits() { return }
         deferredRevision = plan.isDeferred
         visibleTiles = tiles
-        displays.drawn(hasValues: tiles.contains { $0?.value != nil })
+        displays.drawn(hasValues: tiles.contains { $0?.value != nil || $0?.quota != nil })
         if !plan.keepsInput {
             if !onlyIfChanged { launcher.cancel(); obs.resetFrame() }
             discord.cancelInput()
@@ -735,7 +903,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         if overlays.count >= 128 { overlays.removeAll() }
         let image = KeyRenderer.jpeg(face?.tile, pressed: pressed, state: face?.state, value: face?.value,
                                      feedback: phase, strength: FeedbackStrength.current,
-                                     isolated: pressed && face?.isolated == true)
+                                     isolated: pressed && face?.isolated == true, quota: face?.quota)
         overlays[key] = image
         return image
     }

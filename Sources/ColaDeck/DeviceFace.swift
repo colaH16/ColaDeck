@@ -74,10 +74,14 @@ struct DeviceFace: Hashable {
     /// Set only if the user chose what to show. Never drawn: it tells a change that matters to a press
     /// from one that is only shown.
     var control: Control? = nil
+    /// The usage of the account shown here. Never set together with `state`, so warnings come first.
+    var quota: QuotaPresentation? = nil
 
+    /// Without anything that changes by itself.
     fileprivate var withoutValue: DeviceFace {
         var face = self
         face.value = nil
+        face.quota = nil
         return face
     }
 
@@ -111,13 +115,16 @@ struct DeviceFace: Hashable {
         self.init(entry, at: index, screen: screen, board: board, home: home, now: now, service: { _ in
             services.automatic(entry, locked: locked).map { ($0.tile, $0.state) }
         })
-        guard entry.choosesService else { return }
+        guard entry.choosesService else {
+            showQuota(at: index, screen: screen, board: board, now: now, services: services)
+            return
+        }
 
         let base: Tile
         switch entry.action ?? entry.longAction {
         case .ha?, .discord?, .obs?: base = entry.tile
         // At most a lock in place of the icon, because the key cannot be used now.
-        case .preset?, .local?, .folder?, .previousPage?, .nextPage?, nil: base = tile
+        case .preset?, .local?, .quota?, .folder?, .previousPage?, .nextPage?, nil: base = tile
         }
         var controls = [entry.action ?? entry.longAction]
         if entry.action != nil, !locked || entry.permitsLockedLongHome { controls.append(entry.longAction) }
@@ -130,6 +137,14 @@ struct DeviceFace: Hashable {
             : services.chosen(entry, shown: shown, locked: locked, on: base, others: others)
         tile = drawn.tile
         state = drawn.state
+        showQuota(at: index, screen: screen, board: board, now: now, services: services)
+    }
+
+    /// Call last: a warning keeps the key to itself, and without permission nothing is even read.
+    private mutating func showQuota(at index: Int, screen: DeviceScreen, board: Board, now: Date,
+                                    services: ServiceReader) {
+        guard state == nil, let target = screen.quotaTarget(at: index, board: board) else { return }
+        quota = services.quota(target, now)
     }
 
     /// Shows the state of the tap action, or of the long one on a key without a tap.
@@ -174,7 +189,12 @@ struct DeviceFace: Hashable {
                 tile.symbol = "lock.fill"
                 tile.colorIndex = 0
             }
-        case .folder?, .previousPage?, .nextPage?, nil:
+        case .quota(let binding)?:
+            if screen.session != .unlocked, !binding.allowLocked, hidden == nil {
+                tile.symbol = "lock.fill"
+                tile.colorIndex = 0
+            }
+        case .folder?,.previousPage?, .nextPage?, nil:
             if screen.isFolderBlocked(index, board: board) {
                 tile.symbol = "lock.fill"
                 tile.colorIndex = 0

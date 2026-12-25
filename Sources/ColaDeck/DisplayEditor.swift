@@ -96,9 +96,7 @@ extension DisplayKind {
 
 /// Where dynamic information comes from, as offered in the display tab.
 enum DisplayInformation: CaseIterable, Hashable, Sendable {
-    case homeAssistant, discord, obs
-    /// Listed, but cannot be chosen yet.
-    case aiUsage
+    case homeAssistant, discord, obs, aiUsage
 
     /// Nil for a static icon.
     init?(_ service: ServiceDisplay) {
@@ -106,6 +104,7 @@ enum DisplayInformation: CaseIterable, Hashable, Sendable {
         case .fixed: return nil
         case .microphone, .deafen: self = .discord
         case .recording, .replay: self = .obs
+        case .claudeMax, .claudePro, .codex: self = .aiUsage
         }
     }
 
@@ -114,16 +113,17 @@ enum DisplayInformation: CaseIterable, Hashable, Sendable {
         case .homeAssistant: return "Home Assistant"
         case .discord: return "Discord"
         case .obs: return "OBS"
-        case .aiUsage: return "AI 사용량 (준비 중)"
+        case .aiUsage: return "AI 사용량"
         }
     }
 
     /// The states to choose from. The first one is the default.
     var services: [ServiceDisplay] {
         switch self {
-        case .homeAssistant, .aiUsage: return []
+        case .homeAssistant: return []
         case .discord: return [.microphone, .deafen]
         case .obs: return [.recording, .replay]
+        case .aiUsage: return [.claudeMax, .claudePro, .codex]
         }
     }
 }
@@ -136,6 +136,9 @@ extension ServiceDisplay {
         case .deafen: return "듣기 상태"
         case .recording: return "녹화 상태"
         case .replay: return "리플레이 버퍼 상태"
+        case .claudeMax: return "Claude Max"
+        case .claudePro: return "Claude Pro"
+        case .codex: return "Codex"
         }
     }
 
@@ -146,6 +149,7 @@ extension ServiceDisplay {
         case .deafen: return "headphones"
         case .recording: return "record.circle"
         case .replay: return "arrow.triangle.2.circlepath"
+        case .claudeMax, .claudePro, .codex: return "chart.bar.fill"
         }
     }
 }
@@ -342,6 +346,8 @@ private struct DisplayLabel: View {
 /// Chooses between the static icon and dynamic information, for any key.
 struct DisplaySection: View {
     @ObservedObject var home: HomeAssistant
+    /// Observed only by the readout of an AI usage display.
+    let quota: MacQuotaMonitor
     @ObservedObject var model: EditorModel
     /// What the key does, which this section never changes.
     let actionText: String
@@ -365,7 +371,7 @@ struct DisplaySection: View {
                 if information == .homeAssistant {
                     DisplayItemEditor(home: home, model: model)
                 } else {
-                    ServiceDisplayEditor(model: model, information: information)
+                    ServiceDisplayEditor(model: model, quota: quota, information: information)
                 }
             }
             DisplayNote(text: "입력 · \(actionText)\n표시 방식을 바꿔도 동작은 그대로입니다.")
@@ -377,7 +383,7 @@ struct DisplaySection: View {
             get: { current }, set: { model.chooseInformation($0, server: server) }
         )) {
             ForEach(DisplayInformation.allCases, id: \.self) { item in
-                Text(item.menuTitle).selectionDisabled(item == .aiUsage).tag(item)
+                Text(item.menuTitle).tag(item)
             }
         }
         .pickerStyle(.menu)
@@ -392,11 +398,12 @@ struct DisplaySection: View {
     }
 }
 
-// MARK: Discord and OBS states
+// MARK: Discord and OBS states, AI usage
 
-/// Which state to show, with its status line and lock permission. Never changes what the key does.
+/// Which state to show, with its status line or usage and lock permission. Never changes what the key does.
 private struct ServiceDisplayEditor: View {
     @ObservedObject var model: EditorModel
+    let quota: MacQuotaMonitor
     let information: DisplayInformation
 
     /// Older keys show the state of their action without a choice.
@@ -407,7 +414,11 @@ private struct ServiceDisplayEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             itemPicker
-            statusToggle
+            if let target = model.draft.effectiveService?.quotaTarget {
+                QuotaReadout(monitor: quota, target: target, isHidden: model.preview && !model.draft.serviceLocked)
+            } else {
+                statusToggle
+            }
             lockToggle
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -451,6 +462,9 @@ private struct ServiceDisplayEditor: View {
     }
 
     private var lockText: String {
+        if isAutomatic, information == .aiUsage {
+            return "자동 표시는 잠금 중에 보이지 않습니다. 허용하려면 ‘표시 항목’을 직접 고르세요."
+        }
         if isAutomatic { return "자동 표시는 기존 잠금 권한을 따릅니다. 따로 허용하려면 ‘표시 항목’을 직접 고르세요." }
         if isHidden { return "‘잠금 중 표시’를 먼저 켜세요." }
         return "켜면 잠금 중에도 누구나 이 상태를 볼 수 있습니다. 잠금 중 제어 권한은 바뀌지 않습니다."
