@@ -9,7 +9,7 @@ public enum MK2Codec {
     private static let packetSize = 1024
     private static let packetHeaderSize = 8
     private static let maxImageSize = 64 * 1024
-    private static let fillSize = 32
+    private static let featureSize = 32
 
     /// Returns the set of pressed keys, or nil if the report is malformed.
     public static func keys(_ report: [UInt8]) -> Set<Int>? {
@@ -56,8 +56,18 @@ public enum MK2Codec {
     /// Returns the report that fills one key with black, or nil for an invalid key.
     public static func fill(key: Int) -> [UInt8]? {
         guard let slot = slot(key) else { return nil }
-        let header: [UInt8] = [3, 6, slot]
-        return header + [UInt8](repeating: 0, count: fillSize - header.count)
+        return feature([3, 6, slot])
+    }
+
+    /// Returns the report that sets the backlight, or nil outside 1...100.
+    /// Zero is rejected on purpose so the backlight is never switched off.
+    public static func brightness(_ percent: Int) -> [UInt8]? {
+        guard (1...100).contains(percent) else { return nil }
+        return feature([3, 8, UInt8(percent)])
+    }
+
+    private static func feature(_ header: [UInt8]) -> [UInt8] {
+        header + [UInt8](repeating: 0, count: featureSize - header.count)
     }
 
     private static func slot(_ key: Int) -> UInt8? {

@@ -141,6 +141,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var status = "USB 연결 안 됨"
     @Published private(set) var isConnected = false
     @Published private(set) var stopping = false
+    /// The last brightness change failed. Outlives the connection, because the final restore can fail, too.
+    @Published private(set) var brightnessFailed = false
     @Published private(set) var pressed = Set<Int>()
     lazy var editor = EditorModel(store: BoardStore(url: URL.applicationSupportDirectory
         .appending(path: "ColaDeck/board.json")))
@@ -174,6 +176,8 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     private var visibleTiles: [Face?] = []
     private var returnedToElgato = false
     private var worker: DeckWorker?
+    /// Identifies the current worker, so that late events of an earlier one are ignored.
+    private var connection: UInt64 = 0
     private var screen = DeviceScreen()
     private var board = Board(first: [])
     private var observation: AnyCancellable?
@@ -375,14 +379,32 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
         activity = ProcessInfo.processInfo.beginActivity(
             options: .userInitiatedAllowingIdleSystemSleep, reason: "Stream Deck USB input"
         )
+        connection &+= 1
+        brightnessFailed = false
+        let id = connection
         let device = DeckWorker { [weak self] event in
-            DispatchQueue.main.async { [weak self] in self?.receive(event) }
+            DispatchQueue.main.async { [weak self] in self?.receive(event, from: id) }
         }
         worker = device
+        device.setBrightness(BrightnessSettings.load(from: .standard))
         device.start()
     }
 
-    private func receive(_ event: DeckEvent) {
+    /// Passes on settings the user has just applied. Returns false if no device will get them now;
+    /// the next connection loads the saved ones.
+    func applyBrightness(_ settings: BrightnessSettings) -> Bool {
+        guard let worker, !stopping else { return false }
+        worker.setBrightness(settings)
+        return true
+    }
+
+    private func receive(_ event: DeckEvent, from id: UInt64) {
+        guard worker != nil, id == connection else { return }
+        // Also counts while stopping or with a blocked board. Leaves `status` to the connection.
+        if case .brightnessFailed(let failed) = event {
+            brightnessFailed = failed
+            return
+        }
         if case .ended(let error) = event {
             finish()
             let ended = editor.diagnostic == nil ? "USB 반납 완료" : Self.blockedStatus
@@ -456,7 +478,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
                                      generation: home.generation, outputs: outputs, now: time)
             follow(outcome, time: time)
             if !timed, let press = keys.press { startTimer(press, generation: id, revision: version) }
-        case .ended: break
+        case .ended, .brightnessFailed: break
         }
     }
 

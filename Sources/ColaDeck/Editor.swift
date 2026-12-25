@@ -101,6 +101,12 @@ struct Editor: View {
     var body: some View {
         VStack(spacing: 0) {
             EditorHeader(model: model, device: device)
+            if device.brightnessFailed {
+                BrightnessWarning()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 10)
+            }
             if let diagnostic = model.diagnostic {
                 Divider()
                 BoardFailureView(model: model, diagnostic: diagnostic)
@@ -175,6 +181,7 @@ private struct EditorHeader: View {
     @State private var showingHA = false
     @State private var showingStartup = false
     @State private var showingGeneral = false
+    @State private var showingDeck = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
@@ -215,6 +222,7 @@ private struct EditorHeader: View {
         .padding(.horizontal, 18)
         .frame(height: 54)
         .sheet(isPresented: $showingGeneral) { LongPressSettingsView(model: model) }
+        .sheet(isPresented: $showingDeck) { deckSettings }
     }
 
     /// One menu for the app's own settings keeps the header within the minimum window width.
@@ -224,13 +232,23 @@ private struct EditorHeader: View {
                 if !model.readOnly { showingGeneral = true }
             }
             .disabled(model.readOnly)
+            Button("Stream Deck 설정…") {
+                if !model.readOnly { showingDeck = true }
+            }
+            .disabled(model.readOnly)
             Button("시작 설정…") { showingStartup = true }
         } label: {
             Label("설정", systemImage: "gearshape")
         }
         .fixedSize()
-        .help("일반 설정에서 롱클릭 타이밍을 바꿉니다. 일반 설정은 ‘배치 편집’에서만 열 수 있습니다.")
+        .help("일반 설정에서 롱클릭 타이밍을, Stream Deck 설정에서 화면 밝기를 바꿉니다. 두 설정은 ‘배치 편집’에서만 열 수 있습니다.")
         .sheet(isPresented: $showingStartup) { StartupSettings() }
+    }
+
+    private var deckSettings: some View {
+        StreamDeckSettings(status: device.status, brightnessFailed: device.brightnessFailed) { [device] settings in
+            device.applyBrightness(settings)
+        }
     }
 }
 

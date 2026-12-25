@@ -40,8 +40,14 @@ private final class EventLog: @unchecked Sendable {
             switch event {
             case let .input(_, _, _, _, physical, _, _): return "\(physical.sorted())"
             case let .holding(hold): return "holding \(hold.key)"
-            case .session, .physical, .ended: return nil
+            case .session, .physical, .brightnessFailed, .ended: return nil
             }
+        }
+    }
+    var brightnessFailures: [Bool] {
+        lock.withLock { events }.compactMap {
+            guard case let .brightnessFailed(failed) = $0 else { return nil }
+            return failed
         }
     }
     /// Reports that were not input.
@@ -63,6 +69,7 @@ private final class FakeTransport: DeckTransport {
     var console = ConsoleSession.unlocked
     var openError: Error?
     var readError: Error?
+    var onRead: () -> Void = {}
     var writeError: ([UInt8]) -> Error? = { _ in nil }
     var afterWrite: (Write) -> Void = { _ in }
     var closeResult = true
@@ -76,6 +83,7 @@ private final class FakeTransport: DeckTransport {
     }
     func open() throws { if let openError { throw openError } }
     func read() throws -> HIDReport? {
+        onRead()
         if let readError { throw readError }
         return reports.isEmpty ? nil : reports.removeFirst()
     }
@@ -575,6 +583,364 @@ extension DeckWorkerTests {
         XCTAssertEqual(slots(device), [0, 14, 1, 2, 3])
         let black = try (1...3).map { Write(bytes: try XCTUnwrap(MK2Codec.fill(key: $0)), feature: true) }
         XCTAssertEqual(device.writes.filter(\.feature), [wipe] + black + [reset])
+    }
+}
+
+// AC-027: the backlight follows the verified console and never affects anything else.
+extension DeckWorkerTests {
+    private func settings(_ normal: Int = 50, locked: Int = 10, enabled: Bool = true) -> BrightnessSettings {
+        BrightnessSettings(enabled: enabled, normal: normal, locked: locked)
+    }
+    private func backlight(_ percent: UInt8) -> Write {
+        Write(bytes: [3, 8, percent] + [UInt8](repeating: 0, count: 29), feature: true)
+    }
+    private func levels(_ device: FakeTransport) -> [UInt8] {
+        device.writes.filter { $0.feature && $0.bytes[1] == 8 }.map { $0.bytes[2] }
+    }
+    /// A report forces an immediate console probe.
+    private func move(_ device: FakeTransport, to console: ConsoleSession) {
+        device.console = console
+        device.press([])
+    }
+    private func managed(_ log: EventLog = EventLog()) -> DeckWorker {
+        let worker = DeckWorker(notify: log.append)
+        worker.setBrightness(settings())
+        worker.present(frame(1, 1))
+        return worker
+    }
+
+    func testBacklightIsNeverWrittenByDefault() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        XCTAssertNil(run(worker, device, steps: 6) { step in
+            switch step {
+            case 1: self.move(device, to: .locked)
+            case 2: self.move(device, to: .unlocked)
+            case 3: worker.suspend(true)
+            case 4: worker.suspend(false)
+            default: worker.setBrightness(self.settings(70, enabled: false))
+            }
+        })
+        XCTAssertEqual(levels(device), [])
+        XCTAssertEqual(log.brightnessFailures, [])
+    }
+
+    func testInvalidLevelsAreNeverWritten() {
+        for invalid in [settings(0), settings(101), settings(locked: 0), settings(-1, locked: 300)] {
+            let device = FakeTransport(), worker = DeckWorker(notify: { _ in })
+            worker.setBrightness(invalid)
+            XCTAssertNil(run(worker, device, steps: 4) { step in
+                worker.setBrightness(step == 1 ? self.settings() : invalid)
+            })
+            XCTAssertEqual(levels(device), [50])
+        }
+    }
+
+    func testBacklightChangesBetweenTheWipeAndTheNewKeys() throws {
+        let device = FakeTransport(), worker = managed()
+        XCTAssertNil(run(worker, device) { step in
+            if step == 1 { worker.present(self.frame(2, 1, byte: 2)) }
+            self.move(device, to: step == 1 ? .locked : .unlocked)
+        })
+        let expected = try [wipe, backlight(50)] + imageWrites(key: 0, byte: 1)
+            + [wipe, backlight(10)] + imageWrites(key: 0, byte: 2) + [wipe, backlight(50), reset]
+        XCTAssertEqual(device.writes, expected)
+    }
+
+    func testInputAndFeedbackDoNotWriteTheBacklight() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = managed(log)
+        var overlay = frame(1, 1)
+        overlay.feedback = [1: image(42)]
+        XCTAssertNil(run(worker, device, steps: 7) { step in
+            switch step {
+            case 1: device.press([0])
+            case 2: worker.present(overlay)
+            case 3: device.press([])
+            case 4: worker.present(self.frame(1, 2, byte: 2))
+            default: worker.setBrightness(self.settings()) // Already applied.
+            }
+        })
+        XCTAssertEqual(levels(device), [50])
+        XCTAssertEqual(log.inputs.map(\.down), [[0], []])
+    }
+
+    func testChangedLevelKeepsAHeldKey() throws {
+        let device = FakeTransport(), log = EventLog()
+        let worker = managed(log)
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            switch step {
+            case 1: device.press([0])
+            case 2: worker.setBrightness(self.settings(60))
+            case 3: device.press([])
+            default: break
+            }
+        })
+        let expected = try [wipe, backlight(50)] + imageWrites(key: 0, byte: 1) + imageWrites(key: 0, byte: 101)
+            + [backlight(60)] + imageWrites(key: 0, byte: 1) + [reset]
+        XCTAssertEqual(device.writes, expected)
+        XCTAssertEqual(log.inputs.map(\.down), [[0], []])
+        XCTAssertEqual(log.generations, [1])
+        XCTAssertEqual(log.ignored, [])
+    }
+
+    func testChangedLevelDoesNotLoseAHoldConfirmation() throws {
+        var used: FakeTransport?
+        let result = holdOrder(change: { worker, device, _ in
+            used = device
+            worker.setBrightness(self.settings())
+        })
+        XCTAssertEqual(result.order, ["[0]", "holding 0"])
+        XCTAssertEqual(levels(try XCTUnwrap(used)), [50])
+    }
+
+    func testFinalCheckUsesTheNewestState() {
+        let cases: [(String, [UInt8], (DeckWorker) -> ConsoleSession)] = [
+            ("locked", [10], { _ in .locked }),
+            ("unknown", [], { _ in .unknown }),
+            ("suspended", [], { $0.suspend(true); return .unlocked }),
+            ("settings", [70], { $0.setBrightness(self.settings(70)); return .unlocked }),
+            ("disabled", [], { $0.setBrightness(self.settings(enabled: false)); return .unlocked }),
+            ("stopped", [], { $0.stop(); return .unlocked }),
+        ]
+        for (name, expected, check) in cases {
+            let device = FakeTransport(), worker = managed()
+            var calls = 0, steps = 0
+            var console = ConsoleSession.unlocked
+            // The first call opens the session, the second is the check right before the write.
+            XCTAssertNil(worker.run(device, session: {
+                calls += 1
+                if calls == 2 { console = check(worker) }
+                return console
+            }, pump: {
+                steps += 1
+                if steps == 3 { worker.stop() }
+            }), name)
+            XCTAssertEqual(levels(device), expected, name)
+        }
+    }
+
+    func testStopRestoresNormalOnlyWhenVerifiedUnlocked() {
+        let cases: [(String, [UInt8], (DeckWorker, FakeTransport) -> Void)] = [
+            ("unlocked", [50, 70], { _, _ in }),
+            ("disabled too", [50, 70], { worker, _ in worker.setBrightness(self.settings(70, enabled: false)) }),
+            ("locked", [50], { _, device in device.console = .locked }),
+            ("unknown", [50], { _, device in device.console = .unknown }),
+            ("suspended", [50], { worker, _ in worker.suspend(true) }),
+            ("disconnected", [50], { _, device in device.readError = USBError.disconnected }),
+        ]
+        for (name, expected, change) in cases {
+            let device = FakeTransport(), log = EventLog()
+            let worker = managed(log)
+            XCTAssertNil(run(worker, device) { _ in
+                worker.setBrightness(self.settings(70))
+                change(worker, device)
+                worker.stop()
+            }, name)
+            XCTAssertEqual(levels(device), expected, name)
+            XCTAssertEqual(device.writes.last, reset, name)
+            XCTAssertEqual(log.brightnessFailures, [], name)
+        }
+    }
+
+    func testStopAfterLockedLevel() {
+        for unlocks in [false, true] {
+            let device = FakeTransport(), worker = managed()
+            XCTAssertNil(run(worker, device) { step in
+                if step == 1 { return self.move(device, to: .locked) }
+                if unlocks { device.console = .unlocked }
+                worker.stop()
+            })
+            XCTAssertEqual(levels(device), unlocks ? [50, 10, 50] : [50, 10])
+        }
+    }
+
+    func testStopAfterAQuickWakeRestoresAgain() {
+        let device = FakeTransport(), worker = managed()
+        XCTAssertNil(run(worker, device) { _ in
+            worker.suspend(true)
+            worker.suspend(false)
+            worker.stop()
+        })
+        XCTAssertEqual(levels(device), [50, 50])
+    }
+
+    func testDisableRestoresNormalOnceAndEndsManagement() {
+        let device = FakeTransport(), worker = managed()
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            switch step {
+            case 1: worker.setBrightness(self.settings(70, enabled: false))
+            case 2: self.move(device, to: .locked)
+            case 3: self.move(device, to: .unlocked)
+            default: break
+            }
+        })
+        XCTAssertEqual(levels(device), [50, 70])
+    }
+
+    func testDisableWithoutAnUnlockedConsoleNeverRaisesLater() {
+        for state in [ConsoleSession.locked, .unknown] {
+            let device = FakeTransport(), worker = managed()
+            XCTAssertNil(run(worker, device, steps: 5) { step in
+                switch step {
+                case 1: self.move(device, to: state)
+                case 2: worker.setBrightness(self.settings(70, enabled: false))
+                case 3: self.move(device, to: .unlocked)
+                default: break
+                }
+            })
+            XCTAssertEqual(levels(device), state == .locked ? [50, 10] : [50])
+        }
+    }
+
+    func testWakeAppliesTheNewestLevelOnce() {
+        let device = FakeTransport(), worker = managed()
+        var asleep = [UInt8]()
+        XCTAssertNil(run(worker, device, steps: 6) { step in
+            switch step {
+            case 1: worker.suspend(true)
+            case 2: worker.setBrightness(self.settings(70))
+            case 3:
+                asleep = self.levels(device)
+                worker.suspend(false)
+            default: break
+            }
+        })
+        XCTAssertEqual(asleep, [50])
+        XCTAssertEqual(levels(device), [50, 70])
+    }
+
+    func testQuickSleepAndWakeReappliesInTheSameSession() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = managed(log)
+        XCTAssertNil(run(worker, device, steps: 5) { step in
+            guard step == 1 else { return }
+            worker.suspend(true)
+            worker.suspend(false)
+        })
+        XCTAssertEqual(levels(device), [50, 50])
+        XCTAssertEqual(log.generations, [1])
+    }
+
+    func testFailureIsReportedOnceAndRecoversOnTheNextTrigger() throws {
+        let device = FakeTransport(), log = EventLog()
+        let worker = managed(log)
+        var failing = true
+        device.writeError = { failing && $0[1] == 8 ? UnknownError() : nil }
+        var beforeRetry = [UInt8]()
+        XCTAssertNil(run(worker, device, steps: 7) { step in
+            switch step {
+            case 1: device.press([0])
+            case 2: device.press([])
+            case 4:
+                beforeRetry = self.levels(device)
+                worker.setBrightness(self.settings(60)) // Fails again, without a second event.
+            case 5:
+                failing = false
+                worker.setBrightness(self.settings(60))
+            default: break
+            }
+        })
+        XCTAssertEqual(beforeRetry, [50])
+        XCTAssertEqual(levels(device), [50, 60, 60])
+        XCTAssertEqual(log.brightnessFailures, [true, false])
+        XCTAssertEqual(log.inputs.map(\.down), [[0], []])
+        XCTAssertEqual(log.generations, [1])
+        var images = [Write]()
+        for byte: UInt8 in [1, 101, 1] { images += try imageWrites(key: 0, byte: byte) }
+        XCTAssertEqual(device.writes.filter { !$0.feature }, images)
+    }
+
+    func testFailedRestoreStillReturnsTheDevice() {
+        let device = FakeTransport(), log = EventLog()
+        let worker = managed(log)
+        var failing = false
+        device.writeError = { failing && $0[1] == 8 ? UnknownError() : nil }
+        XCTAssertNil(run(worker, device) { _ in
+            failing = true
+            worker.setBrightness(self.settings(70))
+            worker.stop()
+        })
+        XCTAssertEqual(levels(device), [50, 70])
+        XCTAssertEqual(log.brightnessFailures, [true])
+        XCTAssertEqual(device.writes.last, reset)
+        XCTAssertEqual(device.closeCount, 1)
+    }
+
+    func testFailedDisableIsNeverRetried() {
+        typealias Action = (DeckWorker, FakeTransport) -> Void
+        let cases: [(String, [Action])] = [
+            ("stop", []),
+            ("quick wake", [{ worker, _ in worker.suspend(true); worker.suspend(false) }]),
+            ("sleep and wake", [{ worker, _ in worker.suspend(true) }, { worker, _ in worker.suspend(false) }]),
+            ("wake while stopping", [{ worker, _ in
+                worker.suspend(true)
+                worker.suspend(false)
+                worker.stop()
+            }]),
+            ("lock and unlock", [{ _, device in self.move(device, to: .locked) },
+                                 { _, device in self.move(device, to: .unlocked) }]),
+            ("settings", [{ worker, _ in worker.setBrightness(self.settings(80, enabled: false)) }]),
+        ]
+        for (name, actions) in cases {
+            let device = FakeTransport(), log = EventLog()
+            let worker = managed(log)
+            var failing = false
+            device.writeError = { failing && $0[1] == 8 ? UnknownError() : nil }
+            XCTAssertNil(run(worker, device, steps: actions.count + 3) { step in
+                failing = step == 1 // Any later write would succeed.
+                if step == 1 { worker.setBrightness(self.settings(70, enabled: false)) }
+                if actions.indices.contains(step - 2) { actions[step - 2](worker, device) }
+            }, name)
+            XCTAssertEqual(levels(device), [50, 70], name)
+            XCTAssertEqual(log.brightnessFailures, [true], name)
+        }
+    }
+
+    func testChangeDuringTheFinalProbeIsRespected() {
+        let cases: [(String, [UInt8], (DeckWorker, FakeTransport) -> Void)] = [
+            ("unchanged", [50, 70], { _, _ in }),
+            ("locked", [50], { _, device in device.console = .locked }),
+            ("unknown", [50], { _, device in device.console = .unknown }),
+            ("suspended", [50], { worker, _ in worker.suspend(true) }),
+            ("settings", [50, 80], { worker, _ in worker.setBrightness(self.settings(80)) }),
+            ("disconnected", [50], { _, device in device.readError = USBError.disconnected }),
+        ]
+        for (name, expected, change) in cases {
+            let device = FakeTransport(), log = EventLog()
+            let worker = managed(log)
+            var probes = 0
+            XCTAssertNil(run(worker, device) { _ in
+                worker.setBrightness(self.settings(70))
+                // The worker stops before its next tick, so the only read left is the final probe.
+                device.onRead = { [unowned device] in
+                    probes += 1
+                    change(worker, device)
+                }
+                worker.stop()
+            }, name)
+            XCTAssertEqual(probes, 1, name)
+            XCTAssertEqual(levels(device), expected, name)
+            XCTAssertEqual(device.writes.last, reset, name)
+            XCTAssertEqual(log.brightnessFailures, [], name)
+        }
+    }
+
+    func testUSBErrorsNeverWriteTheBacklight() {
+        let occupied = FakeTransport()
+        occupied.openError = USBError.occupied
+        XCTAssertEqual(run(managed(), occupied), .occupied)
+        XCTAssertTrue(occupied.writes.isEmpty)
+
+        let device = FakeTransport(), log = EventLog()
+        let worker = managed(log)
+        XCTAssertEqual(run(worker, device) { _ in
+            worker.setBrightness(self.settings(70))
+            device.readError = USBError.disconnected
+        }, .disconnected)
+        XCTAssertEqual(levels(device), [50])
+        XCTAssertEqual(log.brightnessFailures, [])
     }
 }
 

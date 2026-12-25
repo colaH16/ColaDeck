@@ -6,7 +6,8 @@
 #include <string.h>
 
 enum { kVendor = 0x0fd9, kProduct = 0x0080, kKeys = 15,
-       kMaxReport = 1024, kSlots = 32, kFeatureLen = 32, kOutputLen = 1024 };
+       kMaxReport = 1024, kSlots = 32, kFeatureLen = 32, kOutputLen = 1024,
+       kBrightness = 8 };
 
 struct CDHID {
     IOHIDManagerRef manager; // kept alive: it owns internal device callbacks
@@ -117,19 +118,28 @@ int cd_read(CDHID *d, uint8_t *bytes, int capacity, uint64_t *ticks) {
     return length;
 }
 
+// Default deny: only the exact reports listed here ever reach the device.
 static bool allowed(bool feature, const uint8_t *b, int length) {
+    if (!b) return false;
     if (!feature)
         return length == kOutputLen && b[0] == 2 && b[1] == 7 && b[2] < kKeys &&
                b[3] <= 1 && (b[4] | (b[5] << 8)) <= kOutputLen - 8;
     if (length != kFeatureLen || b[0] != 3) return false;
-    if (b[1] != 2 && b[1] != 5 && !(b[1] == 6 && b[2] < kKeys)) return false;
-    for (int i = b[1] == 6 ? 3 : 2; i < length; i++) if (b[i]) return false;
+    int padding;
+    switch (b[1]) {
+    case 2: case 5: padding = 2; break;
+    case 6: if (b[2] >= kKeys) return false; padding = 3; break;
+    case kBrightness: if (b[2] < 1 || b[2] > 100) return false; padding = 3; break;
+    default: return false;
+    }
+    for (int i = padding; i < length; i++) if (b[i]) return false;
     return true;
 }
 
 bool cd_write(CDHID *d, bool feature, const uint8_t *bytes, int length) {
     if (!d || d->removed || !bytes || !allowed(feature, bytes, length)) return false;
-    if (d->failed && !feature) return false;
+    // A failed handle may still clear or restore keys, but nothing else.
+    if (d->failed && (!feature || bytes[1] == kBrightness)) return false;
     // For numbered reports the buffer includes the leading report ID.
     return IOHIDDeviceSetReport(d->device,
         feature ? kIOHIDReportTypeFeature : kIOHIDReportTypeOutput,

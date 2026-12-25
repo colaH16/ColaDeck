@@ -40,6 +40,8 @@ enum DeckEvent: Sendable {
     case input(UInt64, UInt64, Set<Int>, Set<Int>, physical: Set<Int>, wasClear: Bool, TimeInterval)
     /// All keys down in a report that is not input, for example during a repaint. For feedback only.
     case physical(Set<Int>, TimeInterval)
+    /// Only the backlight is affected. Sent when the state changes, possibly just before `.ended`.
+    case brightnessFailed(Bool)
     case ended(USBError?)
 }
 
@@ -51,6 +53,7 @@ final class DeckWorker: @unchecked Sendable {
         var suspended = false
         var frame: DeckFrame?
         var hold: HoldQuery?
+        var brightness = BrightnessRequest()
     }
 
     private let lock = NSLock()
@@ -60,7 +63,14 @@ final class DeckWorker: @unchecked Sendable {
 
     init(notify: @escaping @Sendable (DeckEvent) -> Void) { self.notify = notify }
     func present(_ frame: DeckFrame) { lock.withLock { pending.frame = frame } }
-    func suspend(_ value: Bool) { lock.withLock { pending.suspended = value } }
+    func suspend(_ value: Bool) {
+        lock.withLock {
+            pending.suspended = value
+            if !value { pending.brightness.wake() }
+        }
+    }
+    /// Call before `start()` and for committed changes only.
+    func setBrightness(_ settings: BrightnessSettings) { lock.withLock { pending.brightness.commit(settings) } }
     /// Answered at most once, with `.holding`. Never blocks.
     func confirm(_ hold: HoldQuery) { lock.withLock { pending.hold = hold } }
     func stop() { lock.withLock { pending.stop = true } }
@@ -144,6 +154,7 @@ final class DeckWorker: @unchecked Sendable {
         var downs = [Int: TimeInterval]()
         var paintedAt: TimeInterval = 0
         var lastProbe: TimeInterval = -1
+        var backlight = BrightnessControl()
 
         func ignore(_ keys: Set<Int>, _ time: TimeInterval) {
             _ = gate.accept(keys, visible: [])
@@ -152,6 +163,34 @@ final class DeckWorker: @unchecked Sendable {
 
         func console() -> ConsoleSession {
             lock.withLock { pending.suspended } ? .unknown : session()
+        }
+
+        /// Never throws: a backlight error must not affect keys, input or the connection.
+        func updateBacklight(releasing: Bool = false) {
+            func newest() -> (Request, ConsoleSession) {
+                let verified = console()
+                // Read after the console, so a change made during that check counts too.
+                let latest = lock.withLock { pending }
+                return (latest, latest.suspended ? .unknown : verified)
+            }
+            var (latest, state) = newest()
+            let level: Int?
+            if releasing {
+                guard backlight.releaseLevel(for: latest.brightness, session: state) != nil else { return }
+                // A lost device is not a backlight error. Input is no longer delivered at this point.
+                do { _ = try device.read() } catch { return }
+                // The console or the request may have changed during the read.
+                (latest, state) = newest()
+                level = backlight.releaseLevel(for: latest.brightness, session: state)
+            } else {
+                // The trigger stays due, and the next tick sees the new session.
+                guard !latest.stop, state == observed else { return }
+                level = backlight.level(for: latest.brightness, session: state)
+            }
+            guard let level, let report = MK2Codec.brightness(level) else { return }
+            var success = true
+            do { try device.write(report, feature: true) } catch { success = false }
+            if let failed = backlight.wrote(level, success: success) { notify(.brightnessFailed(failed)) }
         }
 
         func tick() throws {
@@ -169,7 +208,8 @@ final class DeckWorker: @unchecked Sendable {
             let feedbackChanged = observed != .unknown && request.frame?.generation == generation &&
                 (request.frame?.feedback != paintedFeedback || request.frame?.pressed != paintedPressed)
             guard unfinished || !reports.isEmpty || hold != nil || feedbackChanged || now - lastProbe >= 0.2 || frameChanged ||
-                    (request.suspended && observed != .unknown) || observed == nil else { return }
+                    (request.suspended && observed != .unknown) || observed == nil ||
+                    backlight.needsCheck(request.brightness) else { return }
             lastProbe = now
             let current = console()
             if current != observed {
@@ -180,8 +220,12 @@ final class DeckWorker: @unchecked Sendable {
                 try device.write(Self.feature(5), feature: true)
                 painted = Array(repeating: nil, count: 15)
                 faces = painted
+                backlight.sessionChanged(to: current)
                 notify(.session(current, generation))
             }
+            // After the wipe and before any paint. A hold being confirmed goes first, because the
+            // write would leave time for a release that `drain` has not seen.
+            if backlight.needsCheck(request.brightness), hold?.generation != generation { updateBacklight() }
 
             guard current != .unknown, let frame = request.frame, frame.generation == generation,
                   frame.keys.count == 15 else {
@@ -291,5 +335,7 @@ final class DeckWorker: @unchecked Sendable {
         while !lock.withLock({ pending.stop }) {
             try autoreleasepool { try tick() }
         }
+        // Reached only by a normal stop, never after a USB error.
+        updateBacklight(releasing: true)
     }
 }
