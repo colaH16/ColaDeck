@@ -32,8 +32,7 @@ public struct Entry: Codable, Equatable, Sendable {
     /// Whether holding too long cancels the long press; nil inherits `Board.timing`.
     /// Regular keys only, and without effect while `Board.usesCommonTiming` is false.
     public var cancelOverride: Bool?
-    /// A live value to show. `.sensor` fits every key; the other kinds need a regular key
-    /// without actions in a climate folder of the same server.
+    /// A live value to show. Every kind fits every key, whatever the key does and wherever it is.
     public var display: KeyDisplay? = nil
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
@@ -405,7 +404,7 @@ public struct Board: Codable, Equatable, Sendable {
                 location = place
                 entry.tile = try entry.tile.validated()
                 try Self.validateActions(of: &entry, in: panel.source)
-                try Self.validateDisplay(of: entry, in: panel.source)
+                guard entry.display?.isValid ?? true else { throw BoardError.invalidStructure }
                 if entry.kind != .regular { entry.visible = entry.kind != .folder }
                 for target in entry.links {
                     location = place
@@ -492,16 +491,6 @@ public struct Board: Codable, Equatable, Sendable {
             try climate.validate(visible: true)
             entry.action = .preset(preset)
         }
-    }
-
-    private static func validateDisplay(of entry: Entry, in source: HABinding?) throws {
-        guard let display = entry.display else { return }
-        guard display.isValid else { throw BoardError.invalidStructure }
-        guard display.kind != .sensor else { return }
-        guard entry.kind == .regular, entry.action == nil, entry.longAction == nil,
-              !entry.suppressDefaultLong, entry.cancelOverride == nil,
-              source?.serverID == display.serverID
-        else { throw BoardError.invalidStructure }
     }
 
     private static func validName(_ name: String) throws -> String {

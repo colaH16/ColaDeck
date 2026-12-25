@@ -11,7 +11,19 @@ extension TileDraft {
     /// Changes one gesture and keeps the other, except that a hold key cannot have a long press.
     /// A long press that was replaced or turned off stays off when the key stops being a hold key.
     /// Removing the long press also removes its cancellation setting.
+    /// A folder or page key turns into a regular key here, and only if what it does changes.
     mutating func bind(_ newAction: KeyAction?, longPress: Bool) {
+        if kind != .regular {
+            guard kind != .back else { return }
+            if kind == .folder, !longPress, case .folder(let id)? = newAction {
+                child = id
+                return
+            }
+            // Clearing the tap always counts, even for a folder key that has no folder yet.
+            let isSame = newAction == shownAction(longPress: longPress) && (newAction != nil || longPress)
+            guard !isSame else { return }
+            becomeRegular()
+        }
         if longPress {
             longAction = newAction
             suppressDefaultLong = newAction == nil && hasBuiltInLong
@@ -151,7 +163,8 @@ struct FolderTargetEditor: View {
         .folderNamePrompt("새 폴더", confirm: "만들기", isPresented: $naming, name: $name, onSubmit: create)
     }
 
-    private var isFolderKey: Bool { model.draft.kind == .folder }
+    /// The long press of a folder key is still empty, and never means the folder of its tap.
+    private var isFolderKey: Bool { model.draft.kind == .folder && !longPress }
 
     /// A long press on a climate key creates a folder that can hold its presets.
     private var climate: HABinding? {
@@ -226,11 +239,7 @@ struct FolderTargetEditor: View {
     private func link(_ id: UUID?) {
         guard let id else { return }
         var draft = model.draft
-        if draft.kind == .folder {
-            draft.child = id
-        } else {
-            draft.bind(.folder(id), longPress: longPress)
-        }
+        draft.bind(.folder(id), longPress: longPress)
         draft.suggest(title: model.layout.folderName(id) ?? "폴더", symbol: "folder.fill")
         model.draft = draft
     }
@@ -259,7 +268,7 @@ private struct FolderLinkActions: View {
 
     private func detach() {
         // A folder key always needs a folder, so detaching turns it into a regular key.
-        guard model.draft.kind != .folder else {
+        guard longPress || model.draft.kind != .folder else {
             model.chooseKind(.regular)
             return
         }

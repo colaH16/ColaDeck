@@ -159,6 +159,32 @@ private func makeScreen(_ session: ConsoleSession, _ board: Board) -> DeviceScre
         #expect(try rig.face(locked, board, 1).state?.contains("23.5") == true)
     }
 
+    /// One climate as both the shown value and the controlled device, on an ordinary page.
+    @Test func climateValueAndControlHaveSeparatePermissions() throws {
+        let rig = try Rig()
+        rig.socket.emit(.changed(1, "climate.room", HAEntity(
+            id: "climate.room", name: "Test", state: "cool", updated: rig.now.addingTimeInterval(-1),
+            currentTemperature: 24, temperatureUnit: "°C")))
+        func display(showLocked: Bool) -> KeyDisplay {
+            KeyDisplay(kind: .temperature, serverID: rig.server, entityID: "climate.room",
+                       attribute: "current_temperature", showLocked: showLocked)
+        }
+        let control = rig.binding("climate.room")
+        let board = try makeBoard(key(display(showLocked: false), .ha(control)),
+                                  key(display(showLocked: true), .ha(control)))
+        let open = makeScreen(.unlocked, board), locked = makeScreen(.locked, board)
+        #expect(try rig.face(open, board).value == "24°C")
+        #expect(try rig.face(open, board, 1).value == "24°C")
+        // Neither the value nor the state of the same climate shows through.
+        #expect(try rig.face(locked, board) == DeviceFace(tile: tile))
+        #expect(try rig.face(locked, board, 1).value == "24°C")
+        for index in [0, 1] {
+            let entry = try #require(locked.entries[index])
+            #expect(entry.ha?.target(preset: nil, locked: true, visible: entry.visible) == nil)
+            #expect(entry.ha?.target(preset: nil, locked: false, visible: entry.visible) == "climate.room")
+        }
+    }
+
     @Test func climateFolderValueNeedsThePermittedRoute() throws {
         let rig = try Rig()
         var board = Board(first: [])

@@ -338,4 +338,45 @@ private func climate(_ temperature: Double?, id: String = "climate.a", humidity:
             #expect(rig.home.entity(entity.id) == entity)
         }
     }
+
+    /// Delivers one change and returns whether an open picker searches again.
+    private func refreshesPicker(_ rig: Rig, _ entity: (Date) -> HAEntity) throws -> Bool {
+        let socket = try #require(rig.world.sockets.last), revision = rig.home.catalogRevision
+        rig.world.time += 1
+        let next = entity(rig.date)
+        socket.emit(.changed(1, next.id, next))
+        #expect(rig.home.entity(next.id)?.updated == next.updated)
+        return rig.home.catalogRevision != revision
+    }
+
+    @Test func humidityRefreshesThePickerOnlyWhenItAppearsOrStops() throws {
+        let rig = try Rig { [climate(21, unit: "°C", at: $0)] }
+        let steps: [(humidity: Double?, refreshes: Bool)] = [(nil, false), (40, true), (41, false), (0, false),
+                                                             (nil, true), (nil, false)]
+        for step in steps {
+            let refreshed = try refreshesPicker(rig) { climate(22, humidity: step.humidity, unit: "°C", at: $0) }
+            #expect(refreshed == step.refreshes)
+            let base = KeyDisplay(kind: .humidity, serverID: rig.credentials.id, entityID: "")
+            #expect(rig.home.entities.compactMap { base.reading($0) }.count == (step.humidity == nil ? 0 : 1))
+        }
+    }
+
+    @Test func unitAndDeviceClassRefreshThePicker() throws {
+        func sensor(_ state: String, _ unit: String?, _ deviceClass: String?, _ date: Date) -> HAEntity {
+            HAEntity(id: "sensor.a", name: "Sensor", state: state, updated: date, unit: unit, deviceClass: deviceClass)
+        }
+        let rig = try Rig { [sensor("5", nil, nil, $0), climate(21, unit: "°C", at: $0)] }
+        #expect(try refreshesPicker(rig) { sensor("5", "%", nil, $0) })
+        #expect(try refreshesPicker(rig) { sensor("5", "%", "humidity", $0) })
+        #expect(try !refreshesPicker(rig) { sensor("6", "%", "humidity", $0) })
+        #expect(try refreshesPicker(rig) { climate(21, unit: "K", at: $0) })
+        #expect(try !refreshesPicker(rig) { climate(23, unit: "K", at: $0) })
+    }
+
+    @Test func aFirstTemperatureInTheServersUnitRefreshesThePicker() throws {
+        let rig = try Rig { [climate(21, at: $0), climate(nil, id: "climate.b", at: $0)] }
+        try #require(rig.world.sockets.last).emit(.temperatureUnit(3, "°C"))
+        #expect(try refreshesPicker(rig) { climate(19, id: "climate.b", at: $0) })
+        #expect(try !refreshesPicker(rig) { climate(20, id: "climate.b", at: $0) })
+    }
 }

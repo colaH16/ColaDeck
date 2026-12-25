@@ -126,30 +126,79 @@ final class BoardDisplayTests: XCTestCase {
         XCTAssertEqual(edited.slots(copy), edited.slots(presets))
     }
 
-    func testClimateKindsNeedAnIdleKeyInAFolderOfTheirServer() throws {
+    func testClimateKindsFitEveryKeyWithoutChangingIt() throws {
         var board = Board(first: [])
         let page = board.normalStart
         let plain = try board.createFolder(name: "Plain")
+        let target = try board.createFolder(name: "Target")
         let presets = try board.createFolder(name: "Presets", climate: climate(server))
         let foreign = try board.createFolder(name: "Foreign", climate: climate(UUID()))
         for display in climateDisplays {
-            let name = "\(display.kind)"
-            for id in [page, plain, foreign] { assertRejected(key(display), on: id, of: board, name) }
-            var suppressed = key(display), cancelling = key(display), link = key(display, kind: .folder)
+            var suppressed = key(display), cancelling = key(display, long: .nextPage), link = key(display, kind: .folder)
             suppressed.suppressDefaultLong = true
             cancelling.cancelOverride = false
-            link.child = plain
-            let busy = [
-                key(display, tap: .ha(climate(server))), key(display, tap: .discord(DiscordBinding(.talk))),
-                key(display, long: .nextPage), key(display, kind: .next), key(display, kind: .previous),
-                suppressed, cancelling, link,
+            link.child = target
+            let entries = [
+                key(display), key(display, tap: .ha(climate(server))), key(display, tap: .discord(DiscordBinding(.talk))),
+                key(display, tap: .obs(.record), long: .previousPage), key(display, kind: .next),
+                key(display, kind: .previous), suppressed, cancelling, link,
             ]
-            for entry in busy { assertRejected(entry, on: presets, of: board, name) }
+            for id in [page, plain, presets, foreign] {
+                for entry in entries {
+                    try board.set(entry, at: 9, on: id)
+                    let stored = try XCTUnwrap(board.slots(id)[9])
+                    // The board derives the visibility of a folder key from its folder.
+                    var expected = entry
+                    if entry.kind == .folder { expected.visible = false }
+                    XCTAssertEqual(stored, expected, "\(display.kind)")
+                }
+                try board.set(nil, at: 9, on: id)
+            }
             var back = try XCTUnwrap(board.slots(presets)[0])
             back.display = display
-            XCTAssertThrowsError(try board.set(back, at: 0, on: presets), name)
-            XCTAssertNoThrow(try board.set(key(display), at: 9, on: presets), name)
-            try board.set(nil, at: 9, on: presets)
+            try board.set(back, at: 0, on: presets)
+            XCTAssertEqual(board.slots(presets)[0], back)
+        }
+    }
+
+    func testClimateKindsWithActionsSurviveSavingAndCopying() throws {
+        var board = Board(first: [])
+        let page = board.normalStart
+        let plain = try board.createFolder(name: "Plain")
+        let light = HABinding(serverID: server, entityID: "light.lamp", controlLocked: true)
+        for (index, display) in climateDisplays.enumerated() {
+            let entry = key(display, tap: .ha(light), long: .nextPage)
+            try board.set(entry, at: index, on: page)
+            try board.set(entry, at: index + 1, on: plain)
+        }
+        try store.save(board)
+        XCTAssertEqual(try store.load(), board)
+
+        let copy = try board.duplicateFolder(plain, name: "Copy")
+        XCTAssertEqual(board.slots(copy), board.slots(plain))
+        let moved = board.slots(page)[0]
+        try board.move(from: 0, to: 14, on: page)
+        XCTAssertEqual(board.slots(page)[14], moved)
+    }
+
+    /// Showing a value must not loosen what a key may do.
+    func testDisplayDoesNotRelaxActionRules() throws {
+        var board = Board(first: [])
+        let page = board.normalStart
+        let presets = try board.createFolder(name: "Presets", climate: climate(server))
+        let item = HAPreset(entityID: "scene.cool", title: "Key", visible: true)
+        let preset = KeyAction.preset(ClimatePreset(serverID: server, climateID: "climate.room", item: item))
+        for display in climateDisplays {
+            let name = "\(display.kind)"
+            assertRejected(key(display, tap: preset), on: page, of: board, name)
+            assertRejected(key(display, long: preset), on: presets, of: board, name)
+            assertRejected(key(display, tap: .discord(DiscordBinding(.talk)), long: .nextPage), on: page, of: board, name)
+            assertRejected(key(display, kind: .next, tap: .nextPage), on: page, of: board, name)
+            let sensor = HABinding(serverID: server, entityID: "sensor.temperature", controlLocked: true)
+            XCTAssertThrowsError(try board.set(key(display, tap: .ha(sensor)), at: 9, on: page), name)
+            var hidden = key(display, tap: .ha(HABinding(serverID: server, entityID: "light.lamp", controlLocked: true)))
+            hidden.visible = false
+            XCTAssertThrowsError(try board.set(hidden, at: 9, on: page), name)
         }
     }
 
@@ -157,6 +206,17 @@ final class BoardDisplayTests: XCTestCase {
         let board = Board(first: [])
         for id in ["", "sensor", "sensor.A", "light.lamp", "climate.room", "text.note"] {
             assertRejected(key(KeyDisplay(kind: .sensor, serverID: server, entityID: id)), on: board.normalStart, of: board, id)
+        }
+        let mismatched = [
+            KeyDisplay(kind: .temperature, serverID: server, entityID: "climate.room"),
+            KeyDisplay(kind: .temperature, serverID: server, entityID: "climate.room", attribute: "current_humidity"),
+            KeyDisplay(kind: .humidity, serverID: server, entityID: "binary_sensor.damp"),
+            KeyDisplay(kind: .filterHours, serverID: server, entityID: "sensor.filter", thresholdHours: 5),
+            KeyDisplay(kind: .filterAlert, serverID: server, entityID: "sensor.filter", thresholdHours: 0),
+            KeyDisplay(kind: .filterAlert, serverID: server, entityID: "binary_sensor.filter", thresholdHours: 5),
+        ]
+        for display in mismatched {
+            assertRejected(key(display), on: board.normalStart, of: board, "\(display)")
         }
     }
 
@@ -180,6 +240,7 @@ final class BoardDisplayTests: XCTestCase {
 
     func testCorruptDisplaysFailClosedAndAreKept() throws {
         XCTAssertNoThrow(try StoredBoard(board: storedFile { _ in }))
+        XCTAssertNoThrow(try StoredBoard(board: storedFile { $0["kind"] = "temperature" }))
         let cases: [(name: String, data: Data, code: String)] = [
             ("unknown kind", try storedFile { $0["kind"] = "pressure" }, "damaged"),
             ("missing server", try storedFile { $0["serverID"] = nil }, "damaged"),
@@ -188,7 +249,10 @@ final class BoardDisplayTests: XCTestCase {
             ("fractional limit", try storedFile { $0["thresholdHours"] = 1.5 }, "damaged"),
             ("live value", try storedFile { $0["value"] = "SYNTHETIC" }, "unknownField"),
             ("limit on a sensor", try storedFile { $0["thresholdHours"] = 5 }, "invalidContent"),
-            ("climate kind on a page", try storedFile { $0["kind"] = "temperature" }, "invalidContent"),
+            ("temperature of a signal", try storedFile {
+                $0["kind"] = "temperature"
+                $0["entityID"] = "binary_sensor.power"
+            }, "invalidContent"),
             ("controllable entity", try storedFile { $0["entityID"] = "light.lamp" }, "invalidContent"),
         ]
         for item in cases {

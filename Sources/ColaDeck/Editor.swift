@@ -624,6 +624,7 @@ private struct InspectorView: View {
     @ObservedObject var home: HomeAssistant
     @ObservedObject var model: EditorModel
     @State private var modeSwitch = InputModeSwitch()
+    @State private var tab = InspectorTab.display
 
     var body: some View {
         VStack(spacing: 0) {
@@ -631,7 +632,7 @@ private struct InspectorView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     FolderContext(model: model)
                     if model.preview { PreviewLinks(model: model) }
-                    editingSections.disabled(model.readOnly)
+                    editingSections
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -640,62 +641,81 @@ private struct InspectorView: View {
             InspectorActions(model: model, modeSwitch: $modeSwitch)
         }
         .background(Palette.sidebar)
-        .onChange(of: modeScope) { modeSwitch.reset() }
-        .onChange(of: model.draft.inputMode) { modeSwitch.settle(with: model.draft) }
-    }
-
-    private var modeScope: ModeScope {
-        ModeScope(page: model.page, index: model.selection, kind: model.draft.kind,
-                  isReadout: model.draft.isClimateReadout, profile: model.profile, isProtected: model.isProtected)
-    }
-
-    private var editingSections: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            InspectorSummary(model: model)
-            if model.canAddClimateReadout { ClimateReadoutChooser(model: model) }
-            keyType
-            if model.draft.isClimateReadout {
-                ClimateReadoutEditor(home: home, model: model)
-            } else if model.draft.kind == .regular && !model.preview {
-                KeyActionsEditor(home: home, model: model, modeSwitch: $modeSwitch)
+        .onChange(of: InputState(scope: modeScope, choice: model.draft.inputChoice)) { old, new in
+            if old.scope != new.scope {
+                modeSwitch.reset()
+            } else {
+                modeSwitch.settle(from: old.choice, to: new.choice, isEdited: model.isDirty)
             }
-            titleSection
-            iconSection
-            accentSection
         }
     }
 
-    @ViewBuilder private var keyType: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if model.selectedEntry?.kind == .back {
-                Label("상위 폴더로 이동", systemImage: "arrow.uturn.backward")
-            } else if model.draft.isClimateReadout {
-                Label("에어컨 정보 · 읽기 전용", systemImage: "info.circle")
-            } else {
-                Picker("키 유형", selection: Binding(get: { model.draft.kind }, set: model.chooseKind)) {
-                    Text("일반 키").tag(KeyKind.regular)
-                    Text("폴더").tag(KeyKind.folder)
-                    Text("이전 페이지").tag(KeyKind.previous)
-                    Text("다음 페이지").tag(KeyKind.next)
+    private var modeScope: ModeScope {
+        ModeScope(page: model.page, index: model.selection, profile: model.profile, isProtected: model.isProtected,
+                  slotRevision: model.slotRevision)
+    }
+
+    /// The locked preview shows no input, so it has no tabs either.
+    private var activeTab: InspectorTab { model.preview ? .display : tab }
+
+    private var editingSections: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            InspectorSummary(model: model)
+            lockSection.disabled(model.readOnly)
+            if !model.preview { tabBar }
+            ZStack(alignment: .topLeading) {
+                InspectorPane(isActive: activeTab == .display) {
+                    titleSection
+                    iconSection
+                    accentSection
+                }
+                if !model.preview {
+                    InspectorPane(isActive: activeTab == .input) { inputSection }
                 }
             }
+            .disabled(model.readOnly)
+        }
+    }
+
+    private var tabBar: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Picker("편집 항목", selection: $tab) {
+                Text("표시").tag(InspectorTab.display)
+                Text("입력").tag(InspectorTab.input)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            if tab == .display, modeSwitch.isUnfinished(for: model.draft) {
+                ActionNote(text: "‘입력’에서 고르던 동작이 아직 할당되지 않았습니다.", color: .orange)
+            }
+        }
+    }
+
+    @ViewBuilder private var lockSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
             switch model.draft.kind {
             case .regular:
                 Toggle("잠금 중 표시", isOn: $model.draft.visible)
                     .toggleStyle(.switch)
-                Text("허용하면 이름과 아이콘이 잠금 중에도 보입니다.")
-                    .font(.caption).foregroundStyle(.secondary)
-            case .folder:
-                if !model.preview {
-                    FolderTargetEditor(model: model, longPress: false)
-                        .id(SlotIdentity(page: model.page, index: model.selection, longPress: false))
+                if model.hidesFormerNavigationKey {
+                    ActionNote(text: "일반 키로 바뀌어 잠금 중에는 숨깁니다. 계속 보이려면 켜세요.", color: .orange)
+                } else {
+                    ActionNote(text: "허용하면 이름과 아이콘이 잠금 중에도 보입니다.")
                 }
-                Text("잠금 중 표시하는 일반 키가 안에 있을 때만 보입니다.")
-                    .font(.caption).foregroundStyle(.secondary)
-            default:
-                Text("이동 키는 잠금 중에도 표시됩니다.")
-                    .font(.caption).foregroundStyle(.secondary)
+            case .folder:
+                ActionNote(text: "잠금 중 표시하는 일반 키가 안에 있을 때만 잠금 중에 보입니다.")
+            case .previous, .next, .back:
+                ActionNote(text: "이동 키는 잠금 중에도 표시됩니다.")
             }
+        }
+    }
+
+    @ViewBuilder private var inputSection: some View {
+        if model.draft.kind == .back {
+            Label("상위 폴더로 이동", systemImage: "arrow.uturn.backward")
+            ActionNote(text: "폴더의 뒤로 키는 동작을 바꿀 수 없습니다.")
+        } else {
+            KeyActionsEditor(home: home, model: model, modeSwitch: $modeSwitch)
         }
     }
 
@@ -726,10 +746,8 @@ private struct InspectorView: View {
 
     private var iconSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            if !model.draft.isClimateReadout {
-                DisplaySection(home: home, model: model, actionText: actionText)
-                    .padding(.bottom, 6)
-            }
+            DisplaySection(home: home, model: model, actionText: actionText)
+                .padding(.bottom, 6)
             SectionLabel(text: model.draft.display == nil ? "아이콘" : "대체 아이콘")
             if model.draft.display != nil {
                 ActionNote(text: "값을 숨길 때 이 아이콘을 표시합니다.")
@@ -751,6 +769,7 @@ private struct InspectorView: View {
         case .back: return "상위 폴더로 이동"
         case .regular: break
         }
+        if draft.inputChoice == .readOnly { return "없음 (읽기 전용)" }
         let tap = draft.action.map { model.summary(of: $0) } ?? "없음"
         if draft.isHoldKey { return "누르는 동안 \(tap)" }
         let usesDefault = model.offersDefaultLong && !draft.suppressDefaultLong
@@ -766,6 +785,28 @@ private struct InspectorView: View {
     }
 }
 
+private enum InspectorTab: Hashable { case display, input }
+
+/// Keeps a tab mounted while the other one is shown, so that unfinished input and running checks
+/// survive. A hidden tab takes no space, clicks, keyboard focus or shortcuts.
+private struct InspectorPane<Content: View>: View {
+    let isActive: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(height: isActive ? nil : 0, alignment: .top)
+            // The visible tab keeps some room for focus rings.
+            .clipShape(Rectangle().inset(by: isActive ? -8 : 0))
+            .opacity(isActive ? 1 : 0)
+            .disabled(!isActive)
+            .allowsHitTesting(isActive)
+            .accessibilityHidden(!isActive)
+    }
+}
+
 /// Resets per-key view state when another key is selected.
 private struct SlotIdentity: Hashable {
     let page: UUID
@@ -778,10 +819,16 @@ private struct SlotIdentity: Hashable {
 private struct ModeScope: Hashable {
     let page: UUID
     let index: Int
-    let kind: KeyKind
-    let isReadout: Bool
     let profile: Profile
     let isProtected: Bool
+    /// Another key may take the selected slot without a new selection.
+    let slotRevision: Int
+}
+
+/// Observed as one value, so that selecting another key is never taken for an edit.
+private struct InputState: Equatable {
+    let scope: ModeScope
+    let choice: InputChoice
 }
 
 private struct PreviewLinks: View {
@@ -806,7 +853,7 @@ private struct PreviewLinks: View {
 
 // MARK: - Key actions
 
-private enum ActionService: Hashable {
+enum ActionService: Hashable {
     case unassigned, standard, ha, discord, obs, folder, previousPage, nextPage
     case local(LocalKind)
 }
@@ -858,7 +905,7 @@ enum KeyInputMode: Hashable, Sendable {
 
     var title: String {
         switch self {
-        case .press: return "클릭 · 롱클릭"
+        case .press: return "클릭·롱클릭"
         case .hold: return "누르는 동안"
         }
     }
@@ -874,27 +921,56 @@ extension TileDraft {
 }
 
 /// A mode the user opened before choosing an action for it. The draft stays as it is until then,
-/// so switching never changes what the key does to the microphone.
+/// so switching between modes that run something never changes what the key does to the microphone.
 struct InputModeSwitch: Equatable {
-    private(set) var requested: KeyInputMode?
+    private(set) var requested: InputChoice?
+    /// Services whose target is not chosen yet. The current actions stay until then.
+    private var tapService: ActionService?
+    private var longService: ActionService?
 
-    func mode(for draft: TileDraft) -> KeyInputMode { requested ?? draft.inputMode }
+    func choice(for draft: TileDraft) -> InputChoice { requested ?? draft.inputChoice }
 
-    /// Whether the draft still holds an action of the other mode, and so must not be saved.
+    func mode(for draft: TileDraft) -> KeyInputMode { choice(for: draft) == .hold ? .hold : .press }
+
+    /// Whether the draft still lacks an action of the opened mode, and so must not be saved.
+    /// Clicks may stay empty, but a hold needs its action.
     func isPending(for draft: TileDraft) -> Bool {
-        draft.kind == .regular && mode(for: draft) != draft.inputMode
+        draft.kind != .back && mode(for: draft) != draft.inputMode
     }
 
-    mutating func request(_ mode: KeyInputMode, for draft: TileDraft) {
-        requested = mode == draft.inputMode ? nil : mode
+    /// `draft` is the one before the switch.
+    mutating func request(_ choice: InputChoice, for draft: TileDraft) {
+        reset()
+        if choice != draft.inputChoice { requested = choice }
     }
 
-    /// Ends the request once the draft has an action of the requested mode.
-    mutating func settle(with draft: TileDraft) {
-        if requested == draft.inputMode { requested = nil }
+    /// Ends the request once the draft fits it. Removing the last action by hand keeps the click
+    /// editor open, but reverting or clearing the key does not.
+    mutating func settle(from old: InputChoice, to new: InputChoice, isEdited: Bool) {
+        if requested == new {
+            requested = nil
+        } else if requested == nil, old == .press, new == .readOnly, isEdited {
+            requested = .press
+        }
     }
 
-    mutating func reset() { requested = nil }
+    func service(longPress: Bool) -> ActionService? { longPress ? longService : tapService }
+
+    mutating func open(_ service: ActionService?, longPress: Bool) {
+        if longPress { longService = service } else { tapService = service }
+    }
+
+    /// Whether a service was opened for this gesture, but the draft has no action of it yet.
+    func awaitsTarget(in draft: TileDraft, longPress: Bool) -> Bool {
+        guard mode(for: draft) == .press, let service = service(longPress: longPress) else { return false }
+        return service != .unassigned && service != draft.shownAction(longPress: longPress)?.service
+    }
+
+    func isUnfinished(for draft: TileDraft) -> Bool {
+        isPending(for: draft) || awaitsTarget(in: draft, longPress: false) || awaitsTarget(in: draft, longPress: true)
+    }
+
+    mutating func reset() { self = InputModeSwitch() }
 }
 
 private struct KeyActionsEditor: View {
@@ -902,52 +978,60 @@ private struct KeyActionsEditor: View {
     @ObservedObject var model: EditorModel
     @Binding var modeSwitch: InputModeSwitch
 
+    private var choice: InputChoice { modeSwitch.choice(for: model.draft) }
     private var mode: KeyInputMode { modeSwitch.mode(for: model.draft) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Divider()
-            modePicker
-            slot(longPress: false)
-            if mode == .press {
+            choicePicker
+            switch choice {
+            case .readOnly:
+                EmptyView()
+            case .press:
+                slot(longPress: false)
                 Divider()
                 // The draft may still hold a temporary action, which cannot be paired.
                 slot(longPress: true).disabled(model.draft.isHoldKey)
                 if model.draft.isHoldKey {
                     ActionNote(text: "짧게 누르기 동작이나 ‘없음’을 먼저 고르면 길게 누르기를 할당할 수 있습니다.")
                 }
+            case .hold:
+                slot(longPress: false)
             }
-            Divider()
         }
     }
 
-    private var modePicker: some View {
+    private var choicePicker: some View {
         VStack(alignment: .leading, spacing: 7) {
             SectionLabel(text: "입력 방식")
-            Picker("입력 방식", selection: Binding(get: { mode }, set: { switchMode($0) })) {
-                Text(KeyInputMode.press.title).tag(KeyInputMode.press)
-                Text(KeyInputMode.hold.title).tag(KeyInputMode.hold)
+            Picker("입력 방식", selection: Binding(get: { choice }, set: { choose($0) })) {
+                ForEach(InputChoice.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             if modeSwitch.isPending(for: model.draft) {
                 ActionNote(text: pendingText, color: .orange)
+            } else if model.removesSavedInputs {
+                ActionNote(text: "저장하면 이 키의 기존 입력이 제거됩니다. 표시 내용은 유지되며, 저장 전에는 ‘되돌리기’로 취소할 수 있습니다.",
+                           color: .orange)
+            } else if choice == .readOnly {
+                ActionNote(text: "표시만 하는 키입니다. 눌러도 아무 동작도 하지 않습니다.")
             }
         }
     }
 
     private var pendingText: String {
-        let current = model.draft.action.map { "현재 동작(\(model.summary(of: $0)))은 그대로입니다. " } ?? ""
-        return "\(current)새 동작을 고르거나 ‘\(model.draft.inputMode.title)’으로 돌아가야 저장할 수 있습니다."
+        let current = model.draft.shownAction(longPress: false).map { "현재 동작(\(model.summary(of: $0)))은 그대로입니다. " } ?? ""
+        return "\(current)새 동작을 고르거나 ‘\(model.draft.inputChoice.title)’으로 돌아가야 저장할 수 있습니다."
     }
 
-    private func switchMode(_ mode: KeyInputMode) {
-        guard !model.readOnly else { return }
-        modeSwitch.request(mode, for: model.draft)
+    private func choose(_ choice: InputChoice) {
+        model.chooseInput(choice, with: &modeSwitch)
     }
 
     private func slot(longPress: Bool) -> some View {
-        ActionSlotEditor(home: home, model: model, longPress: longPress, mode: mode, onSwitch: switchMode)
+        ActionSlotEditor(home: home, model: model, modeSwitch: $modeSwitch, longPress: longPress, mode: mode,
+                         onSwitch: { choose(InputChoice($0)) })
             .id(SlotIdentity(page: model.page, index: model.selection, longPress: longPress, mode: mode))
     }
 }
@@ -967,18 +1051,19 @@ private struct ActionNote: View {
 private struct ActionSlotEditor: View {
     let home: HomeAssistant
     @ObservedObject var model: EditorModel
+    @Binding var modeSwitch: InputModeSwitch
     let longPress: Bool
     let mode: KeyInputMode
     let onSwitch: (KeyInputMode) -> Void
-    /// A service whose target is not chosen yet. The current action stays until then.
-    @State private var pending: ActionService?
 
-    private var action: KeyAction? { model.draft.boundAction(longPress: longPress) }
+    private var action: KeyAction? { model.draft.shownAction(longPress: longPress) }
 
     private var service: ActionService {
         if mode == .hold { return .discord }
-        if let pending { return pending }
+        if let pending = modeSwitch.service(longPress: longPress) { return pending }
         if let action { return action.service }
+        // A new folder key has no folder before it is saved.
+        if !longPress && model.draft.kind == .folder { return .folder }
         if longPress {
             return model.offersDefaultLong && !model.draft.suppressDefaultLong ? .standard : .unassigned
         }
@@ -996,14 +1081,11 @@ private struct ActionSlotEditor: View {
             if longPress { LongPressNotes(model: model, showsTiming: !awaitsTarget) }
         }
         .onChange(of: action) { _, new in
-            if new != nil { pending = nil }
+            if new != nil { modeSwitch.open(nil, longPress: longPress) }
         }
     }
 
-    private var awaitsTarget: Bool {
-        guard mode == .press, let pending else { return false }
-        return pending != .unassigned && pending != action?.service
-    }
+    private var awaitsTarget: Bool { modeSwitch.awaitsTarget(in: model.draft, longPress: longPress) }
 
     private var picker: some View {
         Picker("동작", selection: Binding(get: { service }, set: { choose($0) })) {
@@ -1052,30 +1134,8 @@ private struct ActionSlotEditor: View {
 
     private func choose(_ service: ActionService) {
         // A hold key has a single service, so there is nothing else to choose here.
-        guard mode == .press else { return }
-        var draft = model.draft
-        switch service {
-        case .unassigned:
-            // An empty tap in a climate folder shows the preset editor unless the user chose none.
-            pending = longPress ? nil : .unassigned
-            draft.bind(nil, longPress: longPress)
-        case .standard:
-            pending = nil
-            draft.longAction = nil
-            draft.suppressDefaultLong = false
-        case .previousPage:
-            pending = nil
-            draft.bind(.previousPage, longPress: longPress)
-            draft.suggest(title: "이전", symbol: "chevron.left")
-        case .nextPage:
-            pending = nil
-            draft.bind(.nextPage, longPress: longPress)
-            draft.suggest(title: "다음", symbol: "chevron.right")
-        case .ha, .discord, .obs, .folder, .local:
-            pending = service
-            return
-        }
-        model.draft = draft
+        guard mode == .press, service != self.service else { return }
+        model.chooseService(service, longPress: longPress, with: &modeSwitch)
     }
 }
 
@@ -1338,8 +1398,21 @@ private struct InspectorActions: View {
     @State private var confirmingClear = false
 
     private var awaitsAction: Bool { modeSwitch.isPending(for: model.draft) }
+    private var isUnfinished: Bool { modeSwitch.isUnfinished(for: model.draft) }
 
     var body: some View {
+        let block = model.saveBlock(awaitsAction: awaitsAction, awaitsTarget: isUnfinished)
+        return VStack(spacing: 0) {
+            if let block {
+                SaveBlockNote(block: block)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+            }
+            buttons(block)
+        }
+    }
+
+    private func buttons(_ block: SaveBlock?) -> some View {
         HStack(spacing: 8) {
             Button("비우기", role: .destructive) {
                 confirmingClear = true
@@ -1359,7 +1432,7 @@ private struct InspectorActions: View {
                 modeSwitch.reset()
                 model.revertDraft()
             }
-            .disabled(!model.isDirty && !awaitsAction)
+            .disabled(!model.isDirty && !isUnfinished)
             .help("저장하지 않은 변경을 취소합니다.")
 
             Spacer(minLength: 0)
@@ -1370,7 +1443,8 @@ private struct InspectorActions: View {
             .buttonStyle(.borderedProminent)
             .keyboardShortcut("s", modifiers: .command)
             .disabled(!model.canSave || awaitsAction)
-            .help(awaitsAction ? "바꾼 입력 방식에 맞는 동작을 먼저 고르세요." : "변경을 파일에 저장합니다. (⌘S)")
+            .help(block?.text ?? "변경을 파일에 저장합니다. (⌘S)")
+            .accessibilityHint(block?.text ?? "")
         }
         .padding(.horizontal, 16)
         .frame(height: 52)

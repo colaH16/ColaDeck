@@ -1,14 +1,14 @@
 import Foundation
 
 public enum DisplayKind: String, Codable, Hashable, Sendable, CaseIterable {
-    /// Any Home Assistant sensor or binary sensor, on any key.
+    /// Any Home Assistant sensor or binary sensor, shown as it is.
     case sensor
-    /// Read-only keys inside a climate folder.
+    /// Checked for a fitting unit and range. The first two may also come from a climate.
     case temperature, humidity, filterHours, filterAlert
 }
 
 /// A live value shown on a key. Holds only where the value comes from, never the value itself.
-/// `Board` checks which keys allow which kind.
+/// Independent of what the key does, and never a permission to control anything.
 public struct KeyDisplay: Codable, Hashable, Sendable {
     // Permission to show one source while locked must not carry over to another.
     public var kind: DisplayKind { didSet { if kind != oldValue { showLocked = false } } }

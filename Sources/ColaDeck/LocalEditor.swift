@@ -198,15 +198,15 @@ struct LocalPick: Equatable {
         self.longPress = longPress
         page = model.page
         selection = model.selection
-        previous = model.draft.boundAction(longPress: longPress)
+        previous = model.draft.shownAction(longPress: longPress)
     }
 }
 
 extension EditorModel {
     /// Assigns a usable target, unless the key or its action changed during the check.
     func assign(_ pick: LocalPick, state: LocalPath.State) {
-        guard state == .usable, !readOnly, page == pick.page, selection == pick.selection, draft.kind == .regular,
-              pick.previous == draft.boundAction(longPress: pick.longPress),
+        guard state == .usable, !readOnly, page == pick.page, selection == pick.selection, draft.kind != .back,
+              pick.previous == draft.shownAction(longPress: pick.longPress),
               pick.previous != .local(pick.action) else { return }
         var updated = draft
         updated.setLocal(pick.action, longPress: pick.longPress)
@@ -266,7 +266,7 @@ struct LocalActionEditor: View {
     }
 
     private func assign(_ action: LocalAction) {
-        guard !model.readOnly, model.draft.kind == .regular, action != current else { return }
+        guard !model.readOnly, model.draft.kind != .back, action != current else { return }
         var draft = model.draft
         draft.setLocal(action, longPress: longPress)
         model.draft = draft

@@ -33,7 +33,8 @@ struct HAEditor: View {
         let id = UUID(), scope: Scope, target: Target
     }
 
-    private var action: KeyAction? { longPress ? model.draft.longAction : model.draft.action }
+    /// Includes the tap built into folder and page keys, so that they do not look unassigned.
+    private var action: KeyAction? { model.draft.shownAction(longPress: longPress) }
     private var binding: HABinding? {
         if case .ha(let binding)? = action { binding } else { nil }
     }
@@ -210,7 +211,7 @@ struct HAEditor: View {
 
     /// Whether late input for `scope` may still change the slot.
     private func accepts(_ scope: Scope) -> Bool {
-        scope == self.scope && !model.readOnly && model.draft.kind == .regular && !isBlocked
+        scope == self.scope && !model.readOnly && model.draft.kind != .back && !isBlocked
     }
     private func belongs(_ preset: ClimatePreset) -> Bool {
         guard let source else { return false }
@@ -225,6 +226,7 @@ struct HAEditor: View {
         let next = HABinding(serverID: server, entityID: id)
         guard (try? next.validate(visible: false)) != nil else { return false }
         var draft = model.draft
+        draft.becomeRegular()
         if longPress {
             // Title, icon and visibility belong to the whole key, so an existing tap action keeps them.
             if draft.action == nil {
@@ -250,6 +252,7 @@ struct HAEditor: View {
         let old = preset
         if let old, belongs(old), old.item.entityID == id { return true }
         var draft = model.draft
+        draft.becomeRegular()
         let oldID = old.flatMap { $0.serverID == home.serverID ? $0.item.entityID : nil }
         if isAutomatic(draft.title, replacing: oldID) { draft.title = autoName(item) }
         draft.symbol = haSymbol(id)

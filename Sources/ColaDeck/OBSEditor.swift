@@ -101,7 +101,7 @@ struct OBSEditor: View {
 
     private func choose(_ action: OBSAction?) {
         var draft = model.draft
-        guard let action, draft.kind == .regular, action != current else { return }
+        guard let action, draft.kind != .back, action != current else { return }
         if !longPress, let old = draft.obs {
             if draft.title == old.title { draft.title = action.title }
             if draft.symbol == old.symbol { draft.symbol = action.symbol }

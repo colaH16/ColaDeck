@@ -150,6 +150,13 @@ final class EditorModel: ObservableObject {
         var board: Board
     }
 
+    /// The selected draft from before read only emptied it.
+    private struct RemovedInputs {
+        let draft: TileDraft
+        /// False once visibility or display changed, so that no permission returns unasked.
+        var keepsPermissions = true
+    }
+
     private enum ReadResult {
         case loaded(Board)
         case failed(BoardDiagnostic)
@@ -163,6 +170,8 @@ final class EditorModel: ObservableObject {
     @Published private(set) var selection: Int = 0
     @Published private(set) var status: EditorStatus
     @Published private(set) var isProtected: Bool
+    /// Changes when a drop or reload may put another key into the slot that stays selected.
+    @Published private(set) var slotRevision = 0
 
     /// Set when saving needs consent to common timing. Nothing is saved until it is confirmed.
     @Published var timingComparison: String?
@@ -178,6 +187,8 @@ final class EditorModel: ObservableObject {
     @Published private var path: [Step] = []
 
     private var pendingSave: PendingSave?
+    /// Dropped with every commit, revert, selection, navigation and profile change.
+    private var removedInputs: RemovedInputs?
     private let store: BoardStore
     private let load: () throws -> Board
 
@@ -225,9 +236,19 @@ final class EditorModel: ObservableObject {
         get { preview ? storedDraft(at: selection) : drafts[key(selection)] ?? storedDraft(at: selection) }
         set {
             guard !readOnly else { return }
-            let updated = normalized(newValue, replacing: draft)
-            drafts[key(selection)] = updated == storedDraft(at: selection) ? nil : updated
+            let old = draft
+            let updated = normalized(newValue, replacing: old)
+            if updated.inputChoice != .readOnly {
+                removedInputs = nil
+            } else if updated.visible != old.visible || updated.display != old.display {
+                removedInputs?.keepsPermissions = false
+            }
+            storeDraft(updated)
         }
+    }
+
+    private func storeDraft(_ updated: TileDraft) {
+        drafts[key(selection)] = updated == storedDraft(at: selection) ? nil : updated
     }
 
     var preview: Bool { profile == .locked }
@@ -264,6 +285,7 @@ final class EditorModel: ObservableObject {
 
     func select(_ index: Int) {
         guard isSlot(index), index != selection else { return }
+        removedInputs = nil
         selection = index
     }
 
@@ -525,18 +547,47 @@ final class EditorModel: ObservableObject {
         draft = updated
     }
 
+    /// Empties the draft for read only, and remembers its inputs until the next commit or selection.
+    func removeInputs() {
+        guard !readOnly else { return }
+        let old = draft
+        var updated = old
+        updated.removeInputs()
+        guard updated != old else { return }
+        draft = updated
+        if old.inputChoice != .readOnly { removedInputs = RemovedInputs(draft: old) }
+    }
+
+    /// Undoes `removeInputs` when the user returns to the input mode from before.
+    /// Changes made to the title, icon and display since then stay.
+    func restoreInputs(of choice: InputChoice) {
+        guard !readOnly, let removed = removedInputs, removed.draft.inputChoice == choice else { return }
+        let old = removed.draft
+        var restored = draft
+        restored.kind = old.kind
+        restored.child = old.child
+        restored.action = old.action
+        restored.longAction = old.longAction
+        restored.suppressDefaultLong = old.suppressDefaultLong
+        restored.cancelOverride = old.cancelOverride
+        if old.kind != .regular { restored.visible = old.visible }
+        if !removed.keepsPermissions {
+            restored.action = Self.restricted(old.action, replacing: nil, visible: false)
+            restored.longAction = Self.restricted(old.longAction, replacing: nil, visible: false)
+        }
+        restored = normalized(restored, replacing: draft)
+        // Returning to a folder or page key counts as another key, which withdraws the permission.
+        if removed.keepsPermissions { restored.display = old.display }
+        removedInputs = nil
+        storeDraft(restored)
+    }
+
     /// Never lets an edit carry a permission over to another target or to a hidden key.
     private func normalized(_ value: TileDraft, replacing old: TileDraft) -> TileDraft {
         var new = value
         new.action = Self.restricted(value.action, replacing: old.action, visible: value.visible)
         new.longAction = Self.restricted(value.longAction, replacing: old.longAction, visible: value.visible)
         new.display = restrictedDisplay(value, replacing: old)
-        if new.isClimateReadout {
-            // These keys only show a value, so they never keep anything that runs.
-            new.action = nil
-            new.longAction = nil
-            new.suppressDefaultLong = false
-        }
         if var preset = new.preset {
             if new.trimmedTitle.isEmpty, !Self.sameTarget(new.action, old.action) {
                 new.title = preset.item.title
@@ -569,23 +620,10 @@ final class EditorModel: ObservableObject {
     /// It has to be given after the source was chosen.
     private func restrictedDisplay(_ new: TileDraft, replacing old: TileDraft) -> KeyDisplay? {
         guard var display = new.display else { return nil }
-        if display.isClimateReadout, !acceptsReadout(display, in: new, replacing: old) {
-            guard let kept = old.display, !kept.isClimateReadout else { return nil }
-            display = kept
-        }
         let isShown = new.kind != .regular || new.visible
         let isSameSource = new.kind == old.kind && old.display?.hasSameSource(as: display) == true
         display.showLocked = display.showLocked && isShown && isSameSource
         return display
-    }
-
-    /// Climate readouts fit only in a folder of the same server, and never replace another key.
-    private func acceptsReadout(_ display: KeyDisplay, in new: TileDraft, replacing old: TileDraft) -> Bool {
-        guard new.kind == .regular, let source = layout.climateSource(page),
-              source.serverID == display.serverID else { return false }
-        if old.isClimateReadout { return true }
-        guard old.kind == .regular, old.action == nil, old.longAction == nil else { return false }
-        return selectedEntry.map { $0.display?.isClimateReadout == true } ?? true
     }
 
     private static func restricted(_ action: KeyAction?, replacing old: KeyAction?, visible: Bool) -> KeyAction? {
@@ -753,6 +791,7 @@ final class EditorModel: ObservableObject {
 
     func revertDraft() {
         guard !readOnly else { return }
+        removedInputs = nil
         drafts[key(selection)] = nil
     }
 
@@ -811,6 +850,7 @@ final class EditorModel: ObservableObject {
         drafts[from] = drafts[to]
         drafts[to] = moved
         selection = destination
+        slotRevision += 1
         status = EditorStatus(
             kind: .success,
             text: swaps ? "\(source + 1)번 키와 \(destination + 1)번 키를 서로 바꿨습니다."
@@ -925,6 +965,7 @@ final class EditorModel: ObservableObject {
         page = preview ? newLayout.lockedStart : newLayout.normalStart
         drafts = [:]
         isProtected = false
+        slotRevision += 1
         rotateDragNonce()
         status = EditorStatus(kind: .info, text: message)
         // Published last, so observers never see an unblocked stale board.
@@ -957,7 +998,9 @@ final class EditorModel: ObservableObject {
 
     // MARK: Helpers
 
+    /// Whatever ends a drag also ends the chance to bring removed inputs back.
     private func rotateDragNonce() {
+        removedInputs = nil
         dragNonce = UUID().uuidString
     }
 

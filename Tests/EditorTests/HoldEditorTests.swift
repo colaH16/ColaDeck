@@ -30,17 +30,18 @@ struct HoldEditorTests {
     @Test(arguments: [DiscordAction.mute, .talk])
     func switchWaitsForAnActionOrReturn(action: DiscordAction) {
         let current = draft(.discord(DiscordBinding(action)))
-        let other: KeyInputMode = current.inputMode == .press ? .hold : .press
+        let other: InputChoice = current.inputChoice == .press ? .hold : .press
         var modeSwitch = InputModeSwitch()
         #expect(!modeSwitch.isPending(for: current))
 
         modeSwitch.request(other, for: current)
-        #expect(modeSwitch.mode(for: current) == other)
+        #expect(modeSwitch.choice(for: current) == other)
+        #expect(InputChoice(modeSwitch.mode(for: current)) == other)
         #expect(modeSwitch.isPending(for: current))
-        modeSwitch.settle(with: current)
+        modeSwitch.settle(from: current.inputChoice, to: current.inputChoice, isEdited: true)
         #expect(modeSwitch.isPending(for: current))
 
-        modeSwitch.request(current.inputMode, for: current)
+        modeSwitch.request(current.inputChoice, for: current)
         #expect(modeSwitch == InputModeSwitch())
     }
 
@@ -52,8 +53,8 @@ struct HoldEditorTests {
         let accepted = edited.chooseDiscord(.talk, mode: .hold, longPress: false)
         #expect(accepted)
         #expect(!modeSwitch.isPending(for: edited))
-        modeSwitch.settle(with: edited)
-        #expect(modeSwitch.mode(for: saved) == .press)
+        modeSwitch.settle(from: saved.inputChoice, to: edited.inputChoice, isEdited: true)
+        #expect(modeSwitch.choice(for: saved) == .press)
         #expect(!modeSwitch.isPending(for: saved))
     }
 
@@ -63,14 +64,28 @@ struct HoldEditorTests {
         modeSwitch.request(.press, for: current)
         current.bind(nil, longPress: false)
         #expect(!modeSwitch.isPending(for: current))
+        // The click editor stays open for the next choice.
+        modeSwitch.settle(from: .hold, to: current.inputChoice, isEdited: true)
+        #expect(modeSwitch.choice(for: current) == .press)
     }
 
-    @Test func navigationKeysAreNeverPending() {
-        var key = draft(nil)
-        key.kind = .next
+    /// They stay what they are until a hold action is picked, so the hold has to wait like any other.
+    @Test func navigationKeysWaitForAHoldAction() {
+        for kind in [KeyKind.folder, .previous, .next] {
+            var key = draft(nil)
+            key.kind = kind
+            var modeSwitch = InputModeSwitch()
+            #expect(!modeSwitch.isPending(for: key))
+            modeSwitch.request(.hold, for: key)
+            #expect(modeSwitch.isPending(for: key))
+            modeSwitch.request(.press, for: key)
+            #expect(modeSwitch == InputModeSwitch())
+        }
+        var back = draft(nil)
+        back.kind = .back
         var modeSwitch = InputModeSwitch()
-        modeSwitch.request(.hold, for: key)
-        #expect(!modeSwitch.isPending(for: key))
+        modeSwitch.request(.hold, for: back)
+        #expect(!modeSwitch.isPending(for: back))
     }
 
     @Test func incompatibleChoicesLeaveTheDraftAlone() {

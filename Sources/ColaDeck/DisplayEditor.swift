@@ -11,9 +11,6 @@ extension KeyDisplay {
     /// and a draft without a sensor cannot be saved, so it is never stored.
     static let unconnectedServer = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
-    /// The climate kinds make a read-only key that exists only in a climate folder.
-    var isClimateReadout: Bool { kind != .sensor }
-
     /// Whether the source and, for an hours alert, the threshold were chosen.
     var isReadyToSave: Bool {
         guard !entityID.isEmpty else { return false }
@@ -39,6 +36,8 @@ extension KeyDisplay {
         case .sensor, .filterHours, .filterAlert: attributes = [nil]
         }
         for attribute in attributes {
+            // Many climates never report a humidity. Without this, all of them would be offered.
+            if attribute == "current_humidity", entity.currentHumidity == nil { continue }
             var candidate = self
             candidate.entityID = entity.id
             candidate.attribute = attribute
@@ -60,9 +59,18 @@ extension KeyDisplay {
 }
 
 extension DisplayKind {
-    static let climateReadouts: [DisplayKind] = [.temperature, .humidity, .filterHours, .filterAlert]
+    /// The name in the menu of things to show.
+    var menuTitle: String {
+        switch self {
+        case .sensor: return "센서 값"
+        case .temperature: return "실내 온도"
+        case .humidity: return "실내 습도"
+        case .filterHours: return "필터 사용 시간"
+        case .filterAlert: return "필터 교체 알림"
+        }
+    }
 
-    /// Also the automatic title of a new climate readout.
+    /// The title suggested for a blank key.
     var readoutTitle: String {
         switch self {
         case .sensor: return "센서"
@@ -73,6 +81,7 @@ extension DisplayKind {
         }
     }
 
+    /// Shown in the menu, and suggested as the alternative icon of a blank key.
     var readoutSymbol: String {
         switch self {
         case .sensor: return "gauge"
@@ -82,10 +91,6 @@ extension DisplayKind {
         case .filterAlert: return "bell.fill"
         }
     }
-}
-
-extension TileDraft {
-    var isClimateReadout: Bool { display?.isClimateReadout == true }
 }
 
 // MARK: - Edits
@@ -101,40 +106,38 @@ struct DisplayScope: Hashable, Sendable {
 }
 
 extension EditorModel {
-    /// Only an empty slot of a climate folder can become a climate readout.
-    var canAddClimateReadout: Bool {
-        let draft = self.draft
-        return !readOnly && layout.climateSource(page) != nil && selectedEntry == nil && draft.kind == .regular
-            && draft.action == nil && draft.longAction == nil && draft.display == nil
-    }
-
-    /// Starts a readout, or changes the kind of one. Its source has to be chosen again.
-    func chooseClimateReadout(_ kind: DisplayKind) {
-        guard !readOnly, kind != .sensor, let source = layout.climateSource(page),
-              canAddClimateReadout || draft.isClimateReadout, draft.display?.kind != kind else { return }
+    /// Changes what any key shows, and nothing that it does. The saved source comes back with its kind;
+    /// otherwise one has to be chosen. Without `server`, stays with the server of the draft or folder.
+    func chooseClimateReadout(_ kind: DisplayKind, server: UUID? = nil) {
+        guard !readOnly, draft.display?.kind != kind,
+              let server = server ?? draft.display?.serverID ?? layout.climateSource(page)?.serverID else { return }
         var updated = draft
-        if selectedEntry == nil {
-            let previous = updated.display?.kind
-            if updated.trimmedTitle.isEmpty || updated.title == previous?.readoutTitle {
+        if selectedEntry == nil, kind != .sensor {
+            // Replaces a title and icon only while both are still the ones suggested here.
+            if let previous = updated.display?.kind, previous != .sensor,
+               updated.title == previous.readoutTitle, updated.symbol == previous.readoutSymbol {
                 updated.title = kind.readoutTitle
-            }
-            if updated.symbol == TileDraft.blank.symbol || updated.symbol == previous?.readoutSymbol {
                 updated.symbol = kind.readoutSymbol
             }
+            updated.suggest(title: kind.readoutTitle, symbol: kind.readoutSymbol)
         }
-        updated.display = KeyDisplay(kind: kind, serverID: source.serverID, entityID: "")
+        if let saved = selectedEntry?.display, saved.kind == kind {
+            updated.display = saved
+        } else {
+            updated.display = KeyDisplay(kind: kind, serverID: server, entityID: "")
+        }
         draft = updated
     }
 
     func chooseStaticIcon() {
-        guard !readOnly, !draft.isClimateReadout else { return }
+        guard !readOnly else { return }
         draft.display = nil
     }
 
-    /// Returns to the saved sensor, or waits for one to be chosen from `server`.
+    /// Returns to the saved display, or waits for a sensor to be chosen from `server`.
     func chooseSensorDisplay(server: UUID?) {
         guard !readOnly, draft.display == nil else { return }
-        if let saved = selectedEntry?.display, !saved.isClimateReadout {
+        if let saved = selectedEntry?.display {
             draft.display = saved
         } else if let server {
             draft.display = KeyDisplay(kind: .sensor, serverID: server, entityID: "")
@@ -182,10 +185,9 @@ extension EditorModel {
         return draft.display?.hasSameSource(as: next) == true
     }
 
-    /// A readout stays on the server of its climate. Any other key may change to the connected one.
+    /// A new source always comes from the connected server.
     private func displayBase(_ home: HomeAssistant) -> KeyDisplay? {
         guard var display = draft.display, let server = home.serverID else { return nil }
-        guard !display.isClimateReadout || display.serverID == server else { return nil }
         display.serverID = server
         return display
     }
@@ -242,10 +244,9 @@ struct DisplaySection: View {
                     Text("AI 사용량 (준비 중)").selectionDisabled().tag(Information.aiUsage)
                 }
                 .pickerStyle(.menu)
-                DisplaySourceEditor(home: home, model: model)
-                if model.draft.trimmedTitle.isEmpty { DisplayNote(text: "이름을 입력해야 저장할 수 있습니다.") }
+                DisplayItemEditor(home: home, model: model)
             }
-            DisplayNote(text: "키 동작: \(actionText)\n표시 방식을 바꿔도 동작은 그대로입니다.")
+            DisplayNote(text: "입력 · \(actionText)\n표시 방식을 바꿔도 동작은 그대로입니다.")
         }
     }
 
@@ -259,47 +260,31 @@ struct DisplaySection: View {
     }
 }
 
-/// Offers the climate readouts on an empty key of a climate folder.
-struct ClimateReadoutChooser: View {
+// MARK: Home Assistant values
+
+/// What to show, where it comes from and, for an alert, when it is due.
+private struct DisplayItemEditor: View {
+    @ObservedObject var home: HomeAssistant
     @ObservedObject var model: EditorModel
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            DisplayLabel(text: "에어컨 정보 추가")
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                ForEach(DisplayKind.climateReadouts, id: \.self) { kind in
-                    Button { model.chooseClimateReadout(kind) } label: {
-                        Label(kind.readoutTitle, systemImage: kind.readoutSymbol)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-            DisplayNote(text: "값만 보여 주는 읽기 전용 키입니다. 기존 프리셋은 그대로 둡니다.")
-            Divider()
-        }
-    }
-}
-
-struct ClimateReadoutEditor: View {
-    let home: HomeAssistant
-    @ObservedObject var model: EditorModel
-
-    private var kind: DisplayKind { model.draft.display?.kind ?? .temperature }
+    private var kind: DisplayKind { model.draft.display?.kind ?? .sensor }
     private var usesHours: Bool { model.draft.display?.thresholdHours != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Divider()
-            Picker("정보", selection: Binding(get: { kind }, set: { model.chooseClimateReadout($0) })) {
-                ForEach(DisplayKind.climateReadouts, id: \.self) { Text($0.readoutTitle).tag($0) }
+            Picker("표시 항목", selection: Binding(
+                get: { kind }, set: { model.chooseClimateReadout($0, server: home.serverID) }
+            )) {
+                ForEach(DisplayKind.allCases, id: \.self) {
+                    Label($0.menuTitle, systemImage: $0.readoutSymbol).tag($0)
+                }
             }
+            .pickerStyle(.menu)
             if kind == .filterAlert { alertBasis }
             DisplaySourceEditor(home: home, model: model)
             if usesHours {
                 AlertHoursField(model: model).id("\(model.page)/\(model.selection)")
             }
-            DisplayNote(text: "읽기 전용 키입니다. 눌러도 아무 동작도 하지 않습니다.")
-            Divider()
         }
     }
 
@@ -399,17 +384,15 @@ private struct DisplaySourceEditor: View {
     }
 
     @ViewBuilder private func notes(_ display: KeyDisplay) -> some View {
-        let isUnchosen = !display.isClimateReadout && display.entityID.isEmpty
+        let isUnchosen = display.entityID.isEmpty
         if isUnchosen, home.serverID == nil {
             DisplayNote(text: "Home Assistant에 연결되지 않아 센서를 고를 수 없습니다. "
                 + "‘설정 > 연결 설정’에서 연결한 뒤 센서를 골라야 저장할 수 있습니다.", color: .orange)
         } else if !isUnchosen, home.serverID != nil, display.serverID != home.serverID {
-            DisplayNote(text: display.isClimateReadout
-                ? "다른 서버의 에어컨 폴더입니다. 원래 서버에 연결해야 센서를 고를 수 있습니다."
-                : "이전 서버의 센서입니다. 다시 선택하세요.", color: .orange)
+            DisplayNote(text: "이전 서버의 센서입니다. 다시 선택하세요.", color: .orange)
         } else if !home.ready {
             DisplayNote(text: "오프라인: 연결 후 센서를 선택할 수 있습니다.", color: .orange)
-        } else if display.entityID.isEmpty {
+        } else if isUnchosen {
             DisplayNote(text: "센서를 골라야 저장할 수 있습니다.", color: .orange)
         }
     }
@@ -433,7 +416,7 @@ private struct DisplaySourceEditor: View {
         let display = request.scope.display
         return DisplaySourcePicker(
             home: home,
-            title: "\(display.kind.readoutTitle) 선택",
+            title: "\(display.kind.menuTitle) 선택",
             hint: Self.hint(display),
             selectedID: display.serverID == home.serverID ? display.entityID : nil,
             find: { model.displaySources(home, matching: $0) },

@@ -228,63 +228,145 @@ struct DisplayEditorTests {
 
     // MARK: Climate readouts
 
-    @Test func readoutNeedsAnEmptySlotInItsClimateFolder() throws {
-        try usingStore { model, _ in
-            #expect(!model.canAddClimateReadout)
-            model.chooseClimateReadout(.temperature)
+    @Test func climateValuesFitEveryKindOfKey() throws {
+        try usingStore { model, store in
+            model.chooseClimateReadout(.temperature) // Neither a server nor a climate folder is known.
             #expect(!model.isDirty)
 
-            _ = try openClimateFolder(model)
-            #expect(!model.canAddClimateReadout) // Back
-            model.chooseClimateReadout(.temperature)
-            #expect(!model.isDirty)
+            let root = model.page
+            let temperature = KeyDisplay(kind: .temperature, serverID: server, entityID: "sensor.room_temperature")
+            for (index, kind) in [(1, .folder), (2, .previous), (3, .next)] as [(Int, KeyKind)] {
+                model.select(index)
+                model.chooseKind(kind)
+                let title = model.draft.title, symbol = model.draft.symbol
+                model.chooseClimateReadout(.temperature, server: server)
+                model.draft.display?.entityID = "sensor.room_temperature"
+                model.saveDraft()
+                #expect(model.selectedEntry?.kind == kind && model.selectedEntry?.display == temperature)
+                #expect(model.draft.title == title && model.draft.symbol == symbol)
+            }
+
+            let folder = try openClimateFolder(model)
+            model.chooseClimateReadout(.temperature) // Back, on the server of its folder
+            model.draft.display?.entityID = "sensor.room_temperature"
+            model.saveDraft()
+            #expect(model.selectedEntry?.kind == .back && model.selectedEntry?.display == temperature)
 
             model.select(1)
-            model.draft.preset = ClimatePreset(serverID: server, climateID: "climate.a",
-                                               item: HAPreset(entityID: "scene.cool", title: "냉방"))
-            #expect(!model.canAddClimateReadout)
+            let preset = ClimatePreset(serverID: server, climateID: "climate.a",
+                                       item: HAPreset(entityID: "scene.cool", title: "냉방"))
+            model.draft.preset = preset
             model.saveDraft()
-            let before = model.layout
-            let preset = model.draft
-            model.chooseClimateReadout(.humidity)
-            #expect(model.draft == preset)
-            model.draft.display = KeyDisplay(kind: .humidity, serverID: server, entityID: "sensor.room_humidity")
-            #expect(model.draft == preset && !model.isDirty)
+            model.chooseClimateReadout(.temperature)
+            model.draft.display?.entityID = "sensor.room_temperature"
+            model.saveDraft()
+            #expect(model.selectedEntry?.action == .preset(preset) && model.selectedEntry?.display == temperature)
 
-            model.select(2)
-            #expect(model.canAddClimateReadout)
-            model.draft.display = KeyDisplay(kind: .humidity, serverID: UUID(), entityID: "sensor.room_humidity")
-            #expect(model.draft.display == nil)
-            model.chooseClimateReadout(.sensor)
-            #expect(model.draft.display == nil && model.layout == before)
+            let saved = try store.load()
+            #expect(saved == model.layout)
+            #expect(saved.slots(root).compactMap { $0?.display }.count == 3)
+            #expect(saved.slots(folder).compactMap { $0?.display }.count == 2)
         }
     }
 
-    @Test func readoutNeverKeepsAnAction() throws {
+    @Test func changingTheDisplayKeepsEverythingElse() throws {
+        try usingStore { model, store in
+            var draft = TileDraft(title: "조명", symbol: "bolt.fill", colorIndex: 4)
+            draft.visible = true
+            draft.action = .ha(HABinding(serverID: server, entityID: "light.a", controlLocked: true))
+            draft.longAction = .nextPage
+            draft.cancelOverride = false
+            model.draft = draft
+            model.saveDraft()
+            let before = try #require(model.selectedEntry)
+            #expect(TileDraft(entry: before) == draft)
+
+            for kind in DisplayKind.allCases {
+                model.chooseClimateReadout(kind, server: server)
+                #expect(model.draft.display == KeyDisplay(kind: kind, serverID: server, entityID: "") && !model.canSave)
+                var rest = model.draft
+                rest.display = nil
+                #expect(rest == draft, "\(kind)")
+            }
+            model.chooseStaticIcon()
+            #expect(!model.isDirty)
+
+            model.chooseClimateReadout(.humidity, server: server)
+            model.draft.display?.entityID = "sensor.room_humidity"
+            model.saveDraft()
+            var expected = before
+            expected.display = KeyDisplay(kind: .humidity, serverID: server, entityID: "sensor.room_humidity")
+            #expect(try store.load().slots(model.page)[0] == expected)
+
+            model.chooseStaticIcon()
+            model.saveDraft()
+            #expect(try store.load().slots(model.page)[0] == before)
+        }
+    }
+
+    @Test func formerReadoutAcceptsActionsWithoutChangingItsDisplay() throws {
         try usingStore { model, store in
             let folder = try openClimateFolder(model)
             model.select(4)
             model.chooseClimateReadout(.temperature)
             model.draft.display?.entityID = "sensor.room_temperature"
-            model.draft.action = .nextPage
-            model.draft.longAction = .previousPage
-            model.draft.suppressDefaultLong = true
-            #expect(model.draft.action == nil && model.draft.longAction == nil && !model.draft.suppressDefaultLong)
             model.draft.visible = true
             model.setDisplayShownWhileLocked(true)
             model.saveDraft()
+            let display = KeyDisplay(kind: .temperature, serverID: server,
+                                     entityID: "sensor.room_temperature", showLocked: true)
+            let readout = try #require(try store.load().slots(folder)[4])
+            // Nothing is bound because of what the key shows.
+            #expect(readout.kind == .regular && readout.action == nil && readout.longAction == nil)
+            #expect(readout.display == display)
 
-            let saved = try #require(try store.load().slots(folder)[4])
-            #expect(saved.kind == .regular && saved.visible)
-            #expect(saved.action == nil && saved.longAction == nil)
-            #expect(saved.display == KeyDisplay(kind: .temperature, serverID: server,
-                                                entityID: "sensor.room_temperature", showLocked: true))
-            #expect(model.layout.slots(folder).compactMap { $0 }.count == 2) // Only Back and the readout.
+            let light = KeyAction.ha(HABinding(serverID: server, entityID: "light.a"))
+            let actions: [KeyAction] = [light, .discord(DiscordBinding(.talk)), .obs(.record), .nextPage]
+            for action in actions {
+                model.draft.bind(action, longPress: false)
+                #expect(model.draft.action == action && model.draft.display == display)
+            }
+            model.draft.bind(light, longPress: false)
+            model.draft.bind(.previousPage, longPress: true)
+            model.saveDraft()
+            var expected = readout
+            expected.action = light // Showing the value while locked does not permit control.
+            expected.longAction = .previousPage
+            #expect(try store.load().slots(folder)[4] == expected)
 
-            model.draft.action = .nextPage
-            #expect(!model.isDirty)
+            model.draft.bind(nil, longPress: false)
+            model.draft.bind(nil, longPress: true)
+            model.saveDraft()
+            #expect(try store.load().slots(folder)[4] == readout)
+        }
+    }
+
+    @Test func lockPermissionEndsWithTheKindItWasGivenFor() throws {
+        try usingStore { model, _ in
+            model.chooseClimateReadout(.temperature, server: server)
+            model.draft.display?.entityID = "sensor.room_temperature"
+            model.draft.visible = true
+            model.setDisplayShownWhileLocked(true)
+            model.saveDraft()
+            let saved = try #require(model.selectedEntry?.display)
+            #expect(saved.showLocked)
+            var withoutPermission = saved
+            withoutPermission.showLocked = false
+
+            model.chooseClimateReadout(.humidity, server: server)
+            #expect(model.draft.display?.showLocked == false && model.draft.visible)
+            model.chooseClimateReadout(.temperature, server: server)
+            #expect(model.draft.display == withoutPermission) // The saved source, but not its permission.
             model.chooseStaticIcon()
-            #expect(!model.isDirty)
+            model.chooseSensorDisplay(server: server)
+            #expect(model.draft.display == withoutPermission && model.draft.visible)
+            model.revertDraft()
+            #expect(model.draft.display == saved)
+
+            model.activeProfile = .locked
+            model.chooseClimateReadout(.humidity, server: server)
+            model.chooseStaticIcon()
+            #expect(model.draft.display == saved && !model.isDirty)
         }
     }
 
@@ -386,6 +468,40 @@ struct DisplayEditorTests {
             #expect(!model.chooseDisplaySource("sensor.room_humidity", scope: scope, home: fake.home))
             #expect(model.chooseDisplaySource("sensor.filter_hours", scope: scope, home: fake.home))
             #expect(model.draft.display?.thresholdHours == 0 && !model.canSave)
+        }
+    }
+
+    @Test func climatesOfferTheirMeasuredValuesOnAnyPage() throws {
+        func climate(_ id: String, temperature: Double?, humidity: Double?) -> HAEntity {
+            HAEntity(id: id, name: "에어컨", state: "cool", updated: Date(timeIntervalSince1970: 100),
+                     currentTemperature: temperature, currentHumidity: humidity, temperatureUnit: "°C")
+        }
+        let fake = try FakeHome()
+        try fake.connect(catalog + [climate("climate.a", temperature: 24, humidity: 55),
+                                    climate("climate.dry", temperature: 22, humidity: nil)])
+        let home = fake.home, id = fake.credentials.id
+        try usingStore { model, _ in
+            model.chooseSensorDisplay(server: home.serverID)
+            #expect(!sources(model, fake).contains("climate.a"))
+            model.chooseClimateReadout(.temperature, server: home.serverID)
+            #expect(Set(sources(model, fake)) == ["sensor.room_temperature", "climate.a", "climate.dry"])
+            var scope = try #require(model.displayScope(home))
+            #expect(model.chooseDisplaySource("climate.a", scope: scope, home: home))
+            #expect(model.draft.display == KeyDisplay(kind: .temperature, serverID: id, entityID: "climate.a",
+                                                      attribute: "current_temperature"))
+
+            model.chooseClimateReadout(.humidity, server: home.serverID)
+            #expect(model.draft.display?.attribute == nil)
+            #expect(Set(sources(model, fake)) == ["sensor.room_humidity", "climate.a"])
+            // A choice made for the previous kind is dropped.
+            #expect(!model.chooseDisplaySource("climate.a", scope: scope, home: home))
+            scope = try #require(model.displayScope(home))
+            #expect(!model.chooseDisplaySource("climate.dry", scope: scope, home: home))
+            #expect(model.chooseDisplaySource("climate.a", scope: scope, home: home))
+            model.saveDraft()
+            #expect(model.selectedEntry?.display == KeyDisplay(kind: .humidity, serverID: id, entityID: "climate.a",
+                                                               attribute: "current_humidity"))
+            #expect(model.selectedEntry?.action == nil) // Reading a climate does not control it.
         }
     }
 
@@ -513,13 +629,14 @@ struct DisplayEditorTests {
             #expect(model.draft.display == sensor(id, on: second.id))
             #expect(model.selectedEntry?.display?.serverID == first)
 
-            // A readout stays with the server of its climate.
+            // The folder's climate does not limit what its keys show.
             _ = try openClimateFolder(model, server: first)
             model.select(1)
             model.chooseClimateReadout(.temperature)
+            #expect(model.draft.display?.serverID == first)
             scope = try #require(model.displayScope(fake.home))
-            #expect(model.displaySources(fake.home, matching: "").isEmpty)
-            #expect(!model.chooseDisplaySource(id, scope: scope, home: fake.home))
+            #expect(model.chooseDisplaySource(id, scope: scope, home: fake.home))
+            #expect(model.draft.display == KeyDisplay(kind: .temperature, serverID: second.id, entityID: id))
         }
     }
 }

@@ -198,7 +198,11 @@ final class HomeAssistant: ObservableObject {
         if let position = offsets[id], let row = index.rows[id] {
             let old = entities[position]
             entities[position] = row
-            if old.name != row.name { catalogRevision &+= 1 }
+            // Only what decides whether a picker lists the entity, never its plain values.
+            if old.name != row.name || old.unit != row.unit || old.deviceClass != row.deviceClass
+                || old.temperatureUnit != row.temperatureUnit
+                || old.serverTemperatureUnit != row.serverTemperatureUnit
+                || (old.currentHumidity == nil) != (row.currentHumidity == nil) { catalogRevision &+= 1 }
             if old.hasSameContent(as: row) { return }
         } else {
             rebuildCatalog()
