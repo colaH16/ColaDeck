@@ -19,11 +19,13 @@ public struct HAEntity: Equatable, Sendable {
     /// When the state was last written, even if unchanged; nil if the server does not say.
     /// Tells how fresh the state is. `updated` alone decides which of two states is newer.
     public internal(set) var reported: Date?
+    /// Only for the entities named by `HAQuotaRecord.entityID(for:)`; nil if theirs is not valid.
+    public var quota: HAQuotaRecord?
 
     public init(
         id: String, name: String, state: String, modes: [String] = [], updated: Date? = nil, unit: String? = nil,
         deviceClass: String? = nil, currentTemperature: Double? = nil, currentHumidity: Double? = nil,
-        temperatureUnit: String? = nil, reported: Date? = nil
+        temperatureUnit: String? = nil, reported: Date? = nil, quota: HAQuotaRecord? = nil
     ) {
         self.id = id
         self.name = name
@@ -36,6 +38,7 @@ public struct HAEntity: Equatable, Sendable {
         self.currentHumidity = currentHumidity
         self.temperatureUnit = temperatureUnit
         self.reported = reported
+        self.quota = quota
     }
 
     /// Measures a temperature whose unit only the server's settings can tell.
@@ -183,6 +186,12 @@ private struct Row: Decodable {
         // Attributes of the wrong type are dropped, and other domains keep none of these.
         let sensor = !hide && (id.hasPrefix("sensor.") || id.hasPrefix("binary_sensor.")) ? attributes : nil
         let climate = !hide && id.hasPrefix("climate.") ? attributes : nil
+        // An invalid record is dropped as a whole; the entity and its siblings stay.
+        var quota: HAQuotaRecord?
+        if !hide, let target = HAQuotaRecord.target(of: id),
+           let record = try? row.decode(HAQuotaAttributes.self, forKey: .attributes) {
+            quota = HAQuotaRecord(record, target: target, state: state)
+        }
         entity = HAEntity(id: id, name: isBlank ? id : friendly, state: hide ? "••••" : state,
                           modes: hide ? [] : modes.compactMap { $0?.value },
                           updated: updated.flatMap(parseTimestamp), unit: hide ? nil : unit,
@@ -190,7 +199,7 @@ private struct Row: Decodable {
                           currentTemperature: try? climate?.decode(Double.self, forKey: .currentTemperature),
                           currentHumidity: try? climate?.decode(Double.self, forKey: .currentHumidity),
                           temperatureUnit: try? climate?.decode(String.self, forKey: .temperatureUnit),
-                          reported: reported.flatMap(parseTimestamp))
+                          reported: reported.flatMap(parseTimestamp), quota: quota)
     }
 }
 
@@ -208,7 +217,7 @@ func isEntityID(_ id: String) -> Bool {
 }
 
 /// Formatter-free ISO 8601 parsing. A timezone is required; fractions are optional.
-private func parseTimestamp(_ text: String) -> Date? {
+func parseTimestamp(_ text: String) -> Date? {
     let b = Array(text.utf8)
     func number(_ start: Int, _ length: Int) -> Int? {
         guard start + length <= b.count else { return nil }

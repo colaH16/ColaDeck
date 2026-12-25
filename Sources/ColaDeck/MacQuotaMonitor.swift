@@ -98,15 +98,28 @@ final class MacQuotaMonitor: ObservableObject {
         if accounts.count == 1 { return presentation(of: accounts[0], at: now) }
         let shown = accounts.filter { permits($0) }
         let loading = shown.contains { records[$0]?.load != nil }
-        let details = shown.map { presentation(of: $0, at: now).detail }
-        return QuotaPresentation(
+        return Self.overview(details: shown.map { presentation(of: $0, at: now).detail }, loading: loading)
+    }
+
+    /// All accounts together, with one detail text for each account that may be shown.
+    static func overview(details: [String], loading: Bool) -> QuotaPresentation {
+        QuotaPresentation(
             account: "전체",
-            primary: "\(shown.count)개 계정",
+            primary: "\(details.count)개 계정",
             countdown: loading ? "갱신 중" : "새로고침",
             secondary: nil,
             note: nil,
             detail: details.isEmpty ? "표시할 수 있는 계정 없음" : details.joined(separator: "\n\n")
         )
+    }
+
+    /// The last known state of one account. Empty for `.all` and for accounts the session may not show.
+    func reading(_ target: QuotaTarget) -> QuotaReading {
+        let accounts = target.readerAccounts
+        guard accounts.count == 1, permits(accounts[0]), let record = records[accounts[0]] else {
+            return QuotaReading()
+        }
+        return QuotaReading(sample: record.sample, error: record.error, loading: record.load != nil)
     }
 
     /// Waits for the latest read of an account to end, even if its result no longer counts.

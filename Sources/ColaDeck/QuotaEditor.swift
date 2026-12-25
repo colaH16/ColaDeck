@@ -22,13 +22,10 @@ extension QuotaTarget {
     /// The title suggested for a blank key.
     var suggestedTitle: String { self == .all ? "AI 사용량" : editorTitle }
 
-    /// Where a refresh gets its values.
+    /// Where a refresh gets its values. The source itself is chosen per account, not per key.
     var sourceHelp: String {
-        switch self {
-        case .claudeMax, .claudePro: "Claude Code가 저장한 값을 다시 읽기만 합니다. 새 사용량을 조회하지는 않습니다."
-        case .codex: "Codex CLI로 온라인 조회합니다. 모델은 호출하지 않습니다."
-        case .all: "Claude는 Claude Code가 저장한 값을 다시 읽고, Codex만 CLI로 온라인 조회합니다. 모델은 호출하지 않습니다."
-        }
+        let source = self == .all ? "계정마다 선택한 출처" : "이 계정에 선택한 출처"
+        return "\(source)에서 확인합니다. 모델은 호출하지 않습니다. 출처는 ‘설정 > AI 사용량 설정’에서 바꿉니다."
     }
 }
 
@@ -121,9 +118,9 @@ struct QuotaEditor: View {
     }
 }
 
-/// The last known usage of one account. Only reads the monitor, and never starts a fetch.
+/// The last known usage of one account. Only reads the coordinator, and never starts a fetch.
 struct QuotaReadout: View {
-    @ObservedObject var monitor: MacQuotaMonitor
+    @ObservedObject var monitor: QuotaCoordinator
     let target: QuotaTarget
     /// In the locked preview, for a key that may not show its value.
     let isHidden: Bool

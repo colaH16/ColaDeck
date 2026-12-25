@@ -54,6 +54,15 @@ final class HomeAssistant: ObservableObject {
     private var unitRequest: Int?
     private var pending: [String: Pending] = [:]
     private var cooldown: [String: TimeInterval] = [:]
+    /// Called after a quota record, the server or its readiness changed. Repeated reports are not changes.
+    var onQuotaChange: (() -> Void)?
+    /// An account read this recently is not read again. Until then, the events keep it current.
+    static let quotaCooldown: TimeInterval = 2
+    private var quota = HAQuotaMirror()
+    private var quotaRead: HAQuotaRead?
+    /// When the last explicit read of each quota sensor was answered.
+    private var quotaAnswered: [String: TimeInterval] = [:]
+    private var announcedQuota = HAQuotaState()
     @Published private(set) var vaultBusy = false
 
     init(makeSocket: @escaping (URL) -> any HASocket = { LiveSocket(endpoint: $0) },
@@ -101,6 +110,7 @@ final class HomeAssistant: ObservableObject {
         }
         // The generation changed, so a press held since the retry wait must lose its feedback now.
         onDisplayChange?()
+        announceQuota()
     }
 
     private func invalidate() {
@@ -112,6 +122,9 @@ final class HomeAssistant: ObservableObject {
         unitRequest = nil
         pending.removeAll()
         cooldown.removeAll()
+        quota = HAQuotaMirror()
+        quotaRead = nil
+        quotaAnswered.removeAll()
         nextID = 0
         index = HAIndex()
         ready = false
@@ -120,6 +133,7 @@ final class HomeAssistant: ObservableObject {
         offsets.removeAll()
         entities = []
         onDisplayChange?()
+        announceQuota()
     }
 
     func disconnect() {
@@ -170,6 +184,7 @@ final class HomeAssistant: ObservableObject {
         let id = allocate()
         ping = nil
         refresh = nil
+        quotaRead = nil // This newer read covers it.
         index.beginSnapshot()
         ready = false
         status = "상태 확인 중"
@@ -177,6 +192,64 @@ final class HomeAssistant: ObservableObject {
         deadline = now() + 12
         onDisplayChange?()
         send(["id": id, "type": "get_states"])
+        announceQuota()
+    }
+
+    // MARK: - Quota
+
+    /// The latest record of an account. Nil if the server is not ready or does not offer one, and for `.all`.
+    func quotaRecord(for target: QuotaTarget) -> HAQuotaRecord? {
+        ready && serverID != nil ? quota.records[target] : nil
+    }
+
+    /// Reads the stored records again, next to events and device requests and without disturbing either.
+    /// Never makes the server measure. The caller checks which accounts the session permits.
+    /// Returns whether the accounts are being read or were read just now.
+    @discardableResult
+    func requestQuota(_ targets: Set<QuotaTarget>) -> Bool {
+        let sensors = HAQuotaMirror.sensors(for: targets)
+        guard !sensors.isEmpty, ready, phase == .online, socket != nil, console() != .unknown else { return false }
+        let t = now()
+        let due = sensors.filter { id in quotaAnswered[id].map { t >= $0 + Self.quotaCooldown } ?? true }
+        guard !due.isEmpty else { return true }
+        if quotaRead != nil {
+            quotaRead?.sensors.formUnion(due)
+            return true
+        }
+        let id = allocate()
+        let expires = t + Self.refreshTimeout
+        quotaRead = HAQuotaRead(request: id, sensors: due, expires: expires)
+        // A long answer would hold back a pong, so the next ping waits for it.
+        if ping == nil && refresh == nil { deadline = max(deadline, expires) }
+        send(["id": id, "type": "get_states"])
+        return ready
+    }
+
+    /// `rows` is nil if the server refused. Rows that are missing are left to the events, like removals.
+    private func finishQuotaRead(_ rows: [HAEntity]?) {
+        guard let read = quotaRead else { return }
+        quotaRead = nil
+        if ping == nil && refresh == nil { deadline = now() + 15 }
+        guard let rows else { return }
+        for id in read.sensors { quotaAnswered[id] = now() }
+        // The index turns down rows that are older than an event or that were removed meanwhile.
+        for row in rows where read.sensors.contains(row.id) && index.update(row.id, entity: row) {
+            updateCatalog(row.id)
+            observeQuota(row.id)
+        }
+        announceQuota()
+    }
+
+    private func observeQuota(_ id: String) {
+        guard let target = HAQuotaMirror.target(of: id) else { return }
+        quota.observe(target, index.rows[id])
+    }
+
+    private func announceQuota() {
+        let state = HAQuotaState(serverID: serverID, ready: ready, records: ready ? quota.records : [:])
+        guard state != announcedQuota else { return }
+        announcedQuota = state
+        onQuotaChange?()
     }
 
     /// Asks for the unit in the server's settings. Without an answer, the temperature stays unavailable.
@@ -240,6 +313,7 @@ final class HomeAssistant: ObservableObject {
             sync()
         case .snapshot(let id, let rows) where phase == .snapshot(id):
             index.finishSnapshot(rows)
+            for id in HAQuotaMirror.sensors.values { observeQuota(id) }
             pending = pending.filter { key, value in
                 guard let row = index.rows[key] else { return false }
                 return !value.action.confirmed(by: row)
@@ -252,9 +326,14 @@ final class HomeAssistant: ObservableObject {
             if index.rows.values.contains(where: \.lacksTemperatureUnit) { requestUnit() }
             rebuildCatalog()
             onDisplayChange?()
+            announceQuota()
+        case .snapshot(let id, let rows) where quotaRead?.request == id:
+            finishQuotaRead(rows)
+        case .result(let id, _) where quotaRead?.request == id:
+            finishQuotaRead(nil)
         case .snapshot(let id, let rows) where refresh == id:
             refresh = nil
-            deadline = now() + 15
+            deadline = max(now() + 15, quotaRead?.expires ?? 0)
             // A row with a request in progress is left to the event that confirms it.
             let refreshed = index.refreshDates(rows.filter { pending[$0.id] == nil })
             for id in refreshed {
@@ -264,7 +343,7 @@ final class HomeAssistant: ObservableObject {
         case .result(let id, _) where refresh == id:
             // Refused. The values expire on their own if no later read succeeds.
             refresh = nil
-            deadline = now() + 15
+            deadline = max(now() + 15, quotaRead?.expires ?? 0)
         case .temperatureUnit(let id, let unit) where unitRequest == id:
             // While the states are being read again, the snapshot publishes the change.
             guard index.setTemperatureUnit(unit), ready else { return }
@@ -281,6 +360,8 @@ final class HomeAssistant: ObservableObject {
             }
             if entity?.lacksTemperatureUnit == true { requestUnit() }
             updateCatalog(id)
+            observeQuota(id)
+            announceQuota()
         case .result(let id, let success) where pending.values.contains(where: { $0.request == id }):
             guard let pair = pending.first(where: { $0.value.request == id }) else { return }
             if !success {
@@ -294,7 +375,7 @@ final class HomeAssistant: ObservableObject {
             }
         case .pong(let id) where ping == id:
             ping = nil
-            deadline = now() + 15
+            deadline = max(now() + 15, quotaRead?.expires ?? 0)
         case .result(let id, _) where phase == .snapshot(id):
             disconnect()
             status = "상태 조회 실패"
@@ -304,6 +385,7 @@ final class HomeAssistant: ObservableObject {
 
     func tick() {
         let t = now()
+        if let read = quotaRead, t >= read.expires { quotaRead = nil }
         if ready && pending.values.contains(where: { t - $0.started >= 8 }) {
             pending = pending.filter { t - $0.value.started < 8 }
             notice = "응답 시간 초과 · 상태 재확인"

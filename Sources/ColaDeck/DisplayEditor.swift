@@ -347,7 +347,7 @@ private struct DisplayLabel: View {
 struct DisplaySection: View {
     @ObservedObject var home: HomeAssistant
     /// Observed only by the readout of an AI usage display.
-    let quota: MacQuotaMonitor
+    let quota: QuotaCoordinator
     @ObservedObject var model: EditorModel
     /// What the key does, which this section never changes.
     let actionText: String
@@ -403,7 +403,7 @@ struct DisplaySection: View {
 /// Which state to show, with its status line or usage and lock permission. Never changes what the key does.
 private struct ServiceDisplayEditor: View {
     @ObservedObject var model: EditorModel
-    let quota: MacQuotaMonitor
+    let quota: QuotaCoordinator
     let information: DisplayInformation
 
     /// Older keys show the state of their action without a choice.

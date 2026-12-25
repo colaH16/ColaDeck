@@ -37,7 +37,8 @@ struct MacQuotaWindow: Equatable, Sendable {
 
 struct MacQuotaSample: Equatable, Sendable {
     let account: MacQuotaAccount
-    /// Opaque digest for telling accounts apart. Never shown or persisted.
+    /// Opaque digest for telling accounts apart. Stays local and is never shown or persisted itself.
+    /// Only separately hashed pairing proofs are persisted, once the user confirms a pairing.
     let identity: String
     /// When the usage was originally fetched, not when the cache was read.
     let measuredAt: Date
@@ -243,21 +244,21 @@ private enum BaseWindow: Int {
 }
 
 private struct LegacyWindow: Decodable {
-    let reading: QuotaReading?
+    let reading: ClaudeCacheReading?
 
     init(from decoder: Decoder) throws {
-        let box = try decoder.container(keyedBy: QuotaReading.Key.self)
-        reading = try QuotaReading(box, rounded: .utilization, precise: .utilizationPrecise)
+        let box = try decoder.container(keyedBy: ClaudeCacheReading.Key.self)
+        reading = try ClaudeCacheReading(box, rounded: .utilization, precise: .utilizationPrecise)
     }
 }
 
 /// Model-specific and unknown entries are kept empty without validating them.
 private struct LimitEntry: Decodable {
     let base: BaseWindow?
-    let reading: QuotaReading?
+    let reading: ClaudeCacheReading?
 
     init(from decoder: Decoder) throws {
-        guard let box = try? decoder.container(keyedBy: QuotaReading.Key.self),
+        guard let box = try? decoder.container(keyedBy: ClaudeCacheReading.Key.self),
               let kind = try? box.decode(String.self, forKey: .kind),
               let match = BaseWindow(kind: kind),
               try !box.contains(.scope) || box.decodeNil(forKey: .scope)
@@ -270,11 +271,11 @@ private struct LimitEntry: Decodable {
             throw MacQuotaError.invalidData
         }
         base = match
-        reading = try QuotaReading(box, rounded: .percent, precise: .percentPrecise)
+        reading = try ClaudeCacheReading(box, rounded: .percent, precise: .percentPrecise)
     }
 }
 
-private struct QuotaReading {
+private struct ClaudeCacheReading {
     enum Key: String, CodingKey {
         case kind, group, scope, percent, utilization
         case percentPrecise = "percent_precise"

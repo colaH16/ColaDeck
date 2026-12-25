@@ -290,7 +290,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
     let home = HomeAssistant()
     let discord = DiscordClient()
     let obs = OBSClient()
-    let quota = MacQuotaMonitor()
+    private(set) lazy var quota = QuotaCoordinator(home: home)
     private let quotaFollower = QuotaFollower()
     private var quotaBoard: AnyCancellable?
     private let launcher = ServiceLauncher()
@@ -767,7 +767,7 @@ final class DeckController: NSObject, NSApplicationDelegate, ObservableObject {
             case .ignored: break
             }
         case .quota:
-            // Also moves the monitor to a session that changed since the key-down.
+            // Also moves the coordinator to a session that changed since the key-down.
             guard let console = quotaFollower.check()?.session else { return }
             // Never tells why, since the reason would reveal something about the accounts.
             let refusal = "지금은 사용량을 새로 확인할 수 없습니다."

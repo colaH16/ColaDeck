@@ -1,3 +1,4 @@
+import DeckCore
 import Foundation
 
 /// Usage text for a 72px key, plus a full description for the editor and accessibility.
@@ -11,6 +12,8 @@ struct QuotaPresentation: Hashable, Sendable {
     let detail: String
 
     static let staleAfter: TimeInterval = 10 * 60
+    /// Home Assistant measures about every 10 minutes, so its values may be a little older.
+    static let homeAssistantStaleAfter: TimeInterval = 15 * 60
     static let secondaryColumns = 10
     static let noteColumns = 14
 
@@ -18,20 +21,49 @@ struct QuotaPresentation: Hashable, Sendable {
         account: MacQuotaAccount, sample: MacQuotaSample?, error: MacQuotaError?,
         loading: Bool, now: Date, note: String? = nil
     ) -> Self {
-        let message = note.flatMap(cleaned)
+        make(account: account, origin: .local(account), sample: sample, error: error,
+             loading: loading, now: now, message: note.flatMap(cleaned))
+    }
+
+    /// `source` is where `reading` came from. Without a definite one, no usage is shown at all, and a
+    /// `message` then means that the user has to act. `.all` is not one account and never shows usage.
+    static func make(
+        target: QuotaTarget, reading: QuotaReading, source: QuotaSource?, message: String?, now: Date
+    ) -> Self {
+        guard let account = MacQuotaAccount(rawValue: target.rawValue) else {
+            return Self(account: "전체", primary: "--", countdown: "계정별 확인", secondary: nil, note: nil,
+                        detail: "모든 계정 사용량\n계정별로 확인하세요.")
+        }
+        let origin: Origin
+        switch source {
+        case .mac: origin = .mac(account)
+        case .ha: origin = .homeAssistant
+        case .automatic, nil:
+            return empty(account: account, origin: .undecided, error: reading.error,
+                         loading: reading.loading, message: message.flatMap(cleaned), needsAction: true)
+        }
+        return make(account: account, origin: origin, sample: reading.sample, error: reading.error,
+                    loading: reading.loading, now: now, message: message.flatMap(cleaned))
+    }
+
+    /// `message` must already be cleaned.
+    private static func make(
+        account: MacQuotaAccount, origin: Origin, sample: MacQuotaSample?, error: MacQuotaError?,
+        loading: Bool, now: Date, message: String?
+    ) -> Self {
         guard let sample = usable(sample, for: account, error: error) else {
-            return empty(account: account, error: error, loading: loading, message: message)
+            return empty(account: account, origin: origin, error: error, loading: loading, message: message)
         }
         let windows = sample.windows.sorted { $0.minutes < $1.minutes }
         let elapsed = now.timeIntervalSince(sample.measuredAt)
         let age = ageText(elapsed)
-        let isStale = !(-clockTolerance..<staleAfter).contains(elapsed)
+        let isStale = !(-clockTolerance..<origin.staleAfter).contains(elapsed)
 
-        var lines = ["\(fullName(account)) 사용량", "출처: \(source(account))"]
+        var lines = ["\(fullName(account)) 사용량", "출처: \(origin.label)"]
         lines += windows.map { describe($0, measuredAt: sample.measuredAt, now: now) }
         lines.append("측정: \(clock(sample.measuredAt)) (\(age))")
         if isStale { lines.append("오래된 값: 현재 사용량과 다를 수 있음") }
-        lines += statusLines(account: account, error: error, loading: loading, message: message)
+        lines += statusLines(origin: origin, error: error, loading: loading, message: message)
 
         return Self(
             account: shortName(account),
@@ -57,12 +89,16 @@ struct QuotaPresentation: Hashable, Sendable {
         return sample
     }
 
+    /// With `needsAction`, a message is about something only the user can resolve, and comes first.
     private static func empty(
-        account: MacQuotaAccount, error: MacQuotaError?, loading: Bool, message: String?
+        account: MacQuotaAccount, origin: Origin, error: MacQuotaError?, loading: Bool, message: String?,
+        needsAction: Bool = false
     ) -> Self {
-        let status = error.map { errorTitle($0, account: account) } ?? (loading ? "불러오는 중" : "측정값 없음")
-        let lines = ["\(fullName(account)) 사용량", "출처: \(source(account))", "측정값 없음"]
-            + statusLines(account: account, error: error, loading: loading, message: message)
+        let isBlocked = needsAction && message != nil
+        let status = isBlocked ? "확인 필요"
+            : error.map { errorTitle($0, origin: origin) } ?? (loading ? "불러오는 중" : "측정값 없음")
+        let lines = ["\(fullName(account)) 사용량", "출처: \(origin.label)", isBlocked ? "사용량 표시 안 함" : "측정값 없음"]
+            + statusLines(origin: origin, error: error, loading: loading, message: message)
         return Self(
             account: shortName(account),
             primary: "--",
@@ -128,10 +164,10 @@ struct QuotaPresentation: Hashable, Sendable {
     }
 
     private static func statusLines(
-        account: MacQuotaAccount, error: MacQuotaError?, loading: Bool, message: String?
+        origin: Origin, error: MacQuotaError?, loading: Bool, message: String?
     ) -> [String] {
         var lines: [String] = []
-        if let error { lines.append("최근 확인 실패: \(errorTitle(error, account: account))") }
+        if let error { lines.append("최근 확인 실패: \(errorTitle(error, origin: origin))") }
         if loading { lines.append("상태: 사용량 확인 중") }
         if let message { lines.append("안내: \(message)") }
         return lines
@@ -166,13 +202,38 @@ struct QuotaPresentation: Hashable, Sendable {
         account == .codex ? "Codex" : "Claude \(shortName(account))"
     }
 
-    private static func source(_ account: MacQuotaAccount) -> String {
-        account == .codex ? "Codex CLI 조회" : "Claude Code가 저장한 값"
+    /// Everything that depends on where a value was measured.
+    private struct Origin {
+        let label: String
+        let staleAfter: TimeInterval
+        /// The title of `.notInstalled`.
+        let missing: String
+
+        /// For callers that know only this Mac, where naming it adds nothing.
+        static func local(_ account: MacQuotaAccount) -> Self {
+            account == .codex
+                ? Self(label: "Codex CLI 조회", staleAfter: QuotaPresentation.staleAfter, missing: "설치 필요")
+                : Self(label: "Claude Code가 저장한 값", staleAfter: QuotaPresentation.staleAfter, missing: "프로필 없음")
+        }
+
+        static func mac(_ account: MacQuotaAccount) -> Self {
+            let base = Self.local(account)
+            return Self(label: "Mac (\(base.label))", staleAfter: base.staleAfter, missing: base.missing)
+        }
+
+        static let homeAssistant = Self(
+            label: "Home Assistant (저장된 측정값)",
+            staleAfter: QuotaPresentation.homeAssistantStaleAfter, missing: "센서 없음"
+        )
+
+        static let undecided = Self(
+            label: "정해지지 않음", staleAfter: QuotaPresentation.staleAfter, missing: "정보 없음"
+        )
     }
 
-    private static func errorTitle(_ error: MacQuotaError, account: MacQuotaAccount) -> String {
+    private static func errorTitle(_ error: MacQuotaError, origin: Origin) -> String {
         switch error {
-        case .notInstalled: account == .codex ? "설치 필요" : "프로필 없음"
+        case .notInstalled: origin.missing
         case .signedOut: "로그인 필요"
         case .wrongAccount: "계정 불일치"
         case .invalidData: "형식 오류"

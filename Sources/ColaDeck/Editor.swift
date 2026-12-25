@@ -181,7 +181,7 @@ private struct TimingComparisonSheet: View {
 // MARK: - Header
 
 private enum SettingsSheet: String, Identifiable {
-    case general, deck, startup, connections
+    case general, deck, startup, connections, quota
     var id: Self { self }
 }
 
@@ -226,6 +226,7 @@ private struct EditorHeader: View {
             case .deck: deckSettings
             case .startup: StartupSettings()
             case .connections: ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs)
+            case .quota: QuotaSettings(quota: device.quota, home: device.home)
             }
         }
     }
@@ -244,11 +245,12 @@ private struct EditorHeader: View {
             Divider()
             Button("시작 설정…") { settings = .startup }
             Button("연결 설정…") { settings = .connections }
+            Button("AI 사용량 설정…") { settings = .quota }
         } label: {
             Label("설정", systemImage: "gearshape")
         }
         .fixedSize()
-        .help("롱클릭 타이밍, 기기 화면, 자동 시작과 Home Assistant·Discord·OBS 연결을 설정합니다. 일반 설정과 Stream Deck 설정은 ‘배치 편집’에서만 열 수 있습니다.")
+        .help("롱클릭 타이밍, 기기 화면, 자동 시작, Home Assistant·Discord·OBS 연결과 AI 사용량 출처를 설정합니다. 일반 설정과 Stream Deck 설정은 ‘배치 편집’에서만 열 수 있습니다.")
     }
 
     private var deckSettings: some View {
@@ -451,7 +453,7 @@ private struct PreviewSources {
     let home: HomeAssistant
     let discord: DiscordClient
     let obs: OBSClient
-    let quota: MacQuotaMonitor
+    let quota: QuotaCoordinator
 }
 
 /// Everything drawn on a key in the editor, by the same rules as on the device.
@@ -551,7 +553,7 @@ private struct LiveKey<Content: View>: View {
 private struct ObservedFace<Content: View>: View {
     @ObservedObject var discord: DiscordClient
     @ObservedObject var obs: OBSClient
-    @ObservedObject var quota: MacQuotaMonitor
+    @ObservedObject var quota: QuotaCoordinator
     let entry: Entry
     let locked: Bool
     @ViewBuilder let content: ((tile: Tile, state: String?), QuotaPresentation?) -> Content
