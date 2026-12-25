@@ -7,6 +7,7 @@ import DeckCore
 struct HAKeysTests {
     private let folder = UUID()
     private let climate = HABinding(serverID: UUID(), entityID: "climate.room")
+    private let prior = LongPressSettings(recognition: 70, cancellation: 200)
 
     /// Tap and long actions of keys that follow the common timing in the same way.
     private var pairs: [(KeyAction, KeyAction)] {
@@ -45,6 +46,7 @@ struct HAKeysTests {
         let immediate = PressTiming(long: 0.27, cancel: .infinity, actsWhileHeld: true)
         let limited = PressTiming(long: 0.27, cancel: 0.5)
         #expect(PressTiming.configured(LongPressSettings()) == .common)
+        #expect(PressTiming.common == PressTiming(long: 0.30, cancel: 1.00))
         #expect(PressTiming.configured(on) == limited && PressTiming.configured(off) == immediate)
         #expect(PressTiming.configured(on, override: false) == immediate)
         #expect(PressTiming.configured(off, override: true) == limited)
@@ -56,9 +58,13 @@ struct HAKeysTests {
         #expect(PressTiming.custom(key, common: false, settings: off) == .legacyClimate)
         #expect(PressTiming.integratedOBS(key, common: false, settings: off) == .legacyOBS)
         #expect(PressTiming.custom(key, common: true, settings: off) == limited)
+        // Other long actions keep 0.70 and 2.00 seconds until the board switches.
+        let other = entry(.nextPage, long: .previousPage)
+        #expect(PressTiming.custom(other, common: false) == PressTiming(long: 0.70, cancel: 2.00))
+        #expect(PressTiming.custom(other, common: true) == .common)
     }
 
-    @Test(arguments: [(20, 50), (27, 50), (49, 50), (70, 200), (150, 300)])
+    @Test(arguments: [(10, 50), (20, 50), (27, 50), (30, 100), (49, 50), (70, 200), (150, 300)])
     func configuredBoundaries(_ recognition: Int, _ cancellation: Int) {
         let settings = LongPressSettings(recognition: recognition, cancellation: cancellation)
         let long = 10 + Double(recognition) / 100, limit = 10 + Double(cancellation) / 100
@@ -71,7 +77,7 @@ struct HAKeysTests {
         }
     }
 
-    @Test(arguments: [20, 27, 49, 70, 150])
+    @Test(arguments: [10, 20, 27, 30, 49, 70, 150])
     func withoutCancellationRunsOnce(_ recognition: Int) {
         let settings = LongPressSettings(recognition: recognition, cancellation: 300, cancellationEnabled: false)
         let long = 10 + Double(recognition) / 100
@@ -106,10 +112,10 @@ struct HAKeysTests {
     @Test func commonReleaseBoundaries() {
         let key = entry(.ha(climate), long: .folder(folder))
         #expect(action(release(key, at: 10.1)) == .ha(climate))
-        #expect(action(release(key, at: (10 + 0.70).nextDown)) == .ha(climate))
-        #expect(action(release(key, at: 10 + 0.70)) == .folder(folder))
-        #expect(action(release(key, at: 12.0.nextDown)) == .folder(folder))
-        #expect(release(key, at: 12) == .cancelled(0))
+        #expect(action(release(key, at: (10 + 0.30).nextDown)) == .ha(climate))
+        #expect(action(release(key, at: 10 + 0.30)) == .folder(folder))
+        #expect(action(release(key, at: 11.0.nextDown)) == .folder(folder))
+        #expect(release(key, at: 11) == .cancelled(0))
         #expect(release(key, at: 30) == .cancelled(0))
         #expect(release(key, at: 10) == .interrupted)
     }
@@ -117,14 +123,14 @@ struct HAKeysTests {
     @Test func timerArmsThenCancelsButNeverRuns() {
         var keys = HAKeys()
         let key = entry(.ha(climate), long: .folder(folder))
-        #expect(input(&keys, key, down: true, at: 10) == .none)
+        #expect(input(&keys, key, down: true, at: 10, settings: prior) == .none)
         #expect(keys.elapsed(now: 10.5) == .none)
         #expect(keys.elapsed(now: 10.8) == .armed(0))
         #expect(keys.elapsed(now: 10.9) == .none)
         #expect(keys.elapsed(now: 12) == .cancelled(0))
         #expect(input(&keys, key, down: false, at: 12.1) == .none)
         // A timer that is late for both steps must not offer the long action.
-        #expect(input(&keys, key, down: true, at: 20) == .none)
+        #expect(input(&keys, key, down: true, at: 20, settings: prior) == .none)
         #expect(keys.elapsed(now: 23) == .cancelled(0))
     }
 
@@ -146,13 +152,13 @@ struct HAKeysTests {
         #expect(action(release(key, at: 11.5, common: false)) == .folder(folder))
         #expect(action(release(key, at: 13.9, common: false)) == .folder(folder))
         #expect(release(key, at: 14, common: false) == .cancelled(0))
-        #expect(action(release(key, at: 11)) == .folder(folder))
+        #expect(action(release(key, at: 11, settings: prior)) == .folder(folder))
     }
 
     @Test func longOnlyKeyIgnoresShortRelease() {
         let key = entry(nil, long: .obs(.launch))
-        #expect(action(release(key, at: 10.3)) == nil)
-        #expect(action(release(key, at: 11)) == .obs(.launch))
+        #expect(action(release(key, at: 10.3, settings: prior)) == nil)
+        #expect(action(release(key, at: 11, settings: prior)) == .obs(.launch))
     }
 
     @Test func tapOnlyKeysActOnceOnDown() {

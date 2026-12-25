@@ -80,7 +80,7 @@ private final class HoldHost {
     let time = ManualTime()
     let wire = HoldWire()
     var session = ConsoleSession.unlocked
-    var settings = LongPressSettings(cancellationEnabled: false)
+    var settings = LongPressSettings(recognition: 70, cancellation: 200, cancellationEnabled: false)
     var feedback: [NeighborFeedback] = []
     private(set) lazy var client = OBSClient(
         wireFactory: { self.wire }, vault: NoVault(), session: { self.session }, retryDelay: .seconds(60),

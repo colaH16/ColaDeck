@@ -276,8 +276,10 @@ struct LongPressSettingsView: View {
     private var timingSection: some View {
         Section("길게 누르기") {
             Note("모든 시간은 키를 처음 누른 순간부터 잽니다.")
-            TimeControl(title: "롱클릭 인식 시간", value: $session.draft.recognition, range: 20...150)
-            TimeControl(title: "롱클릭 취소 타이밍 기본값 설정", value: $session.draft.cancellation, range: 50...300)
+            TimeControl(title: "롱클릭 인식 시간", value: $session.draft.recognition,
+                        range: LongPressSettings.recognitionRange)
+            TimeControl(title: "롱클릭 취소 타이밍 기본값 설정", value: $session.draft.cancellation,
+                        range: LongPressSettings.cancellationRange)
             Toggle("길게 누르기 취소를 기본으로 사용", isOn: $session.draft.cancellationEnabled)
             if !session.draft.isValid {
                 Label("취소 타이밍은 인식 시간보다 0.01초 이상 길어야 합니다. 이 값은 적용할 수 없습니다.",

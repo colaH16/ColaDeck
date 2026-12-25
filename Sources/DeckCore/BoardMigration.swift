@@ -185,7 +185,7 @@ struct StoredBoard {
               var board = root["board"] as? [String: Any] else { return object }
         try require(board, only: ["pages", "normalStart", "lockedStart", "panels"])
         // Boards from before this setting keep their old timing. Only new boards start with it on.
-        // `timing` and `cancelOverride` stay absent, which means the defaults.
+        // `timing` and `cancelOverride` stay absent, which means the current defaults here.
         board["usesCommonTiming"] = false
         guard var panels = board["panels"] as? [Any] else { return object }
         for panelIndex in panels.indices {

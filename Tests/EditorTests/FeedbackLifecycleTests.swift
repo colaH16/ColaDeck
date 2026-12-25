@@ -332,7 +332,7 @@ struct FeedbackLifecycleTests {
         feedback.follow(.home, connection: 1)
         feedback.press([0], at: 100)
         let down = keys.input(down: [0], held: [0], physical: [0], entries: [entry], commonTiming: true,
-                              generation: 1, outputs: OBSKeys.Targets(), now: 100)
+                              settings: LongPressSettings(recognition: 70, cancellation: 200), generation: 1, outputs: OBSKeys.Targets(), now: 100)
         #expect(down == .none)
         let press = try #require(keys.press)
         let service = FeedbackService(press.action(longPress: true))

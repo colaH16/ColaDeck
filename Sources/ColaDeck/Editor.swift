@@ -1122,7 +1122,7 @@ extension EditorModel {
             guard let action = draft.longAction else { return .legacyClimate }
             if case .folder = action { return .legacyClimate }
         }
-        return draft.stopsOBSOnLongPress ? .legacyOBS : .common
+        return draft.stopsOBSOnLongPress ? .legacyOBS : .legacyCustom
     }
 }
 

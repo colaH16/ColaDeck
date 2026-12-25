@@ -345,7 +345,7 @@ struct EditorFolderTests {
             save(model, at: 8) { $0.title = "이동"; $0.longAction = .nextPage }
             let text = try #require(model.timingComparison)
             for part in ["페이지 1 · 9번 ‘이동’", "페이지 1 · 2번 ‘녹화’", "파일 분할 → 녹화 중지", "1.50초", "4.00초",
-                         "페이지 1 · 3번 ‘에어컨’", "페이지 1 · 5번", "0.65초", "0.70초", "2.00초"] {
+                         "페이지 1 · 3번 ‘에어컨’", "페이지 1 · 5번", "0.65초", "0.30초", "1.00초"] {
                 #expect(text.contains(part), "\(part)")
             }
             #expect(!text.contains("페이지 1 · 4번")) // It acts on press, so nothing changes.

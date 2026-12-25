@@ -14,7 +14,7 @@ private final class LocalRig {
     private var held: Set<Int> = []
     private let board: Board
 
-    init(_ entries: [Entry], settings: LongPressSettings = LongPressSettings(),
+    init(_ entries: [Entry], settings: LongPressSettings = LongPressSettings(recognition: 70, cancellation: 200),
          session: ConsoleSession = .unlocked) throws {
         var board = Board(first: [])
         for (index, entry) in entries.enumerated() { try board.set(entry, at: index, on: board.normalStart) }

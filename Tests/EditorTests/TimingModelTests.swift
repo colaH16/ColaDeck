@@ -7,6 +7,7 @@ import DeckCore
 @MainActor
 struct TimingModelTests {
     private let server = UUID()
+    private let prior = LongPressSettings(recognition: 70, cancellation: 200)
 
     /// Opens `board` from a temporary file.
     private func using(_ board: Board, _ check: (EditorModel, BoardStore, URL) throws -> Void) throws {
@@ -58,7 +59,7 @@ struct TimingModelTests {
             model.saveDraft()
             let text = try #require(model.timingComparison)
             for part in ["저장할 키: 페이지 1 · 2번 ‘녹화’", "초과 취소: 이 키만 사용 안 함", "누르고 있어도 바로 실행",
-                         "녹화 중 · 0.70초 이상 1.50초 미만(예: 0.80초): 파일 분할 → 녹화 중지",
+                         "녹화 중 · 0.30초 이상 1.50초 미만(예: 0.80초): 파일 분할 → 녹화 중지",
                          "녹화 중 · 4.00초 이상(예: 4.50초): 취소 → 녹화 중지",
                          "페이지 1 · 3번 ‘에어컨’", "페이지 1 · 5번 ‘버퍼’", "함께 바뀌는 키 2개"] {
                 #expect(text.contains(part), "\(part)")
@@ -258,7 +259,7 @@ struct TimingModelTests {
             let original = try Data(contentsOf: url)
             let shown = model.layout
             for invalid in [LongPressSettings(recognition: 100, cancellation: 100),
-                            LongPressSettings(recognition: 19), LongPressSettings(cancellation: 301)] {
+                            LongPressSettings(recognition: 9), LongPressSettings(cancellation: 301)] {
                 #expect(!model.applyTiming(invalid, expected: shown))
             }
             model.select(1)
@@ -324,7 +325,7 @@ struct TimingModelTests {
 
     @Test func legacySwitchIsDescribedPerKey() throws {
         let board = try legacyBoard()
-        let text = TimingComparison.settingsText(board: board, proposed: LongPressSettings())
+        let text = TimingComparison.settingsText(board: board, proposed: prior)
         for part in ["모든 키가 공통 누르기 시간", "바뀌는 키 3개",
                      "이전 길게: 1.50초 이상 4.00초 미만에서 떼면 실행, 4.00초부터 취소",
                      "변경 길게: 0.70초 이상 2.00초 미만에서 떼면 실행, 2.00초부터 취소",
@@ -340,17 +341,36 @@ struct TimingModelTests {
         #expect(!text.contains("분할만")) // Its long press is off.
 
         // A later recognition no longer turns 0.80 seconds into a stop.
-        let slow = TimingComparison.settingsText(board: board, proposed: LongPressSettings(recognition: 150))
+        let slow = TimingComparison.settingsText(
+            board: board, proposed: LongPressSettings(recognition: 150, cancellation: 200)
+        )
         #expect(!slow.contains("파일 분할 → 녹화 중지"))
+    }
+
+    @Test func legacySwitchToTheDefaultsIsDescribed() throws {
+        let board = try legacyBoard()
+        #expect(board.timing == LongPressSettings())
+        let text = TimingComparison.settingsText(board: board, proposed: board.timing)
+        for part in ["바뀌는 키 3개", "변경 길게: 0.30초 이상 1.00초 미만에서 떼면 실행, 1.00초부터 취소",
+                     "녹화 중 · 0.30초 이상 1.00초 미만(예: 0.80초): 파일 분할 → 녹화 중지",
+                     "녹화 중 · 1.00초 이상 1.50초 미만(예: 1.25초): 파일 분할 → 취소",
+                     "녹화 중 · 1.50초 이상 4.00초 미만(예: 2.50초): 녹화 중지 → 취소",
+                     "0.30초 이상 0.65초 미만(예: 0.47초): 짧게(climate.a 전원 전환) → 길게(‘거실’ 폴더 열기)",
+                     "1.00초 이상(예: 2.50초): 길게(‘거실’ 폴더 열기) → 취소"] {
+            #expect(text.contains(part), "\(part)")
+        }
     }
 
     @Test func onlyKeysWithNewTimingAreListed() throws {
         var board = Board(first: [])
+        board.timing = prior
         let page = board.normalStart
         for (index, override) in [nil, true, false].enumerated() {
             try board.set(key("키\(index)", .nextPage, long: .previousPage, override: override), at: index, on: page)
         }
-        let off = TimingComparison.settingsText(board: board, proposed: LongPressSettings(cancellationEnabled: false))
+        let off = TimingComparison.settingsText(
+            board: board, proposed: LongPressSettings(recognition: 70, cancellation: 200, cancellationEnabled: false)
+        )
         #expect(off.contains("바뀌는 키 1개") && off.contains("‘키0’"))
         #expect(off.contains("2.00초 이상(예: 2.50초): 취소 → 길게(이전 페이지)"))
 

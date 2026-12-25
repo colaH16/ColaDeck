@@ -8,10 +8,12 @@ struct PressTiming: Equatable {
     /// Acts at `long` while the key is still down, instead of on release.
     var actsWhileHeld = false
 
-    static let common = PressTiming(long: 0.70, cancel: 2.00)
+    static let common = configured(LongPressSettings())
     /// Boards from before common timing keep the delays they were used with.
     static let legacyOBS = PressTiming(long: 1.5, cancel: 4)
     static let legacyClimate = PressTiming(long: HAKeys.threshold, cancel: .infinity, actsWhileHeld: true)
+    /// Any other long action on such a board. Does not follow later changes of the defaults.
+    static let legacyCustom = PressTiming(long: 0.70, cancel: 2.00)
 
     /// Without cancellation there is nothing to wait for, so the long action runs once at `long`.
     static func configured(_ settings: LongPressSettings, override: Bool? = nil) -> PressTiming {
@@ -41,7 +43,7 @@ struct PressTiming: Equatable {
                        settings: LongPressSettings = LongPressSettings()) -> PressTiming {
         if common { return .configured(settings, override: entry.cancelOverride) }
         if case .folder? = entry.longAction, entry.ha?.entityID.hasPrefix("climate.") == true { return .legacyClimate }
-        return entry.obs == .record || entry.obs == .buffer ? .legacyOBS : .common
+        return entry.obs == .record || entry.obs == .buffer ? .legacyOBS : .legacyCustom
     }
 }
 

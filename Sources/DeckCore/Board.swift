@@ -104,20 +104,21 @@ public struct Board: Codable, Equatable, Sendable {
     public private(set) var lockedStart: UUID
     /// False for boards converted from v2 through v4, which keep their old timing until the user switches.
     public var usesCommonTiming = true
-    /// Has no effect while `usesCommonTiming` is false. Checked by `validated()`.
+    /// While `usesCommonTiming` is false, this is only what the switch would start with.
+    /// Checked by `validated()`.
     public var timing: LongPressSettings {
-        get { customTiming ?? LongPressSettings() }
-        set { customTiming = newValue == LongPressSettings() ? nil : newValue }
+        get { storedTiming ?? (usesCommonTiming ? .omittedDefaults : LongPressSettings()) }
+        set { storedTiming = newValue }
     }
-    /// Nil for the defaults, also in files from before this setting. `validated()` clears stored
-    /// defaults, so that boards with the same settings are equal.
-    private var customTiming: LongPressSettings?
+    /// Nil only right after decoding a file without it. `validated()` fills it in, so later saves
+    /// and the switch to common timing keep the values, and boards with the same settings are equal.
+    private var storedTiming: LongPressSettings? = LongPressSettings()
     /// Stored in depth-first order from the pages, followed by folders that no page leads to.
     private var panels: [Panel]
 
     private enum CodingKeys: String, CodingKey {
         case pages, normalStart, lockedStart, usesCommonTiming
-        case customTiming = "timing"
+        case storedTiming = "timing"
         case panels
     }
 

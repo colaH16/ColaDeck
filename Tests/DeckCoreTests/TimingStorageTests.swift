@@ -112,7 +112,7 @@ final class TimingStorageTests: XCTestCase {
 
     func testDefaultsAndOverridePrecedence() {
         let settings = LongPressSettings()
-        XCTAssertEqual(settings, LongPressSettings(recognition: 70, cancellation: 200, cancellationEnabled: true))
+        XCTAssertEqual(settings, LongPressSettings(recognition: 30, cancellation: 100, cancellationEnabled: true))
         XCTAssertTrue(settings.isValid)
         XCTAssertEqual(Board(first: []).timing, settings)
         XCTAssertNil(Entry(tile: key().tile).cancelOverride)
@@ -124,9 +124,11 @@ final class TimingStorageTests: XCTestCase {
         }
     }
 
-    private let validTimes = [(20, 50), (20, 300), (49, 50), (149, 150), (150, 151), (150, 300)]
+    private let validTimes = [
+        (10, 50), (10, 300), (20, 50), (30, 100), (49, 50), (70, 200), (149, 150), (150, 151), (150, 300),
+    ]
     private let invalidTimes = [
-        (19, 200), (151, 300), (20, 49), (70, 301), (50, 50), (70, 70), (71, 70), (150, 150),
+        (9, 200), (151, 300), (10, 49), (20, 49), (70, 301), (50, 50), (70, 70), (71, 70), (150, 150),
         (0, 0), (-70, 200), (Int.max, 200), (70, Int.max), (Int.max, Int.min),
     ]
 
@@ -188,23 +190,98 @@ final class TimingStorageTests: XCTestCase {
         }
     }
 
-    func testStoredDefaultsEqualMissingOnesAndAreNotRewritten() throws {
-        try Data(Self.oldV5.utf8).write(to: url)
-        let missing = try store.load()
-        let explicit = try editBoard(Self.oldV5) { $0["timing"] = timing(70, 200) }
-        try explicit.write(to: url)
-        let loaded = try store.load()
-        XCTAssertEqual(loaded, missing)
-        XCTAssertEqual(try Data(contentsOf: url), explicit)
+    /// What a missing `timing` means on a board that already uses common timing.
+    private let oldDefaults = LongPressSettings(recognition: 70, cancellation: 200, cancellationEnabled: true)
 
-        // Changing the settings back to the defaults is the same as never changing them.
-        var board = missing
-        board.timing = LongPressSettings(recognition: 90, cancellation: 250, cancellationEnabled: false)
-        XCTAssertNotEqual(board, missing)
-        board.timing = LongPressSettings()
-        XCTAssertEqual(board, missing)
-        XCTAssertNoThrow(try store.save(board, replacing: missing))
-        XCTAssertNil(try storedBoard()["timing"])
+    private func assertStored(_ settings: LongPressSettings, line: UInt = #line) throws {
+        let stored = try XCTUnwrap(storedBoard()["timing"] as? [String: Any], line: line)
+        XCTAssertEqual(stored["recognition"] as? Int, settings.recognition, line: line)
+        XCTAssertEqual(stored["cancellation"] as? Int, settings.cancellation, line: line)
+        XCTAssertEqual(stored["cancellationEnabled"] as? Bool, settings.cancellationEnabled, line: line)
+    }
+
+    func testStoredDefaultsEqualMissingOnesAndAreNotRewritten() throws {
+        for (common, defaults) in [(true, oldDefaults), (false, LongPressSettings())] {
+            let original = try editBoard(Self.oldV5) { $0["usesCommonTiming"] = common }
+            try original.write(to: url)
+            let missing = try store.load()
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            let explicit = try editBoard(Self.oldV5) {
+                $0["usesCommonTiming"] = common
+                $0["timing"] = timing(defaults.recognition, defaults.cancellation)
+            }
+            try explicit.write(to: url)
+            XCTAssertEqual(try store.load(), missing)
+            XCTAssertEqual(try Data(contentsOf: url), explicit)
+
+            // Changing the settings back is the same as never changing them.
+            var board = missing
+            board.timing = LongPressSettings(recognition: 90, cancellation: 250, cancellationEnabled: false)
+            XCTAssertNotEqual(board, missing)
+            board.timing = defaults
+            XCTAssertEqual(board, missing)
+            XCTAssertNoThrow(try store.save(board, replacing: missing))
+            try assertStored(defaults)
+        }
+    }
+
+    func testOmittedCommonTimingSurvivesLaterSaves() throws {
+        try Data(Self.oldV5.utf8).write(to: url)
+        let loaded = try store.load()
+        XCTAssertEqual(loaded.timing, oldDefaults)
+        var changed = loaded
+        try changed.set(key(), at: 5, on: loaded.normalStart)
+        try store.save(changed, replacing: loaded)
+        try assertStored(oldDefaults)
+        XCTAssertEqual(try store.load(), changed)
+        XCTAssertEqual(try store.load().timing, oldDefaults)
+
+        // The new defaults are an ordinary change for this board.
+        var adopted = changed
+        adopted.timing = LongPressSettings()
+        XCTAssertNotEqual(adopted, changed)
+        try store.save(adopted, replacing: changed)
+        try assertStored(LongPressSettings())
+        XCTAssertEqual(try store.load().timing, LongPressSettings())
+    }
+
+    func testNewBoardsStoreTheirDefaults() throws {
+        try store.save(Board(first: []))
+        try assertStored(LongPressSettings())
+        XCTAssertEqual(try store.load(), Board(first: []))
+
+        try FileManager.default.removeItem(at: url)
+        try Data(BoardFixtures.v1.utf8).write(to: folder.appending(path: "layout.json"))
+        XCTAssertEqual(try store.load().timing, LongPressSettings())
+        try assertStored(LongPressSettings())
+    }
+
+    func testFirstSwitchUsesTheNewDefaultsUnlessValuesWereStored() throws {
+        let cases: [(stored: [String: Any]?, expected: LongPressSettings)] = [
+            (nil, LongPressSettings()), (timing(70, 200), oldDefaults),
+            (timing(90, 250, false), LongPressSettings(recognition: 90, cancellation: 250, cancellationEnabled: false)),
+        ]
+        for item in cases {
+            try editBoard(Self.oldV5) {
+                $0["usesCommonTiming"] = false
+                $0["timing"] = item.stored
+            }.write(to: url)
+            let loaded = try store.load()
+            XCTAssertEqual(loaded.timing, item.expected)
+
+            // Other edits neither switch the board nor change what the switch will use.
+            var edited = loaded
+            try edited.set(key(), at: 5, on: loaded.normalStart)
+            try store.save(edited, replacing: loaded)
+            XCTAssertFalse(try store.load().usesCommonTiming)
+
+            var switched = try store.load()
+            switched.usesCommonTiming = true
+            XCTAssertEqual(switched.timing, item.expected)
+            try store.save(switched, replacing: edited)
+            try assertStored(item.expected)
+            XCTAssertEqual(try store.load(), switched)
+        }
     }
 
     // MARK: - Existing files
@@ -219,7 +296,7 @@ final class TimingStorageTests: XCTestCase {
             XCTAssertEqual(try store.load(), loaded)
             XCTAssertEqual(try Data(contentsOf: url), original, "Loading must not rewrite the file")
             XCTAssertEqual(try names(), ["board.json"])
-            XCTAssertEqual(loaded.timing, LongPressSettings())
+            XCTAssertEqual(loaded.timing, common ? oldDefaults : LongPressSettings())
             XCTAssertEqual(loaded.usesCommonTiming, common)
             XCTAssertEqual((loaded.slots(page) + loaded.slots(presets)).compactMap { $0?.cancelOverride }, [])
 

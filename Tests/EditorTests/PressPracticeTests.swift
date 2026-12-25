@@ -13,7 +13,9 @@ struct PressPracticeTests {
         return practice.attempts.first
     }
 
-    @Test(arguments: [LongPressSettings(), LongPressSettings(recognition: 33, cancellation: 57),
+    @Test(arguments: [LongPressSettings(), LongPressSettings(recognition: 70, cancellation: 200),
+                      LongPressSettings(recognition: 10, cancellation: 50),
+                      LongPressSettings(recognition: 33, cancellation: 57),
                       LongPressSettings(recognition: 149, cancellation: 150)])
     func limitsAreInclusive(settings: LongPressSettings) throws {
         let timing = PressTiming.configured(settings)
@@ -53,9 +55,9 @@ struct PressPracticeTests {
         #expect(practice.attempts.isEmpty)
 
         practice.begin(at: start, settings: LongPressSettings())
-        practice.interrupt(at: start + 1) // Armed, but not released.
-        practice.release(at: start + 1.1)
-        #expect(!practice.isPressed && practice.stage(at: start + 1.1) == .idle)
+        practice.interrupt(at: start + 0.5) // Armed, but not released.
+        practice.release(at: start + 0.6)
+        #expect(!practice.isPressed && practice.stage(at: start + 0.6) == .idle)
         #expect(practice.attempts.map(\.outcome) == [.interrupted])
         #expect(practice.attempts.first?.released == nil)
 
@@ -74,7 +76,7 @@ struct PressPracticeTests {
     @Test func invalidSettingsStartNothing() {
         var practice = PressPractice()
         for settings in [LongPressSettings(recognition: 100, cancellation: 100),
-                         LongPressSettings(recognition: 19), LongPressSettings(cancellation: 301)] {
+                         LongPressSettings(recognition: 9), LongPressSettings(cancellation: 301)] {
             let began = practice.begin(at: start, settings: settings)
             #expect(!began)
         }
@@ -219,6 +221,47 @@ struct LongPressSessionTests {
             let saved = try store.load()
             #expect(saved.usesCommonTiming && saved.timing == timing)
             #expect(!session.isLegacy && !session.canApply && !session.isFinished)
+        }
+    }
+
+    /// Files from before the new defaults leave out `timing`. Practice, comparison and saving must agree.
+    @Test func missingTimingDependsOnTheBoard() throws {
+        let old = LongPressSettings(recognition: 70, cancellation: 200)
+        for (legacy, expected) in [(false, old), (true, LongPressSettings())] {
+            let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let url = dir.appending(path: "board.json")
+            let store = BoardStore(url: url)
+            var board = Board(first: [])
+            board.usesCommonTiming = !legacy
+            try store.save(board)
+            let file = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
+            var root = try #require(file as? [String: Any])
+            var fields = try #require(root["board"] as? [String: Any])
+            fields["timing"] = nil
+            root["board"] = fields
+            let original = try JSONSerialization.data(withJSONObject: root)
+            try original.write(to: url)
+
+            let model = EditorModel(store: store)
+            let session = LongPressSession(model: model, now: { 1_001 })
+            #expect(session.draft == expected && !session.isTimingDirty && session.canApplyTiming == legacy)
+            session.beginPractice(at: 1_000)
+            session.releasePractice(at: 1_000.5)
+            let outcome: PressPractice.Outcome = legacy ? .long : .short
+            #expect(session.practice.attempts.first?.outcome == outcome)
+            let unchanged = try Data(contentsOf: url)
+            #expect(unchanged == original)
+
+            // An old common board needs a real change; a legacy one adopts the new defaults as shown.
+            session.draft = LongPressSettings()
+            session.applyTiming()
+            #expect((session.transition != nil) == legacy)
+            #expect(session.transition?.text.contains("변경: 0.30초부터 길게, 1.00초부터 취소") != false)
+            session.confirmTransition()
+            let saved = try store.load()
+            #expect(saved.usesCommonTiming && saved.timing == LongPressSettings())
         }
     }
 

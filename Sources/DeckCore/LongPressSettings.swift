@@ -8,7 +8,14 @@ public struct LongPressSettings: Codable, Equatable, Sendable {
     /// The default for keys without an `Entry.cancelOverride`.
     public var cancellationEnabled: Bool
 
-    public init(recognition: Int = 70, cancellation: Int = 200, cancellationEnabled: Bool = true) {
+    public static let recognitionRange = 10...150
+    public static let cancellationRange = 50...300
+
+    /// The first defaults. Boards with common timing were stored without them, so a missing
+    /// value still means these there. Never change them along with the current defaults.
+    static let omittedDefaults = LongPressSettings(recognition: 70, cancellation: 200, cancellationEnabled: true)
+
+    public init(recognition: Int = 30, cancellation: Int = 100, cancellationEnabled: Bool = true) {
         self.recognition = recognition
         self.cancellation = cancellation
         self.cancellationEnabled = cancellationEnabled
@@ -16,7 +23,8 @@ public struct LongPressSettings: Codable, Equatable, Sendable {
 
     public var isValid: Bool {
         // The ranges come first, so the addition cannot overflow.
-        (20...150).contains(recognition) && (50...300).contains(cancellation) && cancellation >= recognition + 1
+        Self.recognitionRange.contains(recognition) && Self.cancellationRange.contains(cancellation)
+            && cancellation >= recognition + 1
     }
 
     /// `override` is the key's own choice; nil inherits the common setting.

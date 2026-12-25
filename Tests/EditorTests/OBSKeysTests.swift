@@ -205,7 +205,7 @@ struct OBSKeysTests {
     @Test func commonTimingMovesBothBoundaries() {
         let entries = rows(.record)
         let cases: [(TimeInterval, OBSRequest?)] = [
-            ((10 + 0.70).nextDown, .split), (10 + 0.70, .stopRecord), (12.0.nextDown, .stopRecord), (12, nil)
+            ((10 + 0.30).nextDown, .split), (10 + 0.30, .stopRecord), (11.0.nextDown, .stopRecord), (11, nil)
         ]
         for (end, expected) in cases {
             var keys = OBSKeys()
@@ -225,7 +225,7 @@ struct OBSKeysTests {
         return keys
     }
 
-    @Test(arguments: [(20, 50), (27, 50), (49, 50), (70, 200), (150, 300)])
+    @Test(arguments: [(10, 50), (20, 50), (27, 50), (30, 100), (49, 50), (70, 200), (150, 300)])
     func configuredReleaseBoundaries(_ recognition: Int, _ cancellation: Int) {
         let settings = LongPressSettings(recognition: recognition, cancellation: cancellation)
         let entries = rows(.record)
@@ -245,7 +245,7 @@ struct OBSKeysTests {
         #expect(!held.hasPress && held.indication == .cancelled)
     }
 
-    @Test(arguments: [20, 27, 49, 70, 150])
+    @Test(arguments: [10, 20, 27, 30, 49, 70, 150])
     func withoutCancellationStopsOnceAtRecognition(_ recognition: Int) {
         let settings = LongPressSettings(recognition: recognition, cancellation: 300, cancellationEnabled: false)
         let long = 10 + Double(recognition) / 100
@@ -299,16 +299,16 @@ struct OBSKeysTests {
         var entries = rows(.record)
         entries[0]?.cancelOverride = false
         var off = pressed(entries, snapshot(), LongPressSettings())
-        #expect(off.elapsed(now: 10 + 0.70, snapshot: snapshot()) == .stopRecord)
+        #expect(off.elapsed(now: 10 + 0.30, snapshot: snapshot()) == .stopRecord)
         var legacy = pressed(entries, snapshot(), common: false,
                              LongPressSettings(recognition: 20, cancellation: 50, cancellationEnabled: false))
         #expect(legacy.elapsed(now: 11.5, snapshot: snapshot()) == nil)
         #expect(legacy.indication == .warning)
         entries[0]?.cancelOverride = true
         var on = pressed(entries, snapshot(), LongPressSettings(cancellationEnabled: false))
-        #expect(on.elapsed(now: 11, snapshot: snapshot()) == nil)
+        #expect(on.elapsed(now: 10.5, snapshot: snapshot()) == nil)
         #expect(on.indication == .warning)
-        #expect(on.elapsed(now: 12, snapshot: snapshot()) == nil)
+        #expect(on.elapsed(now: 11, snapshot: snapshot()) == nil)
         #expect(!on.hasPress)
     }
 
@@ -344,7 +344,7 @@ struct OBSKeysTests {
         let entries = rows(.record)
         for recording in [OBSRecording.idle, .recording] {
             let state = snapshot(recording)
-            var keys = pressed(entries, state, LongPressSettings())
+            var keys = pressed(entries, state, LongPressSettings(recognition: 70, cancellation: 200))
             #expect(keys.elapsed(now: 11, snapshot: state) == nil)
             let hint: OBSKeys.Hint = recording == .idle ? .cancelled : .warning
             keys.clearLeftoverHint()
