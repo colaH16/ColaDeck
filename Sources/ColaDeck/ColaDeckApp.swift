@@ -12,6 +12,7 @@ struct ColaDeckApp: App {
         Window("ColaDeck", id: "editor") {
             Editor(model: editor, device: device)
                 .frame(minWidth: 960, minHeight: 640)
+                .environment(\.multiTester, device.multiTest)
         }
         .defaultSize(width: 1040, height: 690)
         .windowResizability(.contentMinSize)

@@ -557,7 +557,7 @@ private struct MultiLibraryRow: View {
 
 // MARK: - List editor
 
-/// Edits one list as a whole. Never runs any of its steps.
+/// Edits one list as a whole. Runs its steps only in a test that the user starts.
 private struct MultiListEditor: View {
     /// An open step sheet. Without a step, it adds a new one.
     private struct StepRequest: Identifiable {
@@ -569,6 +569,7 @@ private struct MultiListEditor: View {
     let home: HomeAssistant
     let onSaved: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.multiTester) private var tester
     @State private var edit: MultiListEdit
     @State private var request: StepRequest?
     @State private var failure: String?
@@ -593,11 +594,20 @@ private struct MultiListEditor: View {
             MultiNote(text: "위에서부터 차례로 실행합니다. 대상이 막혔거나 결과를 알 수 없으면 실패 설정과 관계없이 멈춥니다.")
             if edit.list.sensitive { MultiSensitiveNote() }
             impact
+            if let tester {
+                Divider()
+                MultiTestBar(tester: tester, list: edit.result, canRun: problem == nil && !model.readOnly)
+                Divider()
+            }
             footer(problem)
         }
         .padding(20)
-        .frame(width: 600, height: 600)
-        .onChange(of: edit) { failure = nil }
+        .frame(width: 600, height: tester == nil ? 600 : 660)
+        .onChange(of: edit) {
+            failure = nil
+            tester?.listChanged(to: edit.result)
+        }
+        .onDisappear { tester?.leave(edit.list.id) }
         .sheet(item: $request) { request in
             MultiStepSheet(step: request.step, earlier: edit.earlier(than: request.step?.id), board: model.layout,
                            home: home, onApply: { edit.apply($0) })
@@ -629,7 +639,7 @@ private struct MultiListEditor: View {
 
     private func row(_ step: MultiStep, at index: Int) -> some View {
         MultiStepRow(home: home, board: model.layout, number: index + 1, step: step, origin: origin(of: step.command),
-                     problem: edit.stepProblem(at: index, in: model.layout)?.text,
+                     problem: edit.stepProblem(at: index, in: model.layout)?.text, tester: tester,
                      canDuplicate: edit.canDuplicate(step),
                      onEdit: { request = StepRequest(step: step) },
                      onDuplicate: { edit.duplicate(step.id) },
@@ -670,11 +680,11 @@ private struct MultiListEditor: View {
             }
             Spacer(minLength: 8)
             Button("취소", role: .cancel) {
-                if edit.isChanged { confirmingClose = true } else { dismiss() }
+                if edit.isChanged { confirmingClose = true } else { close() }
             }
             .keyboardShortcut(.cancelAction)
             .confirmationDialog("바꾼 내용을 버릴까요?", isPresented: $confirmingClose, titleVisibility: .visible) {
-                Button("버리기", role: .destructive) { dismiss() }
+                Button("버리기", role: .destructive) { close() }
                 Button("계속 편집", role: .cancel) {}
             }
             Button("저장", action: save)
@@ -690,6 +700,12 @@ private struct MultiListEditor: View {
             return
         }
         onSaved(list.id)
+        close()
+    }
+
+    /// Ends a test at once. The sheet itself disappears only after its animation.
+    private func close() {
+        tester?.leave(edit.list.id)
         dismiss()
     }
 }
@@ -701,6 +717,7 @@ private struct MultiStepRow: View {
     let step: MultiStep
     let origin: String?
     let problem: String?
+    let tester: MultiTester?
     let canDuplicate: Bool
     let onEdit: () -> Void
     let onDuplicate: () -> Void
@@ -724,6 +741,7 @@ private struct MultiStepRow: View {
                 } else if let notice {
                     MultiNote(text: notice, color: .orange)
                 }
+                if let tester { MultiTestLine(tester: tester, step: step.id) }
             }
             Spacer(minLength: 8)
             HStack(spacing: 8) {

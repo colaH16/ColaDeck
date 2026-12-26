@@ -42,6 +42,7 @@ final class MultiLocal {
     private static let changed = MultiResult.blocked("대상 앱이 바뀌어 중지했습니다.")
     private static let unidentified = MultiResult.blocked("대상 앱을 확인하지 못했습니다.")
     private static let ambiguous = MultiResult.blocked("대상 앱이 여러 개 실행 중입니다.")
+    private static let ownApp = MultiResult.blocked(MultiTestCheck.ownApp)
 
     /// One request to open something.
     @MainActor
@@ -60,6 +61,8 @@ final class MultiLocal {
     private let files: any LocalSystem
     private let opener: any MultiSystem
     private let processes: any ShortcutSystem
+    /// The process that must never get a shortcut. Set only for a test, which starts in the editor itself.
+    private let forbidden: pid_t?
     private let clock: () -> TimeInterval
     private let pause: @MainActor () async -> Void
 
@@ -71,20 +74,21 @@ final class MultiLocal {
     /// The process that this run controls. Never replaced by another one that merely appears.
     private var bound: [DeckService: ShortcutSnapshot] = [:]
 
-    convenience init(focus: ShortcutFocus) {
+    convenience init(focus: ShortcutFocus, forbidden: pid_t? = nil) {
         self.init(focus: focus, session: ConsoleSession.current, files: MacSystem(), opener: MacSystem(),
-                  processes: MacShortcutSystem(), clock: { HIDReport.now },
+                  processes: MacShortcutSystem(), forbidden: forbidden, clock: { HIDReport.now },
                   pause: { try? await Task.sleep(for: .milliseconds(50)) })
     }
 
     init(focus: ShortcutFocus, session: @escaping () -> ConsoleSession, files: any LocalSystem,
-         opener: any MultiSystem, processes: any ShortcutSystem, clock: @escaping () -> TimeInterval,
-         pause: @escaping @MainActor () async -> Void) {
+         opener: any MultiSystem, processes: any ShortcutSystem, forbidden: pid_t? = nil,
+         clock: @escaping () -> TimeInterval, pause: @escaping @MainActor () async -> Void) {
         self.focus = focus
         self.session = session
         self.files = files
         self.opener = opener
         self.processes = processes
+        self.forbidden = forbidden
         self.clock = clock
         self.pause = pause
     }
@@ -187,6 +191,13 @@ final class MultiLocal {
 
     private func send(_ binding: ShortcutBinding, to recipient: ShortcutSnapshot?,
                       isValid: @escaping @MainActor () -> Bool) -> MultiResult {
+        if let forbidden {
+            // The path may lead elsewhere since the preflight. The dispatch posts only to `recipient`,
+            // so checking that process is enough.
+            if recipient?.pid == forbidden { return Self.ownApp }
+            // Without a recipient, the front app could be the editor.
+            if recipient == nil, binding.target == .current { return Self.unidentified }
+        }
         let dispatch = ShortcutDispatch(session: { self.gate(isValid) }, system: processes)
         guard let failure = dispatch.failure(binding, expecting: recipient) else { return .requested }
         switch failure {

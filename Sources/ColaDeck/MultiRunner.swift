@@ -16,6 +16,14 @@ enum MultiResult: Equatable, Sendable {
     case unknown(String)
 }
 
+/// What a run tells about one step. A step that is never mentioned was not reached.
+enum MultiStepState: Equatable, Sendable {
+    case running
+    case ended(MultiResult)
+    /// The app it needs failed to open.
+    case skipped
+}
+
 /// Everything a list needs from the rest of the app. Tests replace all of it.
 @MainActor
 struct MultiPeers {
@@ -108,6 +116,7 @@ final class MultiRunner {
         let peers: MultiPeers
         let isValid: @MainActor () -> Bool
         let navigate: @MainActor (MultiCommand) -> Bool
+        let report: @MainActor (Int, MultiStepState) -> Void
         let update: @MainActor (String, String?) -> Void
         let due: TimeInterval
         let homeConnection: UInt64
@@ -124,6 +133,7 @@ final class MultiRunner {
 
         init(list: MultiAction, key: Int, peers: MultiPeers, due: TimeInterval, homeConnection: UInt64,
              isValid: @escaping @MainActor () -> Bool, navigate: @escaping @MainActor (MultiCommand) -> Bool,
+             report: @escaping @MainActor (Int, MultiStepState) -> Void,
              update: @escaping @MainActor (String, String?) -> Void) {
             self.list = list
             self.key = key
@@ -132,6 +142,7 @@ final class MultiRunner {
             self.homeConnection = homeConnection
             self.isValid = isValid
             self.navigate = navigate
+            self.report = report
             self.update = update
         }
     }
@@ -165,8 +176,10 @@ final class MultiRunner {
               isValid: isValid, navigate: navigate, update: update)
     }
 
+    /// `report` gets every step as it starts and ends, always before the `update` that goes with it.
     func start(_ list: MultiAction, key: Int, peers: MultiPeers, isValid: @escaping @MainActor () -> Bool,
                navigate: @escaping @MainActor (MultiCommand) -> Bool,
+               report: @escaping @MainActor (Int, MultiStepState) -> Void = { _, _ in },
                update: @escaping @MainActor (String, String?) -> Void) {
         guard current == nil else { return }
         guard list.isValid else {
@@ -174,7 +187,8 @@ final class MultiRunner {
             return
         }
         let run = Run(list: list, key: key, peers: peers, due: clock() + Self.limit,
-                      homeConnection: peers.homeConnection(), isValid: isValid, navigate: navigate, update: update)
+                      homeConnection: peers.homeConnection(), isValid: isValid, navigate: navigate,
+                      report: report, update: update)
         current = run
         latest = run
         for target in Self.services(of: list) {
@@ -216,6 +230,7 @@ final class MultiRunner {
                 return stop(run, .failed(broken.reason))
             }
             guard isPermitted(run) else { return stop(run, .blocked(Self.changed)) }
+            run.report(index, .running)
             run.update("다중 동작 \(index + 1)/\(steps.count) 실행 중", overlay(run))
             guard current === run else { return }
 
@@ -227,13 +242,14 @@ final class MultiRunner {
             guard let result = await perform(step, in: run) else {
                 guard current === run else { return }
                 run.marks[index] = .skipped
+                run.report(index, .skipped)
                 continue
             }
             guard current === run else { return }
             switch result {
-            case .done: mark(.done, index, in: run)
-            case .requested: mark(.requested, index, in: run)
-            case .failed where step.continueOnFailure: mark(.failed, index, in: run)
+            case .done: mark(.done, index, as: result, in: run)
+            case .requested: mark(.requested, index, as: result, in: run)
+            case .failed where step.continueOnFailure: mark(.failed, index, as: result, in: run)
             case .failed, .blocked, .unknown: return stop(run, result)
             }
         }
@@ -251,16 +267,18 @@ final class MultiRunner {
     private func settle(_ result: MultiResult, of step: MultiStep, in run: Run) {
         if case .failed = result {
             guard step.continueOnFailure else { return stop(run, result) }
-            mark(.failed, run.index, in: run)
+            mark(.failed, run.index, as: result, in: run)
         } else {
-            mark(.done, run.index, in: run)
+            mark(.done, run.index, as: result, in: run)
         }
         finish(run)
     }
 
     /// A late failure may have been reported before the step itself returned.
-    private func mark(_ mark: Mark, _ index: Int, in run: Run) {
-        if run.marks[index] == nil { run.marks[index] = mark }
+    private func mark(_ mark: Mark, _ index: Int, as result: MultiResult, in run: Run) {
+        guard run.marks[index] == nil else { return }
+        run.marks[index] = mark
+        run.report(index, .ended(result))
     }
 
     /// Nil means the step was skipped, because the app it needs failed to open.
@@ -406,6 +424,7 @@ final class MultiRunner {
         case .unknown(let reason): run.halt = Halt(word: "결과 미확인", reason: reason)
         }
         run.marks[run.index] = nil
+        run.report(run.index, .ended(result))
         finish(run)
     }
 
@@ -430,6 +449,7 @@ final class MultiRunner {
         guard latest === run, run.marks[index] != .failed else { return }
         guard current !== run else {
             run.marks[index] = .failed
+            run.report(index, .ended(.failed(reason)))
             if !run.list.steps[index].continueOnFailure, run.broken == nil { run.broken = (index, reason) }
             run.update(Self.join(["다중 동작 \(index + 1)단계 실패", reason]), overlay(run))
             return
@@ -437,6 +457,7 @@ final class MultiRunner {
         // The step that halted the list has already been reported.
         guard run.halt == nil || run.index != index else { return }
         run.marks[index] = .failed
+        run.report(index, .ended(.failed(reason)))
         run.update(summary(run), nil)
     }
 

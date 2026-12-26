@@ -237,6 +237,15 @@ struct MultiRunnerTests {
         #expect(text == (result == .blocked("잠김") ? "다중 동작 1/2 중단 · 잠김" : "다중 동작 1/2 결과 미확인 · 응답 없음"))
     }
 
+    @Test func missingPermissionHaltsOnceAndOffersTheSettings() async {
+        let bench = Bench()
+        let step = media(goesOn: true)
+        bench.results[step.id] = .blocked(ShortcutFailure.permission.rawValue)
+        let text = await bench.finish([step, light()])
+        #expect(bench.calls == ["media"])
+        #expect(AccessibilitySettings.isNeeded(for: text ?? ""))
+    }
+
     @Test func failedAppSkipsOnlyWhatNeedsIt() async {
         let bench = Bench()
         let opener = app(goesOn: true)

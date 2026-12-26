@@ -421,6 +421,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private lazy var multiKeys = MultiKeys(focus: shortcutFocus)
     private let multiRunner = MultiRunner()
     private var multi = MultiProgress()
+    /// Runs unsaved lists of the editor with the same runner. Works without a device, too.
+    private(set) lazy var multiTest = MultiTester(runner: multiRunner, host: multiTestHost)
+    private var isTerminating = false
     private var keys = HAKeys()
     private var holdTimer: Task<Void, Never>?
     /// The latest question to the worker and what to do once it confirms the hold.
@@ -575,6 +578,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Every path below ends the app, and shutting Discord down can take a while.
+        isTerminating = true
         cancelMulti()
         quotaBoard = nil
         quotaFollower.follow(nil)
@@ -911,9 +916,45 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     /// Does not redraw. Forgets the run first, so nothing it still reports can reach the screen.
+    /// Also ends a test, because it uses the same runner.
     private func cancelMulti() {
         multi.cancel()
+        multiTest.stop("기기 조작이나 연결·배치 상태가 바뀌어 테스트를 중지했습니다.")
         multiRunner.cancel()
+    }
+
+    // MARK: Test of a list
+
+    private var multiTestHost: MultiTestHost {
+        MultiTestHost(
+            interruption: { [weak self] in self?.testInterruption() },
+            refusal: { [weak self] in self?.testRefusal() },
+            problem: { [home, obs, discord] list in
+                MultiTestCheck(home: home, obs: obs, discord: discord).problem(in: list)
+            },
+            peers: { [home, obs, discord, launcher, shortcutFocus] list in
+                let local = MultiLocal(focus: shortcutFocus, forbidden: ProcessInfo.processInfo.processIdentifier)
+                // The click stands for the key-down. Only fixed apps can be found, since `MultiTestCheck`
+                // refuses shortcuts for the current app, which is the editor.
+                return MultiPeers(captured: local.capture(list, pressed: HIDReport.now), local: local, home: home,
+                                  obs: obs, discord: discord, launcher: launcher)
+            }
+        )
+    }
+
+    private func testInterruption() -> String? {
+        if isTerminating { return "ColaDeck을 종료하는 중입니다." }
+        if editor.diagnostic != nil { return "배치 파일을 확인하세요." }
+        return ConsoleSession.current() == .unlocked ? nil : "Mac 잠금 해제를 확인하지 못했습니다."
+    }
+
+    private func testRefusal() -> String? {
+        if stopping { return "USB 반납이 끝난 뒤 다시 실행하세요." }
+        // The first session of a new connection ends every list.
+        if worker != nil, generation == 0 { return "MK.2 연결이 끝난 뒤 다시 실행하세요." }
+        if multiRunner.key != nil { return "키로 시작한 다중 동작이 끝난 뒤 다시 실행하세요." }
+        if keys.press != nil || obs.hasPress || discord.hasPress { return "누르고 있는 키를 뗀 뒤 다시 실행하세요." }
+        return nil
     }
 
     private func follow(_ outcome: HAKeys.Outcome, time: TimeInterval) {
