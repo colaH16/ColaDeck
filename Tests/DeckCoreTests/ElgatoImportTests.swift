@@ -81,7 +81,12 @@ final class ElgatoImportTests: XCTestCase {
         XCTAssertEqual(value.rows.map(\.canApprove), [false], name, line: line)
         let key = try entry(value, approved: false, line: line)
         XCTAssertNil(key.action, name, line: line)
+        XCTAssertEqual(key.importIssue, .unsupported, name, line: line)
         XCTAssertEqual(key.tile.subtitle?.hasPrefix("미지원"), true, name, line: line)
+    }
+
+    private func reloaded(_ board: Board) throws -> Board {
+        try JSONDecoder().decode(Board.self, from: JSONEncoder().encode(board)).validated()
     }
 
     // MARK: - Structure
@@ -229,7 +234,9 @@ final class ElgatoImportTests: XCTestCase {
         let pending = try entry(value, approved: false)
         XCTAssertNil(pending.action)
         XCTAssertEqual(pending.tile.subtitle, "미승인: 앱 실행")
+        XCTAssertEqual(pending.importIssue, .unapproved)
         let approved = try entry(value, approved: true)
+        XCTAssertNil(approved.importIssue)
         XCTAssertEqual(approved.action, .local(.app(appPath)))
         XCTAssertNil(approved.longAction)
         XCTAssertNil(approved.tile.subtitle)
@@ -403,6 +410,75 @@ final class ElgatoImportTests: XCTestCase {
         XCTAssertEqual(slots.indices.filter { slots[$0] != nil }, Array(0..<7))
         XCTAssertEqual(slots[0]?.tile.subtitle, "미지원: 다중 동작")
         XCTAssertTrue(slots.compactMap { $0 }.allSatisfy { $0.action == nil && $0.longAction == nil })
+    }
+
+    // MARK: - Import issues and page settings
+
+    func testIssuesMarkOnlyKeysThatWereNotImported() throws {
+        let app = system("system.openapp", ["bundle_path": appPath, "is_bundle": true])
+        let value = try load(files([first], [
+            first: ["0,0": link(folder), "1,0": system("system.hotkey"), "2,0": app,
+                    "3,0": key("com.elgato.discord.mute")],
+            folder: ["0,0": back, "1,0": key("com.example.plugin.run")],
+        ]), targets: [appPath: .app])
+        XCTAssertEqual(value.rows.map(\.status), [.ready, .unsupported, .review, .review, .ready, .unsupported])
+
+        var board = try value.applying(to: Board(first: []), approved: [3])
+        let page = board.pages[1]
+        let inside = try XCTUnwrap(board.destination(from: page, index: 0, locked: false))
+        XCTAssertEqual(board.slots(page).prefix(4).map { $0?.importIssue }, [nil, .unsupported, .unapproved, nil])
+        XCTAssertEqual(board.slots(inside).prefix(2).map { $0?.importIssue }, [nil, .unsupported])
+        let saved = String(decoding: try JSONEncoder().encode(board), as: UTF8.self)
+        XCTAssertFalse(saved.contains("Example.app"), "The target of an unapproved key is not kept")
+
+        try board.move(from: 1, to: 14, on: page)
+        try board.swapSlots(2, 3, on: page)
+        let slots = try reloaded(board).slots(page)
+        XCTAssertEqual(slots[14]?.importIssue, .unsupported)
+        XCTAssertEqual(slots[3]?.importIssue, .unapproved)
+        XCTAssertNil(slots[1])
+        XCTAssertNotNil(slots[2]?.action)
+        XCTAssertNil(slots[2]?.importIssue)
+    }
+
+    func testIssuesAreNeverInferredFromOlderKeys() throws {
+        for (caption, symbol) in [("미지원: 단축키", "nosign"), ("미승인: 앱 실행", "hourglass")] {
+            var tile = Tile(title: "Old", symbol: symbol, colorIndex: 0)
+            tile.subtitle = caption
+            let data = try JSONEncoder().encode(Entry(tile: tile))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("importIssue"))
+            var board = Board(first: [])
+            try board.set(JSONDecoder().decode(Entry.self, from: data), at: 0, on: board.normalStart)
+            let next = try load(files([first], [first: [:]])).applying(to: board, approved: [])
+            let old = try XCTUnwrap(try reloaded(next).slots(board.normalStart)[0])
+            XCTAssertEqual(old.tile.subtitle, caption)
+            XCTAssertNil(old.importIssue)
+        }
+    }
+
+    func testImportedPagesStayHiddenAndPageSettingsAreKept() throws {
+        var board = Board(first: [])
+        let home = board.normalStart
+        let visible = Entry(tile: Tile(title: "Mine", symbol: "star", colorIndex: 1), visible: true)
+        try board.set(visible, at: 0, on: home)
+        try board.renamePage(home, to: "Home")
+        try board.setPageLocked(home, enabled: true)
+        var blackout = board
+        try blackout.setLockedStart(nil)
+
+        let value = try load(files([first, second], [first: ["0,0": link(folder)], second: [:], folder: [:]]))
+        for (old, start) in [(board, home), (blackout, nil)] as [(Board, UUID?)] {
+            let next = try reloaded(value.applying(to: old, approved: []))
+            XCTAssertEqual(next.activeLockedStart, start)
+            XCTAssertEqual(next.lockedStart, old.lockedStart)
+            XCTAssertEqual(next.lockedPages, [home])
+            XCTAssertEqual(next.pageName(home), "Home")
+            for page in next.pages.dropFirst() {
+                XCTAssertNil(next.pageName(page))
+                XCTAssertEqual(next.lockableKeyCount(page), 0)
+                XCTAssertFalse(next.reachableLockedPages.contains(page))
+            }
+        }
     }
 
     func testOnlyOfferedRowsCanBeApproved() throws {

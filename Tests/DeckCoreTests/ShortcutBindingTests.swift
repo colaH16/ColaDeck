@@ -77,7 +77,7 @@ struct ShortcutBindingTests {
     }
 }
 
-/// Shortcuts in v5 boards. The app does not exist: only its syntax is checked.
+/// Shortcuts in v6 boards. The app does not exist: only its syntax is checked.
 final class ShortcutBoardTests {
     private let folder = FileManager.default.temporaryDirectory
         .appending(path: "ShortcutBoardTests-\(UUID().uuidString)")
@@ -156,16 +156,19 @@ final class ShortcutBoardTests {
                 #expect(loaded == saved)
                 #expect(loaded.slots(loaded.normalStart)[0] == entry)
                 #expect(try Data(contentsOf: url) == data, "Loading must not rewrite the file")
-                #expect(try StoredBoard(board: data).version == 5)
+                #expect(try StoredBoard(board: data).version == StoredBoard.currentVersion)
             }
         }
     }
 
-    @Test func olderV5FileLoadsUnchangedAndAcceptsAShortcut() throws {
+    @Test func olderV5FileMigratesOnceAndAcceptsAShortcut() throws {
         let data = Data(Self.olderV5.utf8)
         try data.write(to: url)
         let loaded = try store.load()
-        #expect(try Data(contentsOf: url) == data)
+        let upgraded = try Data(contentsOf: url)
+        #expect(upgraded != data)
+        #expect(try store.load() == loaded)
+        #expect(try Data(contentsOf: url) == upgraded)
         let page = loaded.normalStart
         let slots = loaded.slots(page)
         #expect(slots[0]?.action == .local(.app("/Missing-ColaDeck/Demo.app")))
@@ -179,7 +182,7 @@ final class ShortcutBoardTests {
         var expected = slots
         expected[5] = added
         #expect(try store.load().slots(page) == expected)
-        #expect(try StoredBoard(board: Data(contentsOf: url)).version == 5)
+        #expect(try StoredBoard(board: Data(contentsOf: url)).version == StoredBoard.currentVersion)
     }
 
     @Test func invalidShortcutsLeaveTheBoardUnchanged() throws {
@@ -224,7 +227,7 @@ final class ShortcutBoardTests {
                 let data = Data(valid.replacingOccurrences(of: old, with: new).utf8)
                 let failure = try refusal(of: data, new)
                 #expect(failure?.code == code, "\(new)")
-                #expect(failure?.sourceVersion == 5, "\(new)")
+                #expect(failure?.sourceVersion == 6, "\(new)")
                 #expect(failure?.location == "panels[0].slots[0]", "\(new)")
             }
         }
@@ -237,7 +240,7 @@ final class ShortcutBoardTests {
         for new in [#""target":{}"#, #""target":null"#, #""target":"current""#, #""target":{"frontmost":{}}"#,
                     #""target":{"current":{"launch":true}}"#, #""target":{"current":{},"other":{}}"#, #""other":{}"#] {
             let failure = try refusal(of: Data(valid.replacingOccurrences(of: target, with: new).utf8), new)
-            #expect(failure?.sourceVersion == 5, "\(new)")
+            #expect(failure?.sourceVersion == 6, "\(new)")
         }
     }
 

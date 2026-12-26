@@ -25,6 +25,7 @@ final class FolderLinksTests: XCTestCase {
     }
 
     /// Two pages, each with a climate key at index 2 whose long press opens its own preset folder.
+    /// Both can be reached while locked: the first is the locked start, and its key at 14 leads to the second.
     private struct Fixture {
         var board: Board
         let pages: [UUID]
@@ -46,6 +47,10 @@ final class FolderLinksTests: XCTestCase {
             try board.set(key("AC \(index)", .ha(binding), long: .folder(folder)), at: 2, on: page)
             folders.append(folder)
         }
+        try board.set(Entry(tile: Tile(title: "다음", symbol: "star", colorIndex: 3), kind: .next), at: 14, on: pages[0])
+        for page in pages { try board.setPageLocked(page, enabled: true) }
+        XCTAssertEqual(board.activeLockedStart, pages[0])
+        XCTAssertEqual(board.reachableLockedPages, Set(pages))
         return Fixture(board: board, pages: pages, folders: folders)
     }
 
@@ -127,6 +132,15 @@ final class FolderLinksTests: XCTestCase {
         XCTAssertEqual(board.slots(start.pages[0])[2]?.ha, climate(), "The key gains no locked control")
         XCTAssertTrue(board.canEnter(from: start.pages[0], index: 2, longPress: true, locked: false))
         XCTAssertFalse(board.canEnter(from: start.pages[0], index: 2, longPress: true, locked: true))
+        XCTAssertTrue(board.canEnter(from: start.pages[1], index: 2, longPress: true, locked: true))
+
+        // On a page that is off for the lock screen, the same link opens nothing while locked.
+        var off = start.board
+        try off.setPageLocked(start.pages[1], enabled: false)
+        try FolderLinks.repoint([start.link(onPage: 1, to: closed)], to: closed, in: &off)
+        XCTAssertTrue(off.canEnter(from: start.pages[1], index: 2, longPress: true, locked: false))
+        XCTAssertFalse(off.canEnter(from: start.pages[1], index: 2, longPress: true, locked: true))
+        XCTAssertTrue(off.slots(closed, locked: true).allSatisfy { $0 == nil })
     }
 
     func testOnlyFoldersWithTheSameSourceAreCompatible() throws {

@@ -41,14 +41,15 @@ extension BoardMigrationFailure {
 
 /// A fully checked file of any supported version, with its board in current form.
 struct StoredBoard {
-    static let currentVersion = 5
+    static let currentVersion = 6
 
     private struct Header: Decodable {
         let version: Int
     }
 
-    /// The v5 shape. The entries of older boards are upgraded to it before decoding, and
-    /// their folders and climate presets are converted by `Board` afterwards.
+    /// The current shape, which also fits v5 without its page settings. The entries of v2 through v4
+    /// are upgraded to it before decoding, and their folders and climate presets are converted by
+    /// `Board` afterwards.
     private struct File: Codable {
         let version: Int
         let board: Board
@@ -58,27 +59,19 @@ struct StoredBoard {
     let version: Int
     let board: Board
 
-    /// Reads `board.json`, v2 through v5. Converting an older board may create new folder IDs,
-    /// so each read of the same old file can give a different board until it is saved as v5.
+    /// Reads `board.json`, v2 through v6. Converting a board from before v5 may create new folder IDs,
+    /// so each read of the same old file can give a different board until it is saved as v6.
     init(board data: Data) throws {
         let version = try Self.version(of: data, supported: 2...Self.currentVersion)
         self.data = data
         self.version = version
         board = try Self.reporting(version) {
-            var object = try JSONSerialization.jsonObject(with: data)
-            var input = data
-            if version < Self.currentVersion {
-                object = try Self.upgradingEntries(in: object, version: version)
-                // Serializing an invalid object raises an uncatchable Objective-C exception.
-                guard JSONSerialization.isValidJSONObject(object) else {
-                    throw BoardMigrationFailure(.damaged, .decode, version: version)
-                }
-                input = try JSONSerialization.data(withJSONObject: object)
+            let object = try JSONSerialization.jsonObject(with: data)
+            let board = switch version {
+            case Self.currentVersion: try Self.decoded(object, from: data, version: version)
+            case 5: try Self.convertingV5(object, from: data)
+            default: try Self.convertingLegacy(object, version: version)
             }
-            let file = try JSONDecoder().decode(File.self, from: input)
-            try Self.requireKnownFields(object, in: file, version: version)
-            var board = file.board
-            if version < Self.currentVersion { try Self.importLegacyFolders(into: &board, version: version) }
             return try Self.validated(board, version: version)
         }
     }
@@ -112,6 +105,34 @@ struct StoredBoard {
             throw BoardMigrationFailure(.unsupportedVersion, .decode, version: version)
         }
         return version
+    }
+
+    /// Decodes a file whose fields are all known. `object` is the same file as parsed JSON.
+    private static func decoded(_ object: Any, from data: Data, version: Int) throws -> Board {
+        let file = try JSONDecoder().decode(File.self, from: data)
+        // Optional only for older versions. Without them it is unknown what may appear while locked.
+        guard version < currentVersion || file.board.hasPageSettings else {
+            throw BoardMigrationFailure(.damaged, .decode, version: version)
+        }
+        try requireKnownFields(object, in: file, version: version)
+        return file.board
+    }
+
+    private static func serialized(_ object: Any, version: Int) throws -> Data {
+        // Serializing an invalid object raises an uncatchable Objective-C exception.
+        guard JSONSerialization.isValidJSONObject(object) else {
+            throw BoardMigrationFailure(.damaged, .decode, version: version)
+        }
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    /// Reports the position of an object with other fields, but never their names.
+    private static func require(
+        _ fields: [String: Any], only known: Set<String>, version: Int, at location: String? = nil
+    ) throws {
+        guard known.isSuperset(of: fields.keys) else {
+            throw BoardMigrationFailure(.unknownField, .decode, version: version, location: location)
+        }
     }
 
     private static func validated(_ board: Board, version: Int) throws -> Board {
@@ -166,41 +187,88 @@ struct StoredBoard {
         return nil
     }
 
-    // MARK: - Upgrading v2 through v4
+    // MARK: - Converting v5
+
+    /// v5 already has shared folders and preset keys, so it only gains page settings.
+    /// None of the rules for v2 through v4 apply to it.
+    private static func convertingV5(_ object: Any, from data: Data) throws -> Board {
+        try requireV5Fields(in: object)
+        let board = try decoded(object, from: data, version: 5)
+        return try addingPageSettings(to: board, version: 5)
+    }
+
+    private static func addingPageSettings(to input: Board, version: Int) throws -> Board {
+        var board = input
+        var location: String?
+        do {
+            try board.migratePageSettings(location: &location)
+            return board
+        } catch {
+            throw BoardMigrationFailure(.invalidContent, .validate, version: version, location: location)
+        }
+    }
+
+    /// The current decoder also knows fields that came after v5, so those are rejected here.
+    /// Unexpected shapes are left for the decoder to reject.
+    private static func requireV5Fields(in object: Any) throws {
+        guard let root = object as? [String: Any], let board = root["board"] as? [String: Any] else { return }
+        try require(board, only: ["pages", "normalStart", "lockedStart", "usesCommonTiming", "timing",
+                                  "panels", "multis"], version: 5)
+        let entryFields: Set<String> = [
+            "tile", "kind", "visible", "child", "action", "longAction", "suppressDefaultLong", "cancelOverride",
+            "display", "serviceDisplay", "serviceLocked", "showStatus",
+        ]
+        for (panelIndex, panel) in (board["panels"] as? [Any] ?? []).enumerated() {
+            guard let panel = panel as? [String: Any] else { continue }
+            try require(panel, only: ["id", "slots", "name", "source"], version: 5, at: "panels[\(panelIndex)]")
+            for (slotIndex, entry) in (panel["slots"] as? [Any] ?? []).enumerated() {
+                guard let entry = entry as? [String: Any] else { continue }
+                let location = "panels[\(panelIndex)].slots[\(slotIndex)]"
+                try require(entry, only: entryFields, version: 5, at: location)
+                if let tile = entry["tile"] as? [String: Any] {
+                    try require(tile, only: ["title", "symbol", "colorIndex", "subtitle"], version: 5, at: location)
+                }
+            }
+        }
+    }
+
+    // MARK: - Converting v2 through v4
+
+    private static func convertingLegacy(_ source: Any, version: Int) throws -> Board {
+        let object = try upgradingEntries(in: source, version: version)
+        var board = try decoded(object, from: serialized(object, version: version), version: version)
+        try importLegacyFolders(into: &board, version: version)
+        return try addingPageSettings(to: board, version: version)
+    }
 
     /// Brings the board and each key to the current shape. The current decoder also knows fields and actions
     /// that did not exist in old versions, so those are rejected here.
     /// Unexpected shapes are left for the decoder to reject.
     private static func upgradingEntries(in object: Any, version: Int) throws -> Any {
-        func require(_ fields: [String: Any], only known: Set<String>, at location: String? = nil) throws {
-            guard known.isSuperset(of: fields.keys) else {
-                throw BoardMigrationFailure(.unknownField, .decode, version: version, location: location)
-            }
-        }
         let entryFields: Set<String> = version == 2
             ? ["tile", "kind", "visible", "child", "ha", "discord", "launchOBS"]
             : ["tile", "kind", "visible", "child", "action"]
 
         guard var root = object as? [String: Any],
               var board = root["board"] as? [String: Any] else { return object }
-        try require(board, only: ["pages", "normalStart", "lockedStart", "panels"])
+        try require(board, only: ["pages", "normalStart", "lockedStart", "panels"], version: version)
         // Boards from before this setting keep their old timing. Only new boards start with it on.
         // `timing` and `cancelOverride` stay absent, which means the current defaults here.
         board["usesCommonTiming"] = false
         guard var panels = board["panels"] as? [Any] else { return object }
         for panelIndex in panels.indices {
             guard var panel = panels[panelIndex] as? [String: Any] else { continue }
-            try require(panel, only: ["id", "slots"], at: "panels[\(panelIndex)]")
+            try require(panel, only: ["id", "slots"], version: version, at: "panels[\(panelIndex)]")
             guard var slots = panel["slots"] as? [Any] else { continue }
             for slotIndex in slots.indices {
                 guard let entry = slots[slotIndex] as? [String: Any] else { continue }
                 let location = "panels[\(panelIndex)].slots[\(slotIndex)]"
-                try require(entry, only: entryFields, at: location)
+                try require(entry, only: entryFields, version: version, at: location)
                 if let tile = entry["tile"] as? [String: Any] {
-                    try require(tile, only: ["title", "symbol", "colorIndex"], at: location)
+                    try require(tile, only: ["title", "symbol", "colorIndex"], version: version, at: location)
                 }
                 if let action = entry["action"] as? [String: Any] {
-                    try require(action, only: ["ha", "discord", "obs"], at: location)
+                    try require(action, only: ["ha", "discord", "obs"], version: version, at: location)
                 }
                 switch version {
                 case 2: slots[slotIndex] = try upgradingV2(entry: entry, location: location)
@@ -296,7 +364,7 @@ struct StoredBoard {
     /// Keeps only positions and known list names from a coding path.
     private static func location(at path: [any CodingKey]) -> String? {
         let lists: Set = ["pages", "panels", "slots", "presets", "presetPositions", "normal", "locked",
-                          "multis", "steps"]
+                          "multis", "steps", "pageSettings"]
         var parts: [String] = []
         var name = "item"
         for key in path {

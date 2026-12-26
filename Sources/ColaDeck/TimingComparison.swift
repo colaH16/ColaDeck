@@ -4,8 +4,7 @@ import Foundation
 /// Names panels and keys the way the editor shows them.
 enum BoardPlace {
     static func label(for id: UUID, in board: Board) -> String {
-        if let index = board.pages.firstIndex(of: id) { return "페이지 \(index + 1)" }
-        return board.folderName(id) ?? "폴더"
+        board.pages.contains(id) ? board.pageLabel(id) : board.folderName(id) ?? "폴더"
     }
 
     /// Adds where a folder is opened from if its name alone is ambiguous.

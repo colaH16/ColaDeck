@@ -19,11 +19,15 @@ struct LockHistoryTests {
         Entry(tile: Tile(title: "이동", symbol: "star", colorIndex: 1), kind: kind, visible: true)
     }
 
-    /// Pages with a visible key at 5 each. The first one is the locked start page, and no key leads on.
+    /// Pages with a visible key at 5 each, all switched on for the lock screen. The first one is the
+    /// locked start page, and no key leads on.
     private func pages(_ count: Int) throws -> Board {
         var board = Board(first: [])
         for _ in 1..<count { _ = try board.addPage() }
-        for page in board.pages { try board.set(key("보임"), at: 5, on: page) }
+        for page in board.pages {
+            try board.set(key("보임"), at: 5, on: page)
+            try board.setPageLocked(page, enabled: true)
+        }
         return board
     }
 
@@ -38,13 +42,15 @@ struct LockHistoryTests {
         LockGrants(restored).exceeds(LockGrants(current))
     }
 
-    private func using(_ board: Board, _ check: (EditorModel, BoardStore) throws -> Void) throws {
+    /// `confirm` answers when a save would open more pages. Undo and redo ask through `historyWarning` instead.
+    private func using(_ board: Board, confirm: @escaping ([String]) -> Bool,
+                       _ check: (EditorModel, BoardStore) throws -> Void) throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = BoardStore(url: dir.appending(path: "board.json"))
         try store.save(board)
-        try check(EditorModel(store: store), store)
+        try check(EditorModel(store: store, confirmPageExposure: confirm), store)
     }
 
     // MARK: Page keys
@@ -64,6 +70,13 @@ struct LockHistoryTests {
             #expect(widens(plain, to: leading))
             #expect(!widens(leading, to: plain))
         }
+
+        // A page that is off for the lock screen stays closed, whatever leads there.
+        var closed = blank
+        try closed.setPageLocked(blank.pages[1], enabled: false)
+        let closedPlain = try setting(key("키"), in: closed)
+        let closedLeading = try setting(key("키", tap: .nextPage), in: closed)
+        #expect(!widens(closedPlain, to: closedLeading))
     }
 
     @Test func anotherDirectionCountsOnlyIfItLeadsToANewPage() throws {
@@ -84,6 +97,7 @@ struct LockHistoryTests {
         let plain = try setting(key("키"), in: board)
         let direct = try setting(key("키", long: .nextPage), in: board)
         #expect(widens(plain, to: direct))
+        #expect(LockGrants(direct).panels(exceeding: LockGrants(plain)) == [board.pages[1], board.pages[2]])
 
         // A second way to pages that can already be reached adds nothing.
         let first = try setting(key("키", tap: .nextPage), in: board)
@@ -165,7 +179,8 @@ struct LockHistoryTests {
     @Test func undoAsksBeforeAPageKeyReturns() throws {
         for entry in [key("키", tap: .nextPage), key("키", long: .previousPage)] {
             let board = try setting(entry, in: try pages(2))
-            try using(board) { (model, store) throws in
+            // Withdrawing a page key opens nothing, so the save must not depend on consent.
+            try using(board, confirm: { _ in false }) { (model, store) throws in
                 model.select(1)
                 model.draft.action = nil
                 model.draft.longAction = nil
@@ -187,11 +202,24 @@ struct LockHistoryTests {
 
     @Test func redoAsksBeforeAPageKeyReturns() throws {
         let board = try setting(key("키"), in: try pages(2))
-        try using(board) { (model, store) throws in
+        let other = board.pageLabel(board.pages[1])
+        var isGiven = false
+        var asked: [[String]] = []
+        try using(board, confirm: { labels in
+            asked.append(labels)
+            return isGiven
+        }) { (model, store) throws in
             model.select(1)
             model.draft.action = .nextPage
             model.saveDraft()
+            #expect(asked == [[other]] && model.isDirty && model.layout == board)
+            #expect(try store.load() == board)
+
+            isGiven = true
+            model.saveDraft()
             let leading = model.layout
+            #expect(asked == [[other], [other]] && !model.isDirty)
+            #expect(leading.reachableLockedPages == Set(board.pages))
             model.undo()
             #expect(model.historyWarning == nil && model.layout == board)
 
@@ -203,12 +231,13 @@ struct LockHistoryTests {
             model.confirmHistory()
             #expect(model.layout == leading)
             #expect(try store.load() == leading)
+            #expect(asked.count == 2) // Redo has its own question and does not ask twice.
         }
     }
 
     @Test func swappingAPageKeyAsksNothing() throws {
         let board = try setting(key("키", tap: .nextPage), in: try pages(2))
-        try using(board) { model, _ in
+        try using(board, confirm: { _ in false }) { model, _ in
             #expect(model.acceptDrop([model.dragPayload(for: 1)], at: 5))
             let swapped = model.layout
             model.undo()

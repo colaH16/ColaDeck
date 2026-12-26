@@ -12,13 +12,15 @@ private extension Entry {
 struct InputTabTests {
     private let server = UUID()
 
-    private func usingStore(_ check: (EditorModel, BoardStore) throws -> Void) throws {
+    /// Only with `allowingExposure` may a save open a page to the lock screen.
+    private func usingStore(allowingExposure: Bool = false,
+                            _ check: (EditorModel, BoardStore) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = BoardStore(url: folder.appending(path: "board.json"))
         try store.save(Board(first: []))
-        try check(EditorModel(store: store), store)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in allowingExposure }), store)
     }
 
     private var sensor: KeyDisplay {
@@ -36,7 +38,19 @@ struct InputTabTests {
         return entry
     }
 
-    /// Like `saveNavigationKey`, but a folder also gets a visible key, so that it shows while locked.
+    /// Opens the page to the lock screen with a visible key at 14, so that hiding another key leaves it open.
+    private func openPageToLockScreen(in model: EditorModel) {
+        let index = model.selection
+        model.select(14)
+        model.draft.title = "보임"
+        model.draft.visible = true
+        model.saveDraft()
+        #expect(model.setPageLocked(model.page, enabled: true))
+        model.select(index)
+    }
+
+    /// Like `saveNavigationKey`, but the key also shows while locked: a folder gets a visible key, and the
+    /// page is opened to the lock screen. Needs a model that allows this.
     private func saveVisibleNavigationKey(_ kind: KeyKind, in model: EditorModel) throws -> Entry {
         _ = try saveNavigationKey(kind, in: model)
         if kind == .folder {
@@ -49,6 +63,9 @@ struct InputTabTests {
         }
         let entry = try #require(model.selectedEntry)
         #expect(entry.kind == kind && entry.visible && entry.display?.showLocked == true && !model.isDirty)
+        #expect(model.layout.slots(model.page, locked: true)[0] == nil) // The page is still off.
+        #expect(model.setPageLocked(model.page, enabled: true))
+        #expect(model.selectedEntry == entry && !model.isDirty)
         #expect(model.layout.slots(model.page, locked: true)[0] == entry)
         return entry
     }
@@ -139,11 +156,12 @@ struct InputTabTests {
     }
 
     @Test func lockedPreviewCannotChangeInputs() throws {
-        try usingStore { model, _ in
+        try usingStore(allowingExposure: true) { model, _ in
             model.draft.title = "이동"
             model.draft.visible = true
             model.draft.action = .nextPage
             model.saveDraft()
+            #expect(model.setPageLocked(model.page, enabled: true))
             let layout = model.layout
             model.activeProfile = .locked
             var modeSwitch = InputModeSwitch()
@@ -221,8 +239,9 @@ struct InputTabTests {
 
     @Test(arguments: [KeyKind.folder, .previous, .next])
     func addingALongPressConvertsWithoutLockPermission(kind: KeyKind) throws {
-        try usingStore { model, store in
+        try usingStore(allowingExposure: true) { model, store in
             let saved = try saveNavigationKey(kind, in: model)
+            openPageToLockScreen(in: model)
             let tap = model.draft.shownAction(longPress: false)
             var draft = model.draft
             draft.becomeRegular()
@@ -238,14 +257,15 @@ struct InputTabTests {
             let stored = try #require(board.slots(model.page)[0])
             #expect(stored.kind == .regular && stored.action == tap && stored.longAction == .obs(.launch))
             #expect(stored.child == nil && !stored.visible)
-            #expect(board.slots(model.page, locked: true)[0] == nil)
+            let shown = board.slots(model.page, locked: true)
+            #expect(shown[0] == nil && shown[14] != nil) // Hidden by itself, not by its page.
             if let child = saved.child { #expect(board.references(to: child).count == 1) }
         }
     }
 
     @Test(arguments: [KeyKind.folder, .previous, .next])
     func holdConvertsOnlyWithItsAction(kind: KeyKind) throws {
-        try usingStore { model, _ in
+        try usingStore(allowingExposure: true) { model, _ in
             let saved = try saveVisibleNavigationKey(kind, in: model)
             var modeSwitch = InputModeSwitch()
             model.chooseInput(.hold, with: &modeSwitch)
@@ -266,7 +286,7 @@ struct InputTabTests {
 
     @Test(arguments: [KeyKind.folder, .previous, .next])
     func unfinishedChoicesNeverConvertNavigationKeys(kind: KeyKind) throws {
-        try usingStore { model, store in
+        try usingStore(allowingExposure: true) { model, store in
             let saved = try saveVisibleNavigationKey(kind, in: model)
             var modeSwitch = InputModeSwitch()
             for service in [ActionService.ha, .discord, .obs, .folder, .local(.app), .local(.url)] {
@@ -295,7 +315,7 @@ struct InputTabTests {
     @Test func choosingTheCurrentActionAgainChangesNothing() throws {
         let services: [(KeyKind, ActionService)] = [(.previous, .previousPage), (.next, .nextPage)]
         for (kind, service) in services {
-            try usingStore { model, _ in
+            try usingStore(allowingExposure: true) { model, _ in
                 _ = try saveVisibleNavigationKey(kind, in: model)
                 var modeSwitch = InputModeSwitch()
                 model.chooseService(.obs, longPress: false, with: &modeSwitch)
@@ -315,7 +335,7 @@ struct InputTabTests {
     }
 
     @Test func folderKeyKeepsItsKindForAnotherFolderButNotForALongPress() throws {
-        try usingStore { model, _ in
+        try usingStore(allowingExposure: true) { model, _ in
             let saved = try saveVisibleNavigationKey(.folder, in: model)
             let child = try #require(saved.child)
             let other = try #require(model.createFolder(name: "다른 폴더"))
@@ -337,7 +357,7 @@ struct InputTabTests {
 
     @Test func pickedFileConvertsAPageKeyOnlyWhenUsable() throws {
         for longPress in [false, true] {
-            try usingStore { model, _ in
+            try usingStore(allowingExposure: true) { model, _ in
                 _ = try saveVisibleNavigationKey(.next, in: model)
                 let file = LocalAction.file("/a/b.txt")
                 let pick = LocalPick(file, longPress: longPress, in: model)
@@ -356,7 +376,7 @@ struct InputTabTests {
 
     @Test(arguments: [KeyKind.folder, .previous, .next])
     func returningFromReadOnlyRestoresNavigationKeys(kind: KeyKind) throws {
-        try usingStore { model, _ in
+        try usingStore(allowingExposure: true) { model, _ in
             let saved = try saveVisibleNavigationKey(kind, in: model)
             var modeSwitch = InputModeSwitch()
             model.chooseInput(.readOnly, with: &modeSwitch)

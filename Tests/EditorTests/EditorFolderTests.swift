@@ -8,14 +8,16 @@ import DeckCore
 struct EditorFolderTests {
     private let server = UUID()
 
-    private func usingStore(_ check: (EditorModel, BoardStore, URL) throws -> Void) throws {
+    /// Only with `allowingExposure` may a save open a page to the lock screen.
+    private func usingStore(allowingExposure: Bool = false,
+                            _ check: (EditorModel, BoardStore, URL) throws -> Void) throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appending(path: "board.json")
         let store = BoardStore(url: url)
         try store.save(Board(first: []))
-        try check(EditorModel(store: store), store, url)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in allowingExposure }), store, url)
     }
 
     private func save(_ model: EditorModel, at index: Int, _ edit: (inout TileDraft) -> Void) {
@@ -291,7 +293,7 @@ struct EditorFolderTests {
     }
 
     @Test func lockedPreviewReachesPresetsOnlyThroughTheirClimate() throws {
-        try usingStore { model, _, _ in
+        try usingStore(allowingExposure: true) { model, _, _ in
             let root = model.page
             save(model, at: 3) { $0.visible = true; $0.ha = climate("a", locked: true) }
             let folder = try #require(folderID(model.selectedEntry?.longAction))
@@ -300,8 +302,16 @@ struct EditorFolderTests {
             #expect(model.page == folder)
             save(model, at: 1) { $0.visible = true; $0.preset = preset("scene.cool", title: "냉방", locked: true) }
 
+            // While the page is off, no permission of its keys leads anywhere.
             model.activeProfile = .locked
-            #expect(model.page == root && !model.canGoBack)
+            #expect(model.page == root && model.occupiedCount == 0)
+            model.follow(3, longPress: true)
+            #expect(model.page == root)
+            model.activeProfile = .normal
+            #expect(model.setPageLocked(root, enabled: true))
+
+            model.activeProfile = .locked
+            #expect(model.page == root && !model.canGoBack && model.occupiedCount == 2)
             model.navigate(to: folder)
             #expect(model.page == root)
             model.follow(4)
@@ -317,6 +327,7 @@ struct EditorFolderTests {
             model.activeProfile = .normal
             save(model, at: 3) { $0.ha?.controlLocked = false }
             model.activeProfile = .locked
+            #expect(model.tile(at: 3) != nil) // Still shown, only the way into its folder is gone.
             model.follow(3, longPress: true)
             #expect(model.page == root)
         }

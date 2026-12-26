@@ -21,7 +21,7 @@ struct BoardDiagnostic: Identifiable, Equatable, Sendable {
         }
     }
 
-    static let targetVersion = 5
+    static let targetVersion = 6
 
     /// Identifies the attempt inside the UI. It is not part of the summary.
     let id = UUID()
@@ -132,7 +132,7 @@ struct BoardDiagnostic: Identifiable, Equatable, Sendable {
     }
 
     private static let structuralWords: Set<String> = [
-        "board", "layout", "page", "pages", "panel", "panels", "slot", "slots", "entry", "entries",
+        "board", "layout", "page", "pages", "pagesettings", "panel", "panels", "slot", "slots", "entry", "entries",
         "key", "keys", "folder", "multis", "steps", "preset", "presets", "action", "tile", "child", "index", "depth",
         "item", "presetpositions", "normal", "locked"
     ]

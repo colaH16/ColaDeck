@@ -2,7 +2,8 @@ import XCTest
 import Foundation
 @testable import DeckCore
 
-/// `Board.timing` and `Entry.cancelOverride` are optional additions to v5.
+/// `Board.timing` and `Entry.cancelOverride` were optional additions to v5. Converting a file to v6
+/// stores the timing that a missing value stood for.
 final class TimingStorageTests: XCTestCase {
     private let folder = FileManager.default.temporaryDirectory
         .appending(path: "TimingStorageTests-\(UUID().uuidString)")
@@ -58,8 +59,14 @@ final class TimingStorageTests: XCTestCase {
         try FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false)).sorted()
     }
 
+    /// The contents of every backup.
+    private func backups() throws -> [Data] {
+        try names().filter { $0.hasSuffix(".backup") }.map { try Data(contentsOf: folder.appending(path: $0)) }
+    }
+
     private func storedBoard() throws -> [String: Any] {
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(root["version"] as? Int, 6)
         return try XCTUnwrap(root["board"] as? [String: Any])
     }
 
@@ -90,12 +97,13 @@ final class TimingStorageTests: XCTestCase {
         ["recognition": recognition, "cancellation": cancellation, "cancellationEnabled": enabled]
     }
 
-    /// The file must be rejected and stay as it is, even when saving.
+    /// The file must be rejected and stay as it is, even when saving, without a new backup.
     private func assertRejected(
         _ data: Data, _ code: String, _ stage: String, version: Int = 5, location: String? = nil,
         _ name: String, line: UInt = #line
     ) throws {
         try data.write(to: url)
+        let files = try names()
         XCTAssertThrowsError(try store.load(), name, line: line) {
             let failure = $0 as? BoardMigrationFailure
             XCTAssertEqual(failure?.code, code, name, line: line)
@@ -105,7 +113,7 @@ final class TimingStorageTests: XCTestCase {
         }
         XCTAssertThrowsError(try store.save(Board(first: [])), name, line: line)
         XCTAssertEqual(try Data(contentsOf: url), data, name, line: line)
-        XCTAssertEqual(try names(), ["board.json"], name, line: line)
+        XCTAssertEqual(try names(), files, name, line: line)
     }
 
     // MARK: - Settings
@@ -200,19 +208,20 @@ final class TimingStorageTests: XCTestCase {
         XCTAssertEqual(stored["cancellationEnabled"] as? Bool, settings.cancellationEnabled, line: line)
     }
 
-    func testStoredDefaultsEqualMissingOnesAndAreNotRewritten() throws {
+    func testConversionStoresMissingDefaultsLikeExplicitOnes() throws {
         for (common, defaults) in [(true, oldDefaults), (false, LongPressSettings())] {
             let original = try editBoard(Self.oldV5) { $0["usesCommonTiming"] = common }
             try original.write(to: url)
             let missing = try store.load()
-            XCTAssertEqual(try Data(contentsOf: url), original)
+            try assertStored(defaults)
             let explicit = try editBoard(Self.oldV5) {
                 $0["usesCommonTiming"] = common
                 $0["timing"] = timing(defaults.recognition, defaults.cancellation)
             }
             try explicit.write(to: url)
             XCTAssertEqual(try store.load(), missing)
-            XCTAssertEqual(try Data(contentsOf: url), explicit)
+            try assertStored(defaults)
+            for source in [original, explicit] { XCTAssertTrue(try backups().contains(source)) }
 
             // Changing the settings back is the same as never changing them.
             var board = missing
@@ -286,16 +295,18 @@ final class TimingStorageTests: XCTestCase {
 
     // MARK: - Existing files
 
-    func testV5WithoutTheNewFieldsKeepsItsBytesIDsAndGrants() throws {
+    func testV5WithoutTheNewFieldsKeepsItsIDsAndGrants() throws {
         let page = try XCTUnwrap(UUID(uuidString: BoardFixtures.first))
         let presets = try XCTUnwrap(UUID(uuidString: BoardFixtures.child))
         for common in [true, false] {
             let original = try editBoard(Self.oldV5) { $0["usesCommonTiming"] = common }
             try original.write(to: url)
             let loaded = try store.load()
+            XCTAssertTrue(try backups().contains(original))
+            let converted = try Data(contentsOf: url), files = try names()
             XCTAssertEqual(try store.load(), loaded)
-            XCTAssertEqual(try Data(contentsOf: url), original, "Loading must not rewrite the file")
-            XCTAssertEqual(try names(), ["board.json"])
+            XCTAssertEqual(try Data(contentsOf: url), converted, "Only the first load may rewrite the file")
+            XCTAssertEqual(try names(), files)
             XCTAssertEqual(loaded.timing, common ? oldDefaults : LongPressSettings())
             XCTAssertEqual(loaded.usesCommonTiming, common)
             XCTAssertEqual((loaded.slots(page) + loaded.slots(presets)).compactMap { $0?.cancelOverride }, [])
@@ -366,27 +377,31 @@ final class TimingStorageTests: XCTestCase {
     // MARK: - Rejection
 
     func testInvalidTimesAreNeitherSavedNorLoaded() throws {
-        let original = Data(Self.oldV5.utf8)
+        try Data(Self.oldV5.utf8).write(to: url)
+        let loaded = try store.load()
+        let converted = try Data(contentsOf: url)
+        let files = [(5, Self.oldV5), (6, String(decoding: converted, as: UTF8.self))]
         for enabled in [false, true] {
             for (recognition, cancellation) in invalidTimes {
                 let name = "\(recognition), \(cancellation), \(enabled)"
-                try original.write(to: url)
-                let loaded = try store.load()
+                try converted.write(to: url)
                 var board = loaded
                 board.timing = LongPressSettings(recognition: recognition, cancellation: cancellation,
                                                  cancellationEnabled: enabled)
                 XCTAssertThrowsError(try store.save(board, replacing: loaded), name) {
                     XCTAssertEqual($0 as? BoardError, .invalidStructure, name)
                 }
-                XCTAssertEqual(try Data(contentsOf: url), original, name)
+                XCTAssertEqual(try Data(contentsOf: url), converted, name)
 
                 // Also while the board still uses its old timing.
-                for common in [false, true] {
-                    let data = try editBoard(Self.oldV5) {
-                        $0["usesCommonTiming"] = common
-                        $0["timing"] = timing(recognition, cancellation, enabled)
+                for (version, file) in files {
+                    for common in [false, true] {
+                        let data = try editBoard(file) {
+                            $0["usesCommonTiming"] = common
+                            $0["timing"] = timing(recognition, cancellation, enabled)
+                        }
+                        try assertRejected(data, "invalidContent", "validate", version: version, "v\(version) \(name)")
                     }
-                    try assertRejected(data, "invalidContent", "validate", name)
                 }
             }
         }

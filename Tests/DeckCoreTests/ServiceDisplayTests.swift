@@ -183,6 +183,8 @@ final class ServiceDisplayTests: XCTestCase {
         try board.set(preset, at: 1, on: presets)
         try board.set(key(.microphone, locked: true, tap: .folder(presets)), at: 0, on: page)
         try board.set(key(.deafen, locked: true, kind: .next), at: 13, on: page)
+        try board.set(key(), at: 0, on: second)
+        for id in [page, second] { try board.setPageLocked(id, enabled: true) }
 
         try store.save(board)
         let loaded = try store.load()
@@ -191,6 +193,7 @@ final class ServiceDisplayTests: XCTestCase {
             XCTAssertEqual(loaded.destination(from: page, index: 13, locked: locked), second)
         }
         // Showing a state while locked does not open what the key opens.
+        XCTAssertNotNil(loaded.slots(page, locked: true)[0])
         XCTAssertEqual(loaded.destination(from: page, index: 0, locked: false), presets)
         XCTAssertNil(loaded.destination(from: page, index: 0, locked: true))
         XCTAssertFalse(loaded.canEnter(from: page, index: 0, longPress: false, locked: true))
@@ -219,6 +222,7 @@ final class ServiceDisplayTests: XCTestCase {
             for action in [nil, .discord(deafen), .obs(.launch), mute] as [KeyAction?] {
                 let entry = key(service, locked: true, tap: action)
                 try board.set(entry, at: 0, on: page)
+                try board.setPageLocked(page, enabled: true)
                 XCTAssertEqual(board.slots(page, locked: true)[0], entry)
             }
             XCTAssertFalse(deafen.permits(locked: true, visible: true))
@@ -250,6 +254,7 @@ final class ServiceDisplayTests: XCTestCase {
         var link = key(.microphone, locked: true, kind: .folder)
         link.child = target
         try board.set(link, at: 5, on: page)
+        try board.setPageLocked(page, enabled: true)
         XCTAssertEqual(board.slots(page, locked: true)[5], link)
 
         // Editing inside the folder must stay possible, and must not restore the permission later.
@@ -267,6 +272,7 @@ final class ServiceDisplayTests: XCTestCase {
 
     // MARK: - Files
 
+    /// A v5 file is converted once. The current file that results is only read from then on.
     func testFilesWithoutTheNewFieldsStayUnchangedAndInferTheState() throws {
         func entry(_ fields: String) -> String {
             #"{"tile":{"title":"키","symbol":"star","colorIndex":0},"kind":"regular","visible":true,"suppressDefaultLong":false\#(fields)}"#
@@ -284,7 +290,11 @@ final class ServiceDisplayTests: XCTestCase {
         """.utf8)
         try data.write(to: url)
         let board = try store.load()
-        XCTAssertEqual(try Data(contentsOf: url), data)
+        let converted = try Data(contentsOf: url)
+        XCTAssertNotEqual(converted, data)
+        XCTAssertEqual(try StoredBoard(board: converted).version, 6)
+        XCTAssertEqual(try store.load(), board)
+        XCTAssertEqual(try Data(contentsOf: url), converted, "Loading must not rewrite a current file")
 
         let loaded = board.slots(board.normalStart).compactMap { $0 }
         XCTAssertEqual(loaded.map(\.effectiveService), [.microphone, .replay, nil])
@@ -294,7 +304,7 @@ final class ServiceDisplayTests: XCTestCase {
             XCTAssertNil(entry.showStatus)
             XCTAssertNil(entry.tile.subtitle)
         }
-        let encoded = String(decoding: try StoredBoard.encode(board), as: UTF8.self)
+        let encoded = String(decoding: converted, as: UTF8.self)
         for field in ["serviceDisplay", "serviceLocked", "showStatus", "subtitle"] {
             XCTAssertFalse(encoded.contains(field), field)
         }

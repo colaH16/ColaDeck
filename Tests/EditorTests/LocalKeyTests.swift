@@ -269,7 +269,7 @@ struct LocalKeyTests {
 
     // MARK: Editing
 
-    private func usingStore(common: Bool = true, _ check: (EditorModel, BoardStore) throws -> Void) throws {
+    private func usingStore(common: Bool = true, allowingExposure: Bool = false, _ check: (EditorModel, BoardStore) throws -> Void) throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -277,7 +277,7 @@ struct LocalKeyTests {
         var board = Board(first: [])
         board.usesCommonTiming = common
         try store.save(board)
-        try check(EditorModel(store: store), store)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in allowingExposure }), store)
     }
 
     private func set(_ model: EditorModel, _ action: LocalAction, longPress: Bool = false) {
@@ -407,12 +407,14 @@ struct LocalKeyTests {
     }
 
     @Test func lockedPreviewOffersNothingToRun() throws {
-        try usingStore { model, _ in
+        try usingStore(allowingExposure: true) { model, _ in
             set(model, play)
             set(model, app, longPress: true)
             model.draft.visible = true
             model.saveDraft()
+            #expect(model.setPageLocked(model.page, enabled: true))
             model.activeProfile = .locked
+            #expect(model.selectedEntry?.action != nil)
             let page = model.page
             for longPress in [false, true] {
                 #expect(!model.linkOpens(0, longPress: longPress))

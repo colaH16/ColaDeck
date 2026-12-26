@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import DeckCore
 
-/// Local actions in v5 boards. The targets do not exist: only their syntax is checked on load.
+/// Local actions in v6 boards. The targets do not exist: only their syntax is checked on load.
 final class LocalBoardTests: XCTestCase {
     private let folder = FileManager.default.temporaryDirectory.appending(path: "LocalBoardTests-\(UUID().uuidString)")
     private var url: URL { folder.appending(path: "board.json") }
@@ -56,7 +56,7 @@ final class LocalBoardTests: XCTestCase {
         try data.write(to: url)
         XCTAssertThrowsError(try store.load(), name, line: line) { error in
             let failure = error as? BoardMigrationFailure
-            XCTAssertEqual(failure?.sourceVersion, 5, name, line: line)
+            XCTAssertEqual(failure?.sourceVersion, 6, name, line: line)
             XCTAssertEqual(failure?.location, "panels[0].slots[0]", name, line: line)
             let text = String(reflecting: error)
             XCTAssertFalse(text.contains("Secret") || text.contains("Missing-ColaDeck"), text, line: line)
@@ -75,7 +75,7 @@ final class LocalBoardTests: XCTestCase {
                 XCTAssertEqual(try store.load(), saved)
                 XCTAssertEqual(try store.load().slots(saved.normalStart)[0], entry)
                 XCTAssertEqual(try Data(contentsOf: url), data, "Loading must not rewrite the file")
-                XCTAssertEqual(try storedVersion(), 5)
+                XCTAssertEqual(try storedVersion(), 6)
             }
         }
     }
@@ -136,15 +136,16 @@ final class LocalBoardTests: XCTestCase {
     }
 
     func testMigratedBoardKeepsAddedLocalActionsWithoutDowngrade() throws {
-        for fixture in [BoardFixtures.v2, BoardFixtures.v3, BoardFixtures.v4] {
+        for fixture in [BoardFixtures.v2, BoardFixtures.v3, BoardFixtures.v4, BoardFixtures.v5] {
             try Data(fixture.utf8).write(to: url)
             let migrated = try store.load()
+            XCTAssertEqual(try storedVersion(), 6)
             var edited = migrated
             let page = edited.pages[0]
             try edited.set(entry(.local(.media(.next)), long: .local(.app(app))), at: 5, on: page)
             try store.save(edited, replacing: migrated)
             XCTAssertEqual(try store.load(), edited)
-            XCTAssertEqual(try storedVersion(), 5)
+            XCTAssertEqual(try storedVersion(), 6)
             for index in 0..<15 where index != 5 {
                 XCTAssertEqual(try store.load().slots(page)[index], migrated.slots(page)[index])
             }

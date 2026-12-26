@@ -75,9 +75,11 @@ private func key(_ display: KeyDisplay?, _ action: KeyAction? = nil, visible: Bo
     return entry
 }
 
+/// One page that is switched on for the lock screen, which takes at least one visible key.
 private func makeBoard(_ entries: Entry...) throws -> Board {
     var board = Board(first: [])
     for (index, entry) in entries.enumerated() { try board.set(entry, at: index, on: board.normalStart) }
+    try board.setPageLocked(board.normalStart, enabled: true)
     return board
 }
 
@@ -147,6 +149,14 @@ private func makeScreen(_ session: ConsoleSession, _ board: Board) -> DeviceScre
 
         live.transition(to: .unknown, board: board)
         #expect(live.display(at: 0, board: board) == nil && live.display(at: 1, board: board) == nil)
+        #expect(live.page == nil && live.entries.allSatisfy { $0 == nil })
+
+        // The permission of a key is not enough on a page that is off for the lock screen.
+        var closed = board
+        try closed.setPageLocked(board.normalStart, enabled: false)
+        live.transition(to: .locked, board: closed)
+        #expect(live.page == nil && live.entries.allSatisfy { $0 == nil })
+        #expect(live.display(at: 1, board: closed) == nil)
     }
 
     @Test func actionLabelDoesNotRevealTheHiddenEntity() throws {
@@ -220,6 +230,7 @@ private func makeScreen(_ session: ConsoleSession, _ board: Board) -> DeviceScre
             return
         }
         try board.set(key(rig.display(.temperature, showLocked: true)), at: 9, on: folder)
+        try board.setPageLocked(home, enabled: true)
 
         var live = makeScreen(.locked, board)
         let opened = live.open(0, longPress: true, board: board)

@@ -13,6 +13,17 @@ public enum BoardError: Error, Equatable, Sendable {
     case unknownMulti
     /// Keys still run the multi-action; see `Board.multiReferences(to:)`.
     case multiInUse
+    /// Multi-actions, even unused ones, still end in the page; see `Board.multis(toPage:)`.
+    case pageInUse
+    /// The normal start and the active locked start cannot be deleted.
+    case protectedStart
+    /// Only a page that is switched on for the lock screen can be the locked start.
+    case pageNotLocked
+    /// A page without visible keys cannot be switched on for the lock screen.
+    case noLockableKeys
+    case duplicatePageName
+    /// The name reads like the number shown for unnamed pages, such as "페이지 2".
+    case reservedPageName
     case panelLimitExceeded
     case depthLimitExceeded
     case invalidStructure
@@ -45,6 +56,8 @@ public struct Entry: Codable, Equatable, Sendable {
     /// Whether to caption the key with its ordinary status; nil means yes.
     /// A second caption in `tile` always takes its place.
     public var showStatus: Bool? = nil
+    /// Why an imported key does nothing yet. Regular keys only; `Board.set` clears it once the key has an action.
+    public var importIssue: ImportIssue? = nil
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -95,6 +108,91 @@ public struct Board: Codable, Equatable, Sendable {
         }
     }
 
+    /// Names and lock settings of the root pages, stored since v6. Every field is required, and every
+    /// page has exactly one record.
+    private struct PageSettings: Codable, Equatable, Sendable {
+        struct Page: Codable, Equatable, Sendable {
+            let id: UUID
+            /// Empty for a page that is shown by its number.
+            var name = ""
+            /// Switched on for the lock screen, whether or not a locked route leads there.
+            var locked = false
+        }
+
+        /// False means that nothing is shown while locked. `Board.lockedStart` is then only a leftover.
+        var hasLockedStart: Bool
+        /// In page order once validated.
+        var pages: [Page]
+    }
+
+    /// Collects the panels that keys lead to, and the page steps offered by each of them. Steps are
+    /// relative to the root page the user came from, so a shared folder needs only one visit.
+    private struct Walk {
+        let panels: [UUID: Panel]
+        /// The folder at the end of each multi-action. Empty while locked, when none of them runs.
+        let listFolders: [UUID: UUID]
+        let locked: Bool
+        /// Has a value for exactly the visited panels.
+        private(set) var steps: [UUID: Set<Int>] = [:]
+
+        init(_ board: Board, locked: Bool) {
+            panels = Dictionary(board.panels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            listFolders = locked ? [:] : Dictionary(
+                board.multis.compactMap { list in list.folder.map { (list.id, $0) } },
+                uniquingKeysWith: { first, _ in first }
+            )
+            self.locked = locked
+        }
+
+        @discardableResult
+        mutating func visit(_ id: UUID) -> Set<Int> {
+            if let finished = steps[id] { return finished }
+            steps[id] = [] // Ends cycles in unchecked boards.
+            var found: Set<Int> = []
+            for case let entry? in panels[id]?.slots ?? [] where !locked || entry.visible {
+                for longPress in [false, true] {
+                    if let step = entry.pageStep(longPress: longPress) { found.insert(step) }
+                    if let list = entry.multi(longPress: longPress), let folder = listFolders[list] {
+                        found.formUnion(visit(folder))
+                    }
+                    guard let link = entry.link(longPress: longPress), let target = panels[link],
+                          !locked || Board.opensWhileLocked(entry, target, longPress: longPress)
+                    else { continue }
+                    found.formUnion(visit(link))
+                }
+            }
+            steps[id] = found
+            return found
+        }
+
+        /// Visits every root page that `start` leads to, stepping through `order` with wraparound.
+        mutating func roots(from start: UUID, in order: [UUID]) -> Set<UUID> {
+            var reached: Set<Int> = []
+            var queue = order.firstIndex(of: start).map { [$0] } ?? []
+            while let index = queue.popLast() {
+                guard reached.insert(index).inserted else { continue }
+                queue += visit(order[index]).map { (index + $0 + order.count) % order.count }
+            }
+            return Set(reached.map { order[$0] })
+        }
+    }
+
+    /// Everything that visible keys lead to from the active locked start.
+    private struct LockedGraph: Sendable {
+        var roots: Set<UUID> = []
+        /// The roots and the folders below them.
+        var panels: Set<UUID> = []
+        /// The first reachable panel that opens each folder.
+        var parents: [UUID: UUID] = [:]
+    }
+
+    /// Derived by `validated()`, so it plays no part in comparing boards.
+    private struct LockedCache: Equatable, Sendable {
+        var graph: LockedGraph?
+
+        static func == (_: LockedCache, _: LockedCache) -> Bool { true }
+    }
+
     private static let slotCount = 15
     /// Limits pages and ordinary folders when an edit adds a panel, and all panels of files from
     /// before v5. Climate preset folders count only toward `maxStoredPanels`.
@@ -105,13 +203,20 @@ public struct Board: Codable, Equatable, Sendable {
     /// One more than before v5, because converted climate presets open as a folder.
     private static let maxDepth = legacyMaxDepth + 1
     private static let maxNameLength = 64
+    /// Precedes the number of an unnamed page.
+    private static let pageWord = "페이지"
     private static let blankSlots = [Entry?](repeating: nil, count: slotCount)
     private static let firstPageID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     /// Root pages in navigation order.
     public private(set) var pages: [UUID]
     public private(set) var normalStart: UUID
+    /// Always a root page, but only in effect while `activeLockedStart` is not nil.
     public private(set) var lockedStart: UUID
+    /// Nil only in files from before v6, until `migratePageSettings()`. `validated()` rejects that.
+    private var pageSettings: PageSettings?
+    /// Not stored. Edits replace it by ending in `validated()`.
+    private var lockedCache = LockedCache()
     /// False for boards converted from v2 through v4, which keep their old timing until the user switches.
     public var usesCommonTiming = true
     /// While `usesCommonTiming` is false, this is only what the switch would start with.
@@ -134,13 +239,14 @@ public struct Board: Codable, Equatable, Sendable {
     private var storedMultis: [MultiAction]?
 
     private enum CodingKeys: String, CodingKey {
-        case pages, normalStart, lockedStart, usesCommonTiming
+        case pages, normalStart, lockedStart, pageSettings, usesCommonTiming
         case storedTiming = "timing"
         case panels
         case storedMultis = "multis"
     }
 
     /// Creates a single root page of hidden regular keys, ignoring tiles past the last slot.
+    /// The page is off for the lock screen, and there is no active locked start.
     /// Invalid tiles are kept rather than lost, and are reported by `validated()`.
     public init(first: [Tile?]) {
         var slots = Self.blankSlots
@@ -150,7 +256,67 @@ public struct Board: Codable, Equatable, Sendable {
         pages = [Self.firstPageID]
         normalStart = Self.firstPageID
         lockedStart = Self.firstPageID
+        pageSettings = PageSettings(hasLockedStart: false, pages: [PageSettings.Page(id: Self.firstPageID)])
         panels = [Panel(id: Self.firstPageID, slots: slots)]
+    }
+
+    // MARK: - Pages
+
+    var hasPageSettings: Bool { pageSettings != nil }
+
+    /// The page shown first while locked, or nil if nothing is shown then.
+    public var activeLockedStart: UUID? {
+        pageSettings?.hasLockedStart == true ? lockedStart : nil
+    }
+
+    /// The pages switched on for the lock screen in page order, even those that no locked route leads to.
+    /// While locked, page keys step through these only.
+    public var lockedPages: [UUID] {
+        pageSettings?.pages.filter(\.locked).map(\.id) ?? []
+    }
+
+    /// The pages that visible keys lead to from the active locked start, including itself.
+    public var reachableLockedPages: Set<UUID> { lockedGraph.roots }
+
+    /// The name given by the user. Nil for unnamed pages, folders and unknown IDs.
+    public func pageName(_ id: UUID) -> String? {
+        pageSettings?.pages.first { $0.id == id }.flatMap { $0.name.isEmpty ? nil : $0.name }
+    }
+
+    /// The name of a page, or its current number if it has none.
+    public func pageLabel(_ id: UUID) -> String {
+        if let name = pageName(id) { return name }
+        if let index = pages.firstIndex(of: id) { return "\(Self.pageWord) \(index + 1)" }
+        return folderName(id) ?? "찾을 수 없는 페이지"
+    }
+
+    /// How many keys of a page may show while locked, whether or not the page is switched on.
+    /// Counts page keys, and folder keys by what is inside. Zero for anything but a root page.
+    public func lockableKeyCount(_ id: UUID) -> Int {
+        guard pages.contains(id) else { return 0 }
+        return panel(id)?.slots.filter { $0?.visible == true }.count ?? 0
+    }
+
+    /// Whether a key on this page, or in a folder it leads to, moves to another page.
+    /// While locked, only pages that are switched on count, but this one need not be reachable.
+    public func hasPageExit(_ id: UUID, locked: Bool) -> Bool {
+        let order = locked ? lockedPages : pages
+        guard order.contains(id) else { return false }
+        var walk = Walk(self, locked: locked)
+        let steps = walk.visit(id)
+        if order.count > 1, !steps.isEmpty { return true }
+        guard !locked else { return false }
+        let leaving = Set(multis.filter { $0.folder == nil && $0.destination != nil && $0.destination != id }.map(\.id))
+        return panels.contains { panel in
+            walk.steps[panel.id] != nil && panel.slots.contains { entry in
+                entry?.multis.contains(where: leaving.contains) == true
+            }
+        }
+    }
+
+    /// The multi-actions that end in this page, whether or not a key runs them.
+    public func multis(toPage page: UUID) -> [MultiAction] {
+        multis.filter { list in list.steps.contains { $0.command == .page(page) } }
     }
 
     // MARK: - Queries
@@ -214,7 +380,7 @@ public struct Board: Codable, Equatable, Sendable {
     public func slots(_ id: UUID, locked: Bool = false) -> [Entry?] {
         guard let panel = panel(id), panel.slots.count == Self.slotCount else { return Self.blankSlots }
         guard locked else { return panel.slots }
-        guard isOpenWhileLocked(id) else { return Self.blankSlots }
+        guard lockedGraph.panels.contains(id) else { return Self.blankSlots }
         return panel.slots.map { entry in entry?.visible == true ? entry : nil }
     }
 
@@ -258,71 +424,121 @@ public struct Board: Codable, Equatable, Sendable {
     /// The accounts whose usage is shown by keys on any page or in a folder reachable from one.
     /// Keys that only refresh usage do not count, and `.all` is never included.
     /// While locked, only visible keys with a chosen state and its lock permission count, and only
-    /// on pages that visible keys lead to from `lockedStart`.
+    /// where visible keys lead to from `activeLockedStart`.
     public func quotaAccounts(locked: Bool) -> Set<QuotaTarget> {
-        let known = Dictionary(panels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let reached: Set<UUID>
+        if locked {
+            reached = lockedGraph.panels
+        } else {
+            var walk = Walk(self, locked: false)
+            for page in pages { walk.visit(page) }
+            reached = Set(walk.steps.keys)
+        }
         var accounts: Set<QuotaTarget> = []
-        /// The page steps offered by each visited panel and the folders it opens. They are relative
-        /// to the root page the user came from, so a shared folder needs only one visit.
-        var steps: [UUID: Set<Int>] = [:]
-
-        func visit(_ id: UUID) -> Set<Int> {
-            if let finished = steps[id] { return finished }
-            steps[id] = [] // Ends cycles in unchecked boards.
-            var found: Set<Int> = []
-            for case let entry? in known[id]?.slots ?? [] {
+        for panel in panels where reached.contains(panel.id) {
+            for case let entry? in panel.slots {
                 let isShown = !locked || (entry.visible && entry.serviceDisplay != nil && entry.serviceLocked == true)
                 if isShown, let account = entry.effectiveService?.quotaTarget { accounts.insert(account) }
-                for longPress in [false, true] {
-                    if !locked || entry.visible, let step = entry.pageStep(longPress: longPress) { found.insert(step) }
-                    // Multi-actions never run while locked.
-                    if !locked, let folder = entry.multi(longPress: longPress).flatMap(multi)?.folder {
-                        found.formUnion(visit(folder))
-                    }
-                    // The rule of `canEnter`, without searching a route to `id` again: the walk is one.
-                    guard let target = entry.link(longPress: longPress).flatMap({ known[$0] }),
-                          !locked || Self.opensWhileLocked(entry, target, longPress: longPress)
-                    else { continue }
-                    found.formUnion(visit(target.id))
-                }
             }
-            steps[id] = found
-            return found
-        }
-
-        guard locked else {
-            for page in pages { _ = visit(page) }
-            return accounts
-        }
-        var reached: Set<Int> = []
-        var queue = pages.indices.filter { pages[$0] == lockedStart }
-        while let index = queue.popLast() {
-            guard reached.insert(index).inserted else { continue }
-            queue += visit(pages[index]).map { (index + $0 + pages.count) % pages.count }
         }
         return accounts
     }
 
     // MARK: - Edits
 
+    /// Adds an unnamed page at the end, off for the lock screen.
     public mutating func addPage() throws -> UUID {
         let id = UUID()
         var draft = self
-        draft.pages.append(id)
+        draft.appendPages([id])
         try draft.add([Panel(id: id)])
         self = try draft.validated()
         return id
     }
 
-    /// Start pages must be root pages.
+    /// Start pages must be root pages, and the locked one must also be switched on for the lock screen.
     public mutating func setStart(_ page: UUID, locked: Bool) throws {
+        guard !locked else { return try setLockedStart(page) }
         guard pages.contains(page) else { throw BoardError.unknownPage }
         var draft = self
-        if locked {
-            draft.lockedStart = page
-        } else {
-            draft.normalStart = page
+        draft.normalStart = page
+        self = try draft.validated()
+    }
+
+    /// Nil shows nothing while locked, but leaves the pages that are switched on as they are.
+    public mutating func setLockedStart(_ id: UUID?) throws {
+        var draft = self
+        if let id {
+            guard pages.contains(id) else { throw BoardError.unknownPage }
+            guard lockedPages.contains(id) else { throw BoardError.pageNotLocked }
+            draft.lockedStart = id
         }
+        draft.pageSettings?.hasLockedStart = id != nil
+        self = try draft.validated()
+    }
+
+    /// Switches a page on or off for the lock screen. Without an active locked start, a page that is
+    /// switched on becomes it. Switching off the active one leaves none; no other page takes its place.
+    public mutating func setPageLocked(_ id: UUID, enabled: Bool) throws {
+        guard pages.contains(id) else { throw BoardError.unknownPage }
+        guard !enabled || lockableKeyCount(id) > 0 else { throw BoardError.noLockableKeys }
+        var draft = self
+        draft.updatePage(id) { $0.locked = enabled }
+        if enabled, activeLockedStart == nil {
+            draft.lockedStart = id
+            draft.pageSettings?.hasLockedStart = true
+        } else if !enabled, activeLockedStart == id {
+            draft.pageSettings?.hasLockedStart = false
+        }
+        self = try draft.validated()
+    }
+
+    /// Brings back the lock settings of `earlier` that validation dropped between the edits of a single
+    /// save, for pages that have visible keys again. Switches on nothing that was off in `earlier`.
+    /// Only for edits that never change these settings themselves.
+    public mutating func keepLockedPages(of earlier: Board) throws {
+        let known = Set(lockedPages)
+        let lost = earlier.lockedPages.filter { !known.contains($0) && lockableKeyCount($0) > 0 }
+        guard !lost.isEmpty else { return }
+        var draft = self
+        for id in lost { draft.updatePage(id) { $0.locked = true } }
+        if activeLockedStart == nil, let start = earlier.activeLockedStart, lost.contains(start) {
+            draft.lockedStart = start
+            draft.pageSettings?.hasLockedStart = true
+        }
+        self = try draft.validated()
+    }
+
+    /// A blank name returns the page to its number. Other names must be unique, ignoring case and
+    /// character width, and must not look like a number that any page could have.
+    public mutating func renamePage(_ id: UUID, to name: String) throws {
+        guard pages.contains(id) else { throw BoardError.unknownPage }
+        var draft = self
+        draft.updatePage(id) { $0.name = name }
+        self = try draft.validated()
+    }
+
+    /// `index` is the position the page has afterwards.
+    public mutating func movePage(_ id: UUID, to index: Int) throws {
+        guard let source = pages.firstIndex(of: id) else { throw BoardError.unknownPage }
+        guard pages.indices.contains(index) else { throw BoardError.invalidIndex }
+        var draft = self
+        draft.pages.remove(at: source)
+        draft.pages.insert(id, at: index)
+        self = try draft.validated()
+    }
+
+    /// Deletes a page and its keys, but not the folders and multi-actions they use.
+    public mutating func deletePage(_ id: UUID) throws {
+        guard pages.contains(id) else { throw BoardError.unknownPage }
+        guard id != normalStart, id != activeLockedStart else { throw BoardError.protectedStart }
+        guard multis(toPage: id).isEmpty else { throw BoardError.pageInUse }
+        var draft = self
+        draft.pages.removeAll { $0 == id }
+        draft.panels.removeAll { $0.id == id }
+        draft.pageSettings?.pages.removeAll { $0.id == id }
+        // Not in effect here, but it must stay a root page.
+        if lockedStart == id { draft.lockedStart = normalStart }
         self = try draft.validated()
     }
 
@@ -351,6 +567,7 @@ public struct Board: Codable, Equatable, Sendable {
                     new?.child = folder.id
                 }
             }
+            if entry.kind != .regular || entry.action != nil || entry.longAction != nil { new?.importIssue = nil }
         }
         draft.panels[position].slots[index] = new
         self = try draft.validated()
@@ -447,7 +664,7 @@ public struct Board: Codable, Equatable, Sendable {
     /// a back entry can only replace the back key that each folder starts with.
     mutating func append(_ added: [NewPanel]) throws {
         var draft = self
-        draft.pages += added.filter { $0.name == nil }.map { $0.id }
+        draft.appendPages(added.filter { $0.name == nil }.map { $0.id })
         try draft.add(added.map { new -> Panel in
             var panel = new.name.map { Panel.folder(id: new.id, named: $0) } ?? Panel(id: new.id)
             var filled: Set<Int> = []
@@ -488,14 +705,21 @@ public struct Board: Codable, Equatable, Sendable {
 
     // MARK: - Validation
 
-    /// Checks the whole board and returns it in canonical order with derived visibility.
+    /// Checks the whole board and returns it in canonical order with derived visibility. A page that
+    /// has lost its last visible key is switched off for the lock screen, along with an active locked
+    /// start there. Neither comes back by itself.
     public func validated() throws -> Board {
         var location: String?
         return try validated(location: &location)
     }
 
-    /// If this throws, `location` is the panel or slot being checked, by position only.
+    /// If this throws, `location` is the panel, slot or page being checked, by position only.
     func validated(location: inout String?) throws -> Board {
+        try checked(hasSettings: true, location: &location)
+    }
+
+    /// Boards from before v6 must not have page settings yet, and all others must.
+    private func checked(hasSettings: Bool, location: inout String?) throws -> Board {
         location = nil
         guard timing.isValid else { throw BoardError.invalidStructure }
         guard panels.count <= Self.maxStoredPanels else { throw BoardError.panelLimitExceeded }
@@ -599,9 +823,10 @@ public struct Board: Codable, Equatable, Sendable {
             return panel
         }
 
+        var lockable: Set<UUID> = []
         for page in pages {
             location = nil
-            _ = try visit(page)
+            if try visit(page).slots.contains(where: { $0?.visible == true }) { lockable.insert(page) }
         }
         for panel in panels where heights[panel.id] == nil {
             _ = try visit(panel.id)
@@ -609,21 +834,78 @@ public struct Board: Codable, Equatable, Sendable {
         location = nil
 
         var result = self
+        if hasSettings {
+            result.pageSettings = try checkedSettings(lockable: lockable, location: &location)
+        } else {
+            guard pageSettings == nil else { throw BoardError.invalidStructure }
+        }
         result.timing = timing
         result.multis = lists
         result.panels = ordered
+        result.lockedCache.graph = result.makeLockedGraph()
         return result
+    }
+
+    /// Returns the settings in page order. `lockable` holds the pages with visible keys.
+    private func checkedSettings(lockable: Set<UUID>, location: inout String?) throws -> PageSettings {
+        guard var settings = pageSettings, settings.pages.count == pages.count else {
+            throw BoardError.invalidStructure
+        }
+        let roots = Set(pages)
+        var records: [UUID: PageSettings.Page] = [:]
+        var names: Set<String> = []
+        for (index, stored) in settings.pages.enumerated() {
+            location = "pages[\(index)]"
+            var page = stored
+            page.name = try Self.validPageName(stored.name)
+            guard page.name.isEmpty || names.insert(Self.comparable(page.name)).inserted else {
+                throw BoardError.duplicatePageName
+            }
+            guard roots.contains(page.id), records.updateValue(page, forKey: page.id) == nil else {
+                throw BoardError.invalidStructure
+            }
+        }
+        location = nil
+        // Checked before anything is switched off below, so only an edit can end the start that way.
+        guard !settings.hasLockedStart || records[lockedStart]?.locked == true else {
+            throw BoardError.invalidStructure
+        }
+        settings.pages = try pages.map { id in
+            guard var page = records[id] else { throw BoardError.invalidStructure }
+            if !lockable.contains(id) { page.locked = false }
+            return page
+        }
+        if !lockable.contains(lockedStart) { settings.hasLockedStart = false }
+        return settings
+    }
+
+    /// Returns an empty name for a blank one.
+    private static func validPageName(_ name: String) throws -> String {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let valid = try validName(name)
+        let compact = comparable(valid).filter { !$0.isWhitespace }
+        let number = compact.dropFirst(pageWord.count)
+        guard !compact.hasPrefix(pageWord) || number.isEmpty || !number.allSatisfy(\.isNumber) else {
+            throw BoardError.reservedPageName
+        }
+        return valid
+    }
+
+    private static func comparable(_ name: String) -> String {
+        name.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
     }
 
     /// Checks which action may be where, and that no permission exceeds the key's visibility.
     private static func validateActions(of entry: inout Entry, in source: HABinding?) throws {
         guard entry.kind == .regular else {
             guard entry.action == nil, entry.longAction == nil, !entry.suppressDefaultLong,
-                  entry.cancelOverride == nil,
+                  entry.cancelOverride == nil, entry.importIssue == nil,
                   (entry.child != nil) == (entry.kind == .folder) else { throw BoardError.invalidStructure }
             return
         }
-        guard entry.child == nil else { throw BoardError.invalidStructure }
+        guard entry.child == nil,
+              entry.importIssue == nil || (entry.action == nil && entry.longAction == nil)
+        else { throw BoardError.invalidStructure }
 
         for action in [entry.action, entry.longAction] {
             switch action {
@@ -669,10 +951,37 @@ public struct Board: Codable, Equatable, Sendable {
         return trimmed
     }
 
-    // MARK: - Importing boards from before v5
+    // MARK: - Importing boards from before v6
+
+    /// Adds the page settings that boards from before v6 lack; call it after `importLegacyFolders`.
+    /// Before v6, every page was open while locked. Only the pages that keys really led to from the
+    /// locked start stay open, by the old page order, in which a page without visible keys was a dead
+    /// end. A blank locked start leaves every page off. A board that has settings is only validated.
+    mutating func migratePageSettings() throws {
+        var location: String?
+        try migratePageSettings(location: &location)
+    }
+
+    /// Reports `location` like `validated(location:)`.
+    mutating func migratePageSettings(location: inout String?) throws {
+        guard !hasPageSettings else {
+            self = try validated(location: &location)
+            return
+        }
+        var draft = try checked(hasSettings: false, location: &location)
+        var walk = Walk(draft, locked: true)
+        let reached = walk.roots(from: draft.lockedStart, in: draft.pages)
+        let records = draft.pages.map { id in
+            PageSettings.Page(id: id, locked: reached.contains(id) && draft.lockableKeyCount(id) > 0)
+        }
+        let hasStart = draft.lockableKeyCount(draft.lockedStart) > 0
+        draft.pageSettings = PageSettings(hasLockedStart: hasStart, pages: records)
+        self = try draft.validated(location: &location)
+    }
 
     /// Checks a board by the rules used before v5, where each folder belonged to one key, then
     /// names those folders and moves the presets of every climate key into a folder of their own.
+    /// The result still needs `migratePageSettings()`.
     mutating func importLegacyFolders(location: inout String?) throws {
         var draft = try legacyValidated(location: &location)
         var names: [UUID: String] = [:]
@@ -695,7 +1004,7 @@ public struct Board: Codable, Equatable, Sendable {
             draft.panels[position].name = names[draft.panels[position].id]
         }
         draft.panels += folders
-        self = try draft.validated(location: &location)
+        self = try draft.checked(hasSettings: false, location: &location)
     }
 
     private func legacyValidated(location: inout String?) throws -> Board {
@@ -734,7 +1043,7 @@ public struct Board: Codable, Equatable, Sendable {
                 guard entry.action == nil || entry.kind == .regular,
                       entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
                       entry.display == nil, entry.serviceDisplay == nil, entry.serviceLocked == nil,
-                      entry.showStatus == nil, entry.tile.subtitle == nil,
+                      entry.showStatus == nil, entry.importIssue == nil, entry.tile.subtitle == nil,
                       (entry.child != nil) == (entry.kind == .folder)
                 else { throw BoardError.invalidStructure }
                 switch entry.action {
@@ -828,23 +1137,42 @@ public struct Board: Codable, Equatable, Sendable {
         }
     }
 
-    /// Whether any locked route leads from a root page to this panel.
-    private func isOpenWhileLocked(_ id: UUID) -> Bool {
-        var seen: Set = [id]
-        var queue = [id]
-        while let next = queue.popLast() {
-            if pages.contains(next) { return true }
-            guard let target = panel(next) else { continue }
-            for panel in panels where !seen.contains(panel.id) && Self.opensWhileLocked(panel, target) {
-                seen.insert(panel.id)
-                queue.append(panel.id)
+    private mutating func appendPages(_ ids: [UUID]) {
+        pages += ids
+        pageSettings?.pages += ids.map { PageSettings.Page(id: $0) }
+    }
+
+    private mutating func updatePage(_ id: UUID, _ change: (inout PageSettings.Page) -> Void) {
+        guard var settings = pageSettings,
+              let index = settings.pages.firstIndex(where: { $0.id == id }) else { return }
+        change(&settings.pages[index])
+        pageSettings = settings
+    }
+
+    /// Computed anew only for boards that were never validated.
+    private var lockedGraph: LockedGraph { lockedCache.graph ?? makeLockedGraph() }
+
+    private func makeLockedGraph() -> LockedGraph {
+        guard let start = activeLockedStart else { return LockedGraph() }
+        var walk = Walk(self, locked: true)
+        var graph = LockedGraph()
+        graph.roots = walk.roots(from: start, in: lockedPages)
+        graph.panels = Set(walk.steps.keys)
+        for panel in panels where graph.panels.contains(panel.id) {
+            for case let entry? in panel.slots {
+                for longPress in [false, true] {
+                    guard let link = entry.link(longPress: longPress), graph.parents[link] == nil,
+                          let target = walk.panels[link],
+                          Self.opensWhileLocked(entry, target, longPress: longPress) else { continue }
+                    graph.parents[link] = panel.id
+                }
             }
         }
-        return false
+        return graph
     }
 
     private func isRouteOpenWhileLocked(_ route: [UUID]) -> Bool {
-        guard let root = route.first, pages.contains(root) else { return false }
+        guard let root = route.first, lockedGraph.roots.contains(root) else { return false }
         return zip(route, route.dropFirst()).allSatisfy { source, target in
             guard let source = panel(source), let target = panel(target) else { return false }
             return Self.opensWhileLocked(source, target)
@@ -852,20 +1180,20 @@ public struct Board: Codable, Equatable, Sendable {
     }
 
     private func parent(of id: UUID, locked: Bool) -> UUID? {
-        guard locked else { return parent(of: id) }
-        guard let target = panel(id) else { return nil }
-        return panels.first { Self.opensWhileLocked($0, target) && isOpenWhileLocked($0.id) }?.id
+        locked ? lockedGraph.parents[id] : parent(of: id)
     }
 
     /// Steps through root pages with wraparound, starting at a root that leads to `id`.
+    /// While locked, pages that are not switched on are skipped.
     private func page(from id: UUID, offset: Int, locked: Bool) -> UUID? {
         var root = id
         for _ in 1..<Self.maxDepth {
             guard let parent = parent(of: root, locked: locked) else { break }
             root = parent
         }
-        guard let index = pages.firstIndex(of: root) else { return nil }
-        return pages[(index + offset + pages.count) % pages.count]
+        let order = locked ? lockedPages : pages
+        guard let index = order.firstIndex(of: root) else { return nil }
+        return order[(index + offset + order.count) % order.count]
     }
 
     private func position(of page: UUID, containing indices: [Int]) throws -> Int {

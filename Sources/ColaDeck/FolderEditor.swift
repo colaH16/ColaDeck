@@ -58,6 +58,15 @@ extension Entry {
 }
 
 extension EditorModel {
+    /// Where the open folder is used, except by unsaved keys inside it, which the deck already marks.
+    /// Nil in the locked preview, which must not name or count places that the device would not show.
+    var openFolderUsage: [FolderUsage]? {
+        guard !preview else { return nil }
+        return folderUsage(page).filter {
+            if case .inside = $0 { false } else { true }
+        }
+    }
+
     /// Folders that can be linked from this page. Links that would form a cycle are left out, also
     /// those that lead back through a multi-action or an unsaved link.
     var linkableFolders: [UUID] {
@@ -295,18 +304,16 @@ struct FolderContext: View {
 
     var body: some View {
         if let current = model.layout.folderName(model.page) {
-            // Unsaved keys in here are already marked on the deck.
-            let usage = model.folderUsage(model.page).filter {
-                if case .inside = $0 { false } else { true }
-            }
             VStack(alignment: .leading, spacing: 7) {
                 header(current)
-                Note(text: summary(usage))
-                if !usage.isEmpty {
-                    DisclosureGroup("쓰는 곳 보기") {
-                        FolderUsageLines(usage: usage, names: FolderLinks.names(in: model.layout))
+                if let usage = model.openFolderUsage {
+                    Note(text: summary(usage))
+                    if !usage.isEmpty {
+                        DisclosureGroup("쓰는 곳 보기") {
+                            FolderUsageLines(usage: usage, names: FolderLinks.names(in: model.layout))
+                        }
+                        .font(.caption)
                     }
-                    .font(.caption)
                 }
                 if model.layout.climateSource(model.page) != nil {
                     Note(text: "에어컨 전용 폴더 · 프리셋과 일반 키를 함께 넣을 수 있습니다.")

@@ -2,7 +2,8 @@ import XCTest
 import Foundation
 @testable import DeckCore
 
-/// AC-022: older boards become v5 once, on load, with an exact backup and no downgrade.
+/// AC-022: older boards become v6 once, on load, with an exact backup and no downgrade.
+/// What is specific to v5 is in `PageMigrationTests`.
 final class MigrationTests: XCTestCase {
     private struct Interruption: Error {}
 
@@ -161,6 +162,9 @@ final class MigrationTests: XCTestCase {
         XCTAssertEqual(board.pages, [first, second], line: line)
         XCTAssertEqual(board.normalStart, second, line: line)
         XCTAssertEqual(board.lockedStart, first, line: line)
+        XCTAssertEqual(board.activeLockedStart, first, line: line)
+        XCTAssertTrue(board.lockedPages.contains(first), line: line)
+        XCTAssertEqual(board.pages.map { board.pageName($0) }, [nil, nil], line: line)
         XCTAssertFalse(board.usesCommonTiming, line: line)
 
         let slots = board.slots(first)
@@ -191,7 +195,7 @@ final class MigrationTests: XCTestCase {
         try original.write(to: url)
         let loaded = try store.load()
         try assertFixtureContents(loaded)
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
 
         let backup = try XCTUnwrap(backups().first)
         XCTAssertTrue(backup.lastPathComponent.hasPrefix("board.json.v2-"))
@@ -206,9 +210,9 @@ final class MigrationTests: XCTestCase {
         for _ in 0..<3 { XCTAssertEqual(try store.load(), loaded) }
         XCTAssertEqual(try Data(contentsOf: url), upgraded)
 
-        // A board that v2 could express still stays v5.
+        // A board that v2 could express still stays v6.
         try store.save(board(), replacing: loaded)
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
         XCTAssertEqual(try store.load(), try board())
         XCTAssertEqual(try names(), ["board.json", backup.lastPathComponent], "Staging files must be removed")
     }
@@ -226,7 +230,7 @@ final class MigrationTests: XCTestCase {
         XCTAssertEqual(slots[8]?.tile.symbol, "square.and.arrow.down.fill")
         XCTAssertEqual(slots[8]?.tile.colorIndex, 4)
 
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
         XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("saveReplay"))
         XCTAssertEqual(try backups().map { try Data(contentsOf: $0) }, [original])
 
@@ -278,7 +282,7 @@ final class MigrationTests: XCTestCase {
         XCTAssertNil(loaded.destination(from: child, index: 5, locked: true, longPress: true, path: [page]))
 
         // New folder IDs are stored once and never change again.
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
         let upgraded = try Data(contentsOf: url)
         XCTAssertEqual(try store.load(), loaded)
         XCTAssertEqual(try Data(contentsOf: url), upgraded)
@@ -323,7 +327,7 @@ final class MigrationTests: XCTestCase {
         try original.write(to: url)
         var loaded = try store.load()
         XCTAssertGreaterThan(try Data(contentsOf: url).count, limit)
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
         XCTAssertEqual(loaded.folderIDs.count, 24 * 15)
         XCTAssertEqual(try backups().map { try Data(contentsOf: $0) }, [original])
 
@@ -334,7 +338,7 @@ final class MigrationTests: XCTestCase {
         }
         try assertPresets(Dictionary(uniqueKeysWithValues: expected), in: presets, of: loaded, climate: "climate.example")
 
-        // The large v5 file can be reloaded, edited and replaced like any other.
+        // The large file can be reloaded, edited and replaced like any other.
         XCTAssertEqual(try store.load(), loaded)
         let before = loaded
         try loaded.set(nil, at: 0, on: page)
@@ -345,17 +349,18 @@ final class MigrationTests: XCTestCase {
     }
 
     func testSizeLimitsDependOnTheVersion() throws {
-        let oldLimit = 512 * 1024, limit = 8 * 1024 * 1024
+        let oldLimit = 512 * 1024, v5Limit = 8 * 1024 * 1024, limit = 16 * 1024 * 1024
         try store.save(board())
-        let v5 = try Data(contentsOf: url)
-        for size in [oldLimit + 1, limit] {
-            try padded(v5, to: size).write(to: url)
+        let v6 = try Data(contentsOf: url)
+        for size in [oldLimit + 1, v5Limit + 1, limit] {
+            try padded(v6, to: size).write(to: url)
             XCTAssertEqual(try store.load(), try board(), "\(size)")
         }
 
-        let v4 = Data(BoardFixtures.v4.utf8)
+        let v5 = Data(BoardFixtures.v5.utf8), v4 = Data(BoardFixtures.v4.utf8)
         let oversized = [
-            ("v5", padded(v5, to: limit + 1)),
+            ("v6", padded(v6, to: limit + 1)),
+            ("v5", padded(v5, to: v5Limit + 1)),
             ("v4", padded(v4, to: oldLimit + 1)),
             ("damaged", padded(Data("{".utf8), to: oldLimit + 1)),
         ]
@@ -367,8 +372,12 @@ final class MigrationTests: XCTestCase {
             XCTAssertEqual(try names(), ["board.json"], name)
         }
 
-        try padded(v4, to: oldLimit).write(to: url)
-        XCTAssertNoThrow(try store.load())
+        for largest in [padded(v5, to: v5Limit), padded(v4, to: oldLimit)] {
+            try largest.write(to: url)
+            XCTAssertNoThrow(try store.load())
+            XCTAssertEqual(try storedVersion(), 6)
+            XCTAssertTrue(try backups().contains { try Data(contentsOf: $0) == largest })
+        }
         try FileManager.default.removeItem(at: url)
         try padded(Data(BoardFixtures.v1.utf8), to: oldLimit + 1).write(to: layoutURL)
         assertFailure("tooLarge", "read", "v1")
@@ -422,8 +431,10 @@ final class MigrationTests: XCTestCase {
         XCTAssertEqual(slots.compactMap { $0 }.count, 2)
         XCTAssertTrue(loaded.usesCommonTiming, "v1 keys have no actions whose timing could change")
         XCTAssertEqual(loaded.slots(loaded.lockedStart, locked: true), Array(repeating: nil, count: 15))
+        XCTAssertNil(loaded.activeLockedStart)
+        XCTAssertEqual(loaded.lockedPages, [])
 
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
         XCTAssertEqual(try Data(contentsOf: layoutURL), original)
         XCTAssertEqual(try backups().map { try Data(contentsOf: $0) }, [original])
 
@@ -457,14 +468,14 @@ final class MigrationTests: XCTestCase {
         XCTAssertNil(entry.action)
     }
 
-    func testMissingFilesUseTheSampleAndFirstSaveWritesOnlyV5() throws {
+    func testMissingFilesUseTheSampleAndFirstSaveWritesOnlyV6() throws {
         let start = try store.load()
         XCTAssertEqual(start, Board(first: Layout.sample.tiles(.normal)))
         assertConflict { try store.save(board("Edited"), replacing: board("Other")) }
         XCTAssertEqual(try names(), [])
 
         try store.save(board("Edited"), replacing: start)
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
         XCTAssertEqual(try store.load(), try board("Edited"))
         XCTAssertEqual(try names(), ["board.json"])
     }
@@ -475,7 +486,7 @@ final class MigrationTests: XCTestCase {
         DispatchQueue.concurrentPerform(iterations: 8) { _ in
             do { _ = try store.load() } catch { XCTFail("load() threw: \(error)") }
         }
-        XCTAssertEqual(try storedVersion(), 5)
+        XCTAssertEqual(try storedVersion(), 6)
         XCTAssertEqual(try backups().count, 1)
         XCTAssertEqual(try names().count, 2)
     }
@@ -491,8 +502,8 @@ final class MigrationTests: XCTestCase {
         let cases = [
             Case(name: "corrupt", data: Data("{".utf8), code: "damaged", stage: "decode"),
             Case(name: "no version", data: try editRoot(v3) { $0["version"] = nil }, code: "damaged", stage: "decode"),
-            Case(name: "future version", data: try editRoot(v3) { $0["version"] = 6 },
-                 code: "unsupportedVersion", stage: "decode", version: 6),
+            Case(name: "future version", data: try editRoot(v3) { $0["version"] = 7 },
+                 code: "unsupportedVersion", stage: "decode", version: 7),
             Case(name: "v1 as board", data: Data(BoardFixtures.v1.utf8),
                  code: "unsupportedVersion", stage: "decode", version: 1),
             Case(name: "unknown root field", data: try editRoot(v2) { $0["extra"] = 1 },
@@ -554,6 +565,10 @@ final class MigrationTests: XCTestCase {
                 ("panel climate", try editPanel(fixture) { $0["climate"] = NSNull() }, "panels[0]"),
                 ("longAction", try edit(fixture) { $0["longAction"] = ["obs": ["_0": "launch"]] }, slot),
                 ("suppressDefaultLong", try edit(fixture) { $0["suppressDefaultLong"] = false }, slot),
+                ("page settings", try editBoard(fixture) { $0["pageSettings"] = [String: Any]() }, nil),
+                ("null page settings", try editBoard(fixture) { $0["pageSettings"] = NSNull() }, nil),
+                ("importIssue", try edit(fixture) { $0["importIssue"] = "unsupported" }, slot),
+                ("null importIssue", try edit(fixture) { $0["importIssue"] = NSNull() }, slot),
             ]
             let actions: [[String: Any]] = [
                 ["folder": ["_0": BoardFixtures.child]], ["nextPage": [String: Any]()], ["previousPage": [String: Any]()],
@@ -571,34 +586,41 @@ final class MigrationTests: XCTestCase {
         }
     }
 
-    func testCurrentFilesAreCheckedStrictly() throws {
+    func testCurrentAndV5FilesAreCheckedStrictly() throws {
         try store.save(board(action: .launch))
-        let v5 = try String(contentsOf: url, encoding: .utf8)
-        let cases: [(name: String, data: Data, code: String)] = [
-            ("entry", try edit(v5) { $0["extra"] = 1 }, "unknownField"),
-            ("action", try edit(v5) { $0["action"] = ["nextPage": ["extra": 1]] }, "unknownField"),
-            ("longAction", try edit(v5) { $0["longAction"] = ["obs": ["_0": "launch", "extra": 1] as [String: Any]] },
-             "unknownField"),
-            ("retired action", try edit(v5) { $0["action"] = ["obs": ["_0": "saveReplay"]] }, "damaged"),
-            ("wrong type", try edit(v5) { $0["suppressDefaultLong"] = "yes" }, "damaged"),
-        ]
-        for item in cases {
-            try item.data.write(to: url)
-            assertFailure(item.code, "decode", version: 5, location: "panels[0].slots[0]", item.name)
-            XCTAssertEqual(try Data(contentsOf: url), item.data, item.name)
+        let v6 = try String(contentsOf: url, encoding: .utf8)
+        for (version, file) in [(6, v6), (5, BoardFixtures.v5)] {
+            let cases: [(name: String, data: Data, code: String)] = [
+                ("entry", try edit(file) { $0["extra"] = 1 }, "unknownField"),
+                ("action", try edit(file) { $0["action"] = ["nextPage": ["extra": 1]] }, "unknownField"),
+                ("longAction",
+                 try edit(file) { $0["longAction"] = ["obs": ["_0": "launch", "extra": 1] as [String: Any]] },
+                 "unknownField"),
+                ("retired action", try edit(file) { $0["action"] = ["obs": ["_0": "saveReplay"]] }, "damaged"),
+                ("wrong type", try edit(file) { $0["suppressDefaultLong"] = "yes" }, "damaged"),
+            ]
+            for item in cases {
+                let name = "v\(version) \(item.name)"
+                try item.data.write(to: url)
+                assertFailure(item.code, "decode", version: version, location: "panels[0].slots[0]", name)
+                XCTAssertEqual(try Data(contentsOf: url), item.data, name)
+                XCTAssertEqual(try names(), ["board.json"], name)
+            }
         }
     }
 
-    func testCurrentFilesRequireCommonTiming() throws {
+    func testCurrentAndV5FilesRequireCommonTiming() throws {
         try store.save(board())
-        let v5 = try String(contentsOf: url, encoding: .utf8)
+        let v6 = try String(contentsOf: url, encoding: .utf8)
         let values: [Any?] = [nil, NSNull(), "yes"]
-        for value in values {
-            let data = try editBoard(v5) { $0["usesCommonTiming"] = value }
-            try data.write(to: url)
-            assertFailure("damaged", "decode", version: 5, String(describing: value))
-            XCTAssertEqual(try Data(contentsOf: url), data)
-            XCTAssertEqual(try names(), ["board.json"])
+        for (version, file) in [(6, v6), (5, BoardFixtures.v5)] {
+            for value in values {
+                let data = try editBoard(file) { $0["usesCommonTiming"] = value }
+                try data.write(to: url)
+                assertFailure("damaged", "decode", version: version, "v\(version) \(String(describing: value))")
+                XCTAssertEqual(try Data(contentsOf: url), data)
+                XCTAssertEqual(try names(), ["board.json"])
+            }
         }
     }
 
@@ -622,8 +644,8 @@ final class MigrationTests: XCTestCase {
     }
 
     func testFutureVersionIsReportedBeforeDecodingItsContents() throws {
-        try Data(#"{"version":6,"board":"new format"}"#.utf8).write(to: url)
-        assertFailure("unsupportedVersion", "decode", version: 6)
+        try Data(#"{"version":7,"board":"new format"}"#.utf8).write(to: url)
+        assertFailure("unsupportedVersion", "decode", version: 7)
     }
 
     func testUnusableLocationIsReported() throws {
@@ -689,7 +711,7 @@ final class MigrationTests: XCTestCase {
 
     func testSaveNeverConvertsOldFiles() throws {
         for (file, fixture) in [(url, BoardFixtures.v2), (url, BoardFixtures.v3), (url, BoardFixtures.v4),
-                                (layoutURL, BoardFixtures.v1)] {
+                                (url, BoardFixtures.v5), (layoutURL, BoardFixtures.v1)] {
             let data = Data(fixture.utf8)
             try data.write(to: file)
             assertConflict { try store.save(board()) }
@@ -704,7 +726,8 @@ final class MigrationTests: XCTestCase {
         let newer = try edit(BoardFixtures.v3) {
             $0["tile"] = ["title": "새 이름", "symbol": "star", "colorIndex": 1] as [String: Any]
         }
-        for (file, fixture, version) in [(url, BoardFixtures.v2, 2), (layoutURL, BoardFixtures.v1, 1)] {
+        for (file, fixture, version) in [(url, BoardFixtures.v2, 2), (url, BoardFixtures.v5, 5),
+                                         (layoutURL, BoardFixtures.v1, 1)] {
             try Data(fixture.utf8).write(to: file)
             let target = url
             let racing = BoardStore(url: url) { try newer.write(to: target) }

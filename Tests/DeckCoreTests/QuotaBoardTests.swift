@@ -42,10 +42,13 @@ final class QuotaBoardTests: XCTestCase {
     }
 
     /// The board part of a v5 file with one page, followed by any other panels.
-    private func boardJSON(_ entries: [String], others: String = "") -> String {
-        """
+    /// With `showsPage`, it has the page settings of v6, and the page is the active locked start.
+    private func boardJSON(_ entries: [String], others: String = "", showsPage: Bool = false) -> String {
+        let page = #"{"id":"\#(BoardFixtures.first)","name":"","locked":true}"#
+        let settings = showsPage ? #""pageSettings":{"hasLockedStart":true,"pages":[\#(page)]},"# : ""
+        return """
         {"pages":["\(BoardFixtures.first)"],"normalStart":"\(BoardFixtures.first)",
-        "lockedStart":"\(BoardFixtures.first)","usesCommonTiming":true,
+        "lockedStart":"\(BoardFixtures.first)","usesCommonTiming":true,\(settings)
         "panels":[{"id":"\(BoardFixtures.first)","slots":\(slotsJSON(entries))}\(others)]}
         """
     }
@@ -107,6 +110,7 @@ final class QuotaBoardTests: XCTestCase {
             try board.set(entry, at: 0, on: page)
             XCTAssertNotEqual(board.slots(page)[0]?.serviceLocked, true)
             XCTAssertEqual(board.quotaAccounts(locked: false), [.claudeMax])
+            try board.setPageLocked(page, enabled: true)
             XCTAssertEqual(board.quotaAccounts(locked: true), [], "Refreshing must not reveal the value")
         }
         let shown = key(.claudeMax, locked: true, tap: refresh(.claudeMax))
@@ -129,10 +133,12 @@ final class QuotaBoardTests: XCTestCase {
             key(.microphone, locked: true, tap: refresh(.codex)), key(tap: .nextPage, long: refresh(.codex)), home,
         ]
         for (index, entry) in others.enumerated() { try board.set(entry, at: index, on: first) }
+        try board.setPageLocked(first, enabled: true)
         for locked in [false, true] { XCTAssertEqual(board.quotaAccounts(locked: locked), []) }
 
         // Every page counts, not just the start pages, and so does a key that does nothing else.
         try board.set(key(.codex, locked: true, kind: .next), at: 14, on: second)
+        try board.setPageLocked(second, enabled: true)
         try board.set(key(.claudePro, visible: false), at: 13, on: second)
         XCTAssertEqual(board.quotaAccounts(locked: false), [.claudePro, .codex])
         XCTAssertEqual(board.quotaAccounts(locked: true), [.codex])
@@ -143,6 +149,7 @@ final class QuotaBoardTests: XCTestCase {
         var board = Board(first: [])
         for _ in 0..<2 { _ = try board.addPage() }
         for (page, display) in zip(board.pages, displays) { try board.set(key(display, locked: true), at: 0, on: page) }
+        for id in board.pages { try board.setPageLocked(id, enabled: true) }
         return board
     }
 
@@ -218,6 +225,7 @@ final class QuotaBoardTests: XCTestCase {
         try board.set(key(.codex, locked: true), at: 1, on: inner)
         try board.set(key(long: .folder(inner)), at: 1, on: outer)
         XCTAssertEqual(board.quotaAccounts(locked: false), [], "No page leads here")
+        try board.set(key(), at: 5, on: page) // Keeps the page on once the link is hidden.
 
         for long in [false, true] {
             func link(visible: Bool) -> Entry {
@@ -225,10 +233,12 @@ final class QuotaBoardTests: XCTestCase {
                     : key(tap: .folder(outer), visible: visible)
             }
             try board.set(link(visible: true), at: 0, on: page)
+            try board.setPageLocked(page, enabled: true)
             XCTAssertTrue(board.canEnter(from: outer, index: 1, longPress: true, locked: true))
             for locked in [false, true] { XCTAssertEqual(board.quotaAccounts(locked: locked), [.codex]) }
 
             try board.set(link(visible: false), at: 0, on: page)
+            XCTAssertEqual(board.activeLockedStart, page)
             XCTAssertFalse(board.canEnter(from: page, index: 0, longPress: long, locked: true))
             XCTAssertEqual(board.quotaAccounts(locked: false), [.codex])
             XCTAssertEqual(board.quotaAccounts(locked: true), [])
@@ -236,6 +246,7 @@ final class QuotaBoardTests: XCTestCase {
 
         // Hidden halfway: the outer folder opens, the inner one does not.
         try board.set(key(tap: .folder(outer)), at: 0, on: page)
+        try board.setPageLocked(page, enabled: true)
         try board.set(key(.claudeMax, locked: true), at: 2, on: outer)
         try board.set(key(long: .folder(inner), visible: false), at: 1, on: outer)
         XCTAssertEqual(board.quotaAccounts(locked: false), [.claudeMax, .codex])
@@ -251,6 +262,7 @@ final class QuotaBoardTests: XCTestCase {
         for controlLocked in [false, true] {
             let binding = HABinding(serverID: server, entityID: "climate.room", controlLocked: controlLocked)
             try board.set(key(tap: .ha(binding), long: .folder(folder)), at: 0, on: page)
+            try board.setPageLocked(page, enabled: true)
             XCTAssertEqual(board.canEnter(from: page, index: 0, longPress: true, locked: true), controlLocked)
             XCTAssertEqual(board.quotaAccounts(locked: false), [.claudePro])
             XCTAssertEqual(board.quotaAccounts(locked: true), controlLocked ? [.claudePro] : [])
@@ -265,9 +277,12 @@ final class QuotaBoardTests: XCTestCase {
         var link = key(.claudeMax, locked: true, kind: .folder)
         link.child = folder
         try board.set(link, at: 0, on: page)
+        try board.set(key(), at: 5, on: page) // Keeps the page on while the folder key is hidden.
+        try board.setPageLocked(page, enabled: true)
         XCTAssertEqual(board.quotaAccounts(locked: true), [.claudeMax])
         for visible in [false, true] {
             try board.set(key(visible: visible), at: 1, on: folder)
+            XCTAssertEqual(board.slots(page, locked: true)[0] != nil, visible)
             XCTAssertEqual(board.quotaAccounts(locked: false), [.claudeMax])
             XCTAssertEqual(board.quotaAccounts(locked: true), [], "The permission does not come back by itself")
         }
@@ -284,6 +299,7 @@ final class QuotaBoardTests: XCTestCase {
             target = folder
         }
         try board.set(key(tap: .folder(target)), at: 0, on: board.normalStart)
+        try board.setPageLocked(board.normalStart, enabled: true)
         for locked in [false, true] { XCTAssertEqual(board.quotaAccounts(locked: locked), [.codex]) }
     }
 
@@ -293,9 +309,14 @@ final class QuotaBoardTests: XCTestCase {
             entryJSON("", kind: "back"), entryJSON(link), entryJSON(#","serviceDisplay":"codex","serviceLocked":true"#),
         ]
         let folder = #",{"id":"\#(BoardFixtures.child)","name":"Loop","slots":\#(slotsJSON(inside))}"#
-        let board = try JSONDecoder().decode(Board.self, from: Data(boardJSON([entryJSON(link)], others: folder).utf8))
-        XCTAssertThrowsError(try board.validated())
-        for locked in [false, true] { XCTAssertEqual(board.quotaAccounts(locked: locked), [.codex]) }
+        for showsPage in [false, true] {
+            let json = boardJSON([entryJSON(link)], others: folder, showsPage: showsPage)
+            let board = try JSONDecoder().decode(Board.self, from: Data(json.utf8))
+            XCTAssertThrowsError(try board.validated()) { XCTAssertEqual($0 as? BoardError, .invalidStructure) }
+            XCTAssertEqual(board.quotaAccounts(locked: false), [.codex])
+            // Without page settings it is unknown what may show while locked, so nothing does.
+            XCTAssertEqual(board.quotaAccounts(locked: true), showsPage ? [.codex] : [])
+        }
     }
 
     // MARK: - Files

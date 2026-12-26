@@ -46,7 +46,7 @@ struct DeviceScreen {
 
     /// Returns to the start page unless every step to the current panel is still allowed.
     mutating func refresh(_ board: Board) {
-        guard session != .unknown else {
+        guard session != .unknown, !locked || board.activeLockedStart != nil else {
             entries = Array(repeating: nil, count: 15)
             page = nil
             path = []
@@ -65,7 +65,8 @@ struct DeviceScreen {
 
     private func isRouteValid(to page: UUID, board: Board) -> Bool {
         let panels = path.map(\.page) + [page]
-        guard board.pages.contains(panels[0]) else { return false }
+        guard board.pages.contains(panels[0]),
+              !locked || board.reachableLockedPages.contains(panels[0]) else { return false }
         return path.indices.allSatisfy { index in
             let step = path[index]
             if isOpenedByList(step, target: panels[index + 1], board: board) { return true }
@@ -406,7 +407,21 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     @Published private(set) var brightnessFailed = false
     @Published private(set) var pressed = Set<Int>()
     lazy var editor = EditorModel(store: BoardStore(url: URL.applicationSupportDirectory
-        .appending(path: "ColaDeck/board.json")))
+        .appending(path: "ColaDeck/board.json")), confirmPageExposure: { DeckController.confirmPageExposure($0) })
+
+    /// Test models have no alert and deny exposure by default.
+    private static func confirmPageExposure(_ labels: [String]) -> Bool {
+        guard ConsoleSession.current() == .unlocked else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "잠금 중에 새로 열리는 페이지가 있습니다"
+        alert.informativeText = labels.joined(separator: ", ") +
+            "\n\n이 페이지에서 잠금 중 표시와 실행을 허용한 키를 누구나 사용할 수 있습니다. 변경할까요?"
+        alert.addButton(withTitle: "취소").keyEquivalent = "\r"
+        alert.addButton(withTitle: "변경").keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn && ConsoleSession.current() == .unlocked
+    }
+
     /// Kept here with the model, so that closing the window loses nothing.
     let editorSession = EditorSession()
     let menuBar = MenuBarController()
@@ -1158,10 +1173,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         baseFrame = DeckFrame(generation: generation, revision: revision, keys: keys)
         presentFrame()
         guard let page = screen.page else {
-            status = "세션 미확인 · 화면 차단"
+            status = screen.session == .locked ? "잠금 · 모든 페이지 숨김" : "세션 미확인 · 화면 차단"
             return
         }
-        let name = board.pages.firstIndex(of: page).map { "페이지 \($0 + 1)" } ?? board.folderName(page) ?? "폴더"
+        let name = board.folderName(page) ?? board.pageLabel(page)
         let mode = screen.session == .locked ? "잠금" : "일반"
         let imageFailed = zip(keys, tiles).contains { $0.0 == nil && $0.1 != nil }
         // The changes a list makes to the keys must not hide how far it is or how it ended.

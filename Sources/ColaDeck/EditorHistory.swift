@@ -204,11 +204,10 @@ struct LockGrants {
             }
         }
         // Another first page can show other keys, even if both could be reached before.
-        if board.slots(board.lockedStart, locked: true).contains(where: { $0 != nil }) {
-            add(Place(page: board.lockedStart, isReachable: true, grant: .start))
+        if let start = board.activeLockedStart, board.slots(start, locked: true).contains(where: { $0 != nil }) {
+            add(Place(page: start, isReachable: true, grant: .start))
         }
-        // The board counts every page as open while locked, even if no key leads there. A page without
-        // visible keys adds nothing until it gets one, which counts as shown.
+        // A page without visible keys adds nothing until it gets one, which counts as shown.
         for id in Self.reached(in: board) where board.slots(id, locked: true).contains(where: { $0 != nil }) {
             add(Place(page: id, isReachable: true, grant: .reached))
         }
@@ -225,6 +224,11 @@ struct LockGrants {
         counts.contains { $0.value > other.counts[$0.key, default: 0] }
     }
 
+    /// The pages and folders where this board allows more than the other one.
+    func panels(exceeding other: LockGrants) -> Set<UUID> {
+        Set(counts.compactMap { $0.value > other.counts[$0.key, default: 0] ? $0.key.page : nil })
+    }
+
     func union(_ other: LockGrants) -> LockGrants {
         var result = self
         result.counts.merge(other.counts) { max($0, $1) }
@@ -235,53 +239,23 @@ struct LockGrants {
         counts[place, default: 0] += 1
     }
 
-    /// The pages and folders that visible keys lead to from the locked start page.
+    /// The pages the board can reach while locked, and the folders that visible keys open from them.
     private static func reached(in board: Board) -> Set<UUID> {
-        /// The page steps offered by each visited panel and the folders it opens. They are relative to
-        /// the root page the user came from, so a shared folder needs only one visit.
-        var steps: [UUID: Set<Int>] = [:]
-
-        func visit(_ id: UUID) -> Set<Int> {
-            if let known = steps[id] { return known }
-            steps[id] = []
-            var found: Set<Int> = []
+        var seen: Set<UUID> = []
+        var queue = Array(board.reachableLockedPages)
+        while let id = queue.popLast() {
+            guard seen.insert(id).inserted else { continue }
             for (index, slot) in board.slots(id, locked: true).enumerated() {
                 guard let entry = slot else { continue }
                 for longPress in [false, true] {
-                    if let step = pageStep(of: entry, longPress: longPress) { found.insert(step) }
                     if let folder = entry.folderTarget(longPress: longPress),
                        board.canEnter(from: id, index: index, longPress: longPress, locked: true) {
-                        found.formUnion(visit(folder))
+                        queue.append(folder)
                     }
                 }
             }
-            steps[id] = found
-            return found
         }
-
-        let pages = board.pages
-        var seen: Set<Int> = []
-        var queue = pages.indices.filter { pages[$0] == board.lockedStart }
-        while let index = queue.popLast() {
-            guard seen.insert(index).inserted else { continue }
-            queue += visit(pages[index]).map { (index + $0 + pages.count) % pages.count }
-        }
-        return Set(steps.keys)
-    }
-
-    /// How many pages a key moves on, as in `Board.destination`, or nil if it does not turn pages.
-    private static func pageStep(of entry: Entry, longPress: Bool) -> Int? {
-        switch entry.kind {
-        case .next: return longPress ? nil : 1
-        case .previous: return longPress ? nil : -1
-        case .folder, .back: return nil
-        case .regular:
-            switch longPress ? entry.longAction : entry.action {
-            case .nextPage?: return 1
-            case .previousPage?: return -1
-            default: return nil
-            }
-        }
+        return seen
     }
 
     private static func permissions(of entry: Entry) -> [Grant] {

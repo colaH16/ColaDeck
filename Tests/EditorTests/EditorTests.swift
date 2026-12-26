@@ -14,7 +14,7 @@ struct EditorTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appending(path: "board.json")
         let store = BoardStore(url: url)
-        try check(EditorModel(store: store), store, url)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in true }), store, url)
     }
 
     // AC-052. No self-drops, stale drags or moves across profiles.
@@ -83,7 +83,7 @@ struct EditorTests {
             let initial = try store.load()
             #expect(initial == sample)
             var data = try Data(contentsOf: url)
-            data.append(Data(repeating: 32, count: 8 * 1024 * 1024)) // The v5 limit, on top of the board.
+            data.append(Data(repeating: 32, count: 16 * 1024 * 1024)) // The v6 limit, on top of the board.
             try data.write(to: url, options: .atomic)
             #expect(EditorModel(store: store).isProtected)
         }
@@ -106,6 +106,8 @@ struct EditorTests {
             key.action = .obs(.launch)
             try board.set(key, at: 2, on: page)
             let second = try board.addPage()
+            try board.set(Entry(tile: tile, visible: true), at: 0, on: second)
+            try board.setPageLocked(second, enabled: true)
             try board.setStart(second, locked: true)
             try store.save(board)
             model.reload()
@@ -145,12 +147,17 @@ struct EditorTests {
                 key.obs = .buffer
                 try board.set(key, at: index, on: page)
             }
+            // Before v6, the visible key was already shown while locked.
+            try board.setPageLocked(page, enabled: true)
             board.usesCommonTiming = false // An existing installation keeps its press delays.
             try Data(v3.utf8).write(to: url)
             model.reload()
             #expect(!model.isProtected)
             // Includes the title, which only looks like the old action.
             #expect(model.layout == board)
+            #expect(model.layout.activeLockedStart == page)
+            let shown = model.layout.slots(page, locked: true)
+            #expect(shown[7]?.obs == .buffer && shown[8] == nil)
             let original = try Data(contentsOf: url)
             #expect(OBSAction.choices == [.launch, .buffer, .record])
             for index in [7, 8] {
@@ -243,6 +250,7 @@ struct EditorTests {
             model.addPage()
             let second = model.page
             model.setStart(second, locked: false)
+            _ = model.setPageLocked(first, enabled: true)
             model.setStart(first, locked: true)
             model.activeProfile = .locked
             #expect(model.page == first)
@@ -267,6 +275,13 @@ extension EditorTests {
             model.draft.visible = true
             model.draft.ha = ac
             model.saveDraft()
+            // Keeps the page open while locked after the climate key is hidden below.
+            model.select(14)
+            model.draft.title = "보임"
+            model.draft.visible = true
+            model.saveDraft()
+            #expect(model.layout.slots(model.page, locked: true).allSatisfy { $0 == nil }) // The page is still off.
+            #expect(model.setPageLocked(model.page, enabled: true))
             let restored = EditorModel(store: store)
             let root = restored.page
             #expect(restored.draft.ha == ac)
@@ -284,6 +299,8 @@ extension EditorTests {
             restored.saveDraft()
             let hidden = EditorModel(store: store)
             #expect(hidden.draft.ha?.controlLocked == false)
+            let shown = hidden.layout.slots(root, locked: true)
+            #expect(hidden.layout.activeLockedStart == root && shown[0] == nil && shown[14] != nil)
             // The preset keeps its own permission, but no locked route leads to it anymore.
             #expect(hidden.layout.slots(folder)[1].flatMap { TileDraft(entry: $0).preset?.item } == item)
             #expect(hidden.layout.destination(from: root, index: 0, locked: true, longPress: true) == nil)
@@ -306,6 +323,8 @@ extension EditorTests {
                 model.draft.visible = slot != 3
                 model.saveDraft()
             }
+            #expect(model.layout.slots(model.page, locked: true).allSatisfy { $0 == nil }) // The page is still off.
+            #expect(model.setPageLocked(model.page, enabled: true))
             let restored = EditorModel(store: store)
             let rows = restored.layout.slots(restored.page, locked: true)
             #expect(rows[0]?.ha?.entityID == "switch.office")
@@ -383,12 +402,16 @@ extension EditorTests {
             model.draft.visible = true
             model.draft.discord = DiscordBinding(.mute, muteWhileLocked: true)
             model.saveDraft()
+            let beforeOpening = try store.load().slots(model.page, locked: true)[0]
+            #expect(beforeOpening == nil) // The permission alone does not open the page.
+            #expect(model.setPageLocked(model.page, enabled: true))
             let persisted1 = try store.load().slots(model.page, locked: true)[0]?.discord?.muteWhileLocked
             #expect(persisted1 == true)
             model.draft.visible = false
             model.draft.visible = true
             model.saveDraft()
-            let persisted2 = try store.load().slots(model.page)[0]?.discord
+            // Still shown while locked, but without the permission.
+            let persisted2 = try store.load().slots(model.page, locked: true)[0]?.discord
             #expect(persisted2 == DiscordBinding(.mute))
             model.chooseKind(.next)
             #expect(model.draft.discord == nil)

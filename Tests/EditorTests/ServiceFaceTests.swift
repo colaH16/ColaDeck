@@ -236,9 +236,13 @@ private func voice(mute: Bool = false, deaf: Bool = false, mode: String = Discor
     try #require(DiscordVoice(["mute": mute, "deaf": deaf, "mode": ["type": mode]]))
 }
 
-private func makeBoard(_ entries: Entry...) throws -> Board {
+private func makeBoard(_ entries: Entry...) throws -> Board { try makeBoard(entries) }
+
+/// One page that is switched on for the lock screen, which takes at least one visible key.
+private func makeBoard(_ entries: [Entry]) throws -> Board {
     var board = Board(first: [])
     for (index, entry) in entries.enumerated() { try board.set(entry, at: index, on: board.normalStart) }
+    try board.setPageLocked(board.normalStart, enabled: true)
     return board
 }
 
@@ -547,7 +551,16 @@ struct ServiceFaceTests {
         let after = studio.faces(screen, board)
         #expect(before[0] == after[0] && after[0]?.tile == tile && after[0]?.state == nil)
         #expect(before[1]?.state == "대기" && after[1]?.state == "녹화 중")
-        #expect(makeScreen(.unknown, board).service(at: 1, board: board) == nil)
+        let unknown = makeScreen(.unknown, board)
+        #expect(unknown.service(at: 1, board: board) == nil)
+        #expect(studio.faces(unknown, board).allSatisfy { $0 == nil })
+
+        // The permission of a key is not enough on a page that is off for the lock screen.
+        var closed = board
+        try closed.setPageLocked(board.normalStart, enabled: false)
+        let blank = makeScreen(.locked, closed)
+        #expect(blank.service(at: 1, board: closed) == nil)
+        #expect(studio.faces(blank, closed).allSatisfy { $0 == nil })
     }
 
     @Test func longHomeActionNeedsPermissionToWarnWhileLocked() async throws {
@@ -563,8 +576,7 @@ struct ServiceFaceTests {
              key(.recording, .nextPage, long: long, locked: true)]
         }
         let entries = keys(light(false)) + keys(light(true)) + [key(.fixed, light(false))]
-        var board = Board(first: [])
-        for (index, entry) in entries.enumerated() { try board.set(entry, at: index, on: board.normalStart) }
+        let board = try makeBoard(entries)
         let locked = makeScreen(.locked, board), unlocked = makeScreen(.unlocked, board)
 
         let before = studio.faces(locked, board)
@@ -626,8 +638,7 @@ struct ServiceFaceTests {
         let entries = [key(nil, .obs(.record)), key(.fixed, .obs(.record)), key(.microphone, .obs(.record)),
                        key(.recording, discord(.mute, locked: true)), key(nil, nil, long: discord(.mute)), quiet,
                        key(.recording, locked: true)]
-        var board = Board(first: [])
-        for (index, entry) in entries.enumerated() { try board.set(entry, at: index, on: board.normalStart) }
+        let board = try makeBoard(entries)
         for session in [ConsoleSession.unlocked, .locked] {
             let faces = studio.faces(makeScreen(session, board), board)
             for (index, entry) in entries.enumerated() {

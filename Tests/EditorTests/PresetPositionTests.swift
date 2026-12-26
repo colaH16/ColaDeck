@@ -30,6 +30,9 @@ struct HAPresetPositionTests {
         let entry = Entry(tile: Tile(title: "Test Room", symbol: "snowflake", colorIndex: 1), visible: true)
         var board = Board(first: [])
         try board.setClimateKey(entry, binding: binding, at: 0, on: board.normalStart)
+        // No permission of a key opens anything until its page is switched on for the lock screen.
+        #expect(board.destination(from: board.normalStart, index: 0, locked: true, longPress: true) == nil)
+        try board.setPageLocked(board.normalStart, enabled: true)
         let folder = try #require(board.destination(from: board.normalStart, index: 0, locked: locked, longPress: true))
         #expect(board.climateSource(folder)?.entityID == binding.entityID)
         return board.slots(folder, locked: locked)

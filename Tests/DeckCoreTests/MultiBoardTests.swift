@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import DeckCore
 
-/// The library of multi-actions in a board, its links to folders, and its storage in v5 files.
+/// The library of multi-actions in a board, its links to folders, and its storage in v6 files.
 final class MultiBoardTests: XCTestCase {
     private let folder = FileManager.default.temporaryDirectory.appending(path: "MultiBoardTests-\(UUID().uuidString)")
     private var url: URL { folder.appending(path: "board.json") }
@@ -54,7 +54,7 @@ final class MultiBoardTests: XCTestCase {
     }
 
     private func assertRefused(
-        _ data: Data, _ code: String, version: Int = 5, location: String? = nil, _ name: String, line: UInt = #line
+        _ data: Data, _ code: String, version: Int = 6, location: String? = nil, _ name: String, line: UInt = #line
     ) throws {
         try data.write(to: url)
         XCTAssertThrowsError(try store.load(), name, line: line) {
@@ -153,6 +153,9 @@ final class MultiBoardTests: XCTestCase {
         for item in [toFolder, toPage, plain] { try board.saveMulti(item) }
         try board.set(key(tap: .multi(toFolder.id), long: .multi(toPage.id)), at: 0, on: page)
         try board.set(key(tap: .multi(plain.id)), at: 1, on: page)
+        // The page itself is shown while locked, so only the lists can be what leads nowhere.
+        try board.setPageLocked(page, enabled: true)
+        XCTAssertNotNil(board.slots(page, locked: true)[0])
 
         for locked in [false, true] {
             for longPress in [false, true] {
@@ -187,6 +190,8 @@ final class MultiBoardTests: XCTestCase {
         try board.saveMulti(opening)
         XCTAssertEqual(board.quotaAccounts(locked: false), [])
         try board.set(key(long: .multi(opening.id)), at: 0, on: board.normalStart)
+        try board.setPageLocked(board.normalStart, enabled: true)
+        XCTAssertNotNil(board.slots(board.normalStart, locked: true)[0])
         XCTAssertEqual(board.quotaAccounts(locked: false), [.codex])
         XCTAssertEqual(board.quotaAccounts(locked: true), [])
     }
@@ -281,7 +286,7 @@ final class MultiBoardTests: XCTestCase {
         XCTAssertEqual(try store.load(), board)
         XCTAssertEqual(try store.load().multis, board.multis)
         XCTAssertEqual(try Data(contentsOf: url), data, "Loading must not rewrite the file")
-        XCTAssertEqual(try root()["version"] as? Int, 5)
+        XCTAssertEqual(try root()["version"] as? Int, 6)
 
         var changed = board
         try changed.saveMulti(list())

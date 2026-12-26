@@ -31,9 +31,11 @@ struct ElgatoImportTests {
         var link = Entry(tile: Tile(title: "폴더", symbol: "folder.fill", colorIndex: 0), kind: .folder)
         link.child = try next.createFolder(name: "기존 폴더")
         try next.set(link, at: 0, on: page)
-        try next.set(Entry(tile: Tile(title: "미지원", symbol: "nosign", colorIndex: 0)), at: 7, on: page)
+        var unsupported = Entry(tile: Tile(title: "미지원", symbol: "nosign", colorIndex: 0))
+        unsupported.importIssue = .unsupported
+        try next.set(unsupported, at: 7, on: page)
         var key = Entry(tile: Tile(title: "승인", symbol: "star", colorIndex: 0))
-        if approved.contains(2) { key.action = .nextPage }
+        if approved.contains(2) { key.action = .nextPage } else { key.importIssue = .unapproved }
         try next.set(key, at: 14, on: page)
         return next
     }
@@ -140,10 +142,8 @@ struct ElgatoImportTests {
                 (.changesExisting, { try $0.set(nil, at: 0, on: $0.normalStart) }),
                 (.changesExisting, { try $0.renameFolder(shown.folderIDs[0], name: "새 이름") }),
                 (.changesExisting, { try $0.deleteFolder(shown.folderIDs[0]) }),
-                (.changesExisting, { board in
-                    let last = try #require(board.pages.last)
-                    try board.setStart(last, locked: true)
-                }),
+                (.changesExisting, { try $0.renamePage(shown.normalStart, to: "새 이름") }),
+                (.changesExisting, { try $0.movePage(shown.normalStart, to: 1) }),
                 (.changesExisting, { $0.timing = LongPressSettings(recognition: 80) }),
                 (.shownWhileLocked, { board in
                     let last = try #require(board.pages.last)
@@ -168,7 +168,104 @@ struct ElgatoImportTests {
         }
     }
 
+    @Test func lockSettingsMustStayAsTheyWere() throws {
+        let visible = Entry(tile: Tile(title: "보임", symbol: "star", colorIndex: 0), visible: true)
+        var active = Board(first: [])
+        let home = active.normalStart
+        try active.set(visible, at: 0, on: home)
+        try active.setPageLocked(home, enabled: true)
+        var blackout = active
+        try blackout.setLockedStart(nil)
+
+        func failure(_ old: Board, _ change: (inout Board) throws -> Void) throws -> ElgatoAppend.Failure? {
+            var next = try Self.append(to: old, approved: [])
+            try change(&next)
+            do {
+                _ = try ElgatoAppend.firstPage(of: next, after: old)
+                return nil
+            } catch let failure as ElgatoAppend.Failure {
+                return failure
+            }
+        }
+        func showLast(_ board: inout Board) throws {
+            let last = try #require(board.pages.last)
+            try board.set(visible, at: 3, on: last)
+            try board.setPageLocked(last, enabled: true)
+        }
+        #expect(try failure(active) { _ in } == nil)
+        #expect(try failure(blackout) { _ in } == nil)
+        #expect(try failure(active) { try $0.setLockedStart(nil) } == .changesExisting)
+        #expect(try failure(active) { try $0.setPageLocked(home, enabled: false) } == .changesExisting)
+        #expect(try failure(blackout) { try $0.setLockedStart(home) } == .changesExisting)
+        #expect(try failure(blackout) { try $0.setPageLocked(home, enabled: false) } == .changesExisting)
+        #expect(try failure(active) { try showLast(&$0) } == .shownWhileLocked)
+    }
+
+    @Test func issuesSurviveMovesOtherEditsAndRestart() async throws {
+        try await using { model, store, _ in
+            #expect(importPage(into: model, expected: model.layout))
+            let page = model.page
+            #expect(model.moveKey(from: 7, to: 8))
+            #expect(model.moveKey(from: 8, to: 14), "Trades places with the unapproved key")
+            model.select(4)
+            model.draft.title = "다른 키"
+            model.saveDraft()
+            #expect(model.slots[4]?.tile.title == "다른 키" && !model.hasUnsavedInput)
+
+            let restarted = EditorModel(store: store)
+            #expect(restarted.layout == model.layout)
+            let slots = restarted.layout.slots(page)
+            #expect(slots[14]?.importIssue == .unsupported && slots[8]?.importIssue == .unapproved)
+            #expect(slots.compactMap { $0?.importIssue }.count == 2)
+            let home = restarted.layout.slots(restarted.layout.normalStart)
+            #expect(home.allSatisfy { $0?.importIssue == nil })
+        }
+    }
+
     // MARK: Session
+
+    @Test func pageSettingsChangedElsewhereMakeTheReviewStale() async throws {
+        try await using { model, store, _ in
+            var renamed = model.layout
+            try renamed.renamePage(renamed.normalStart, to: "새 이름")
+            #expect(isRefused(by: model, expected: renamed))
+
+            let session = makeSession(model)
+            session.open(good, name: "가")
+            await session.reading?.value
+            session.setApproved(true, row: 2)
+            try store.save(renamed)
+            session.apply()
+            #expect(!session.isFinished && session.notice != nil && model.isProtected)
+            #expect(try store.load() == renamed)
+
+            model.reload()
+            #expect(session.isStale && !session.canApply)
+            session.reviewAgain()
+            #expect(session.approved.isEmpty)
+            session.apply()
+            #expect(session.isFinished && model.slots[14]?.importIssue == .unapproved)
+            #expect(model.layout.pageName(renamed.normalStart) == "새 이름")
+        }
+    }
+
+    @Test func unrelatedDraftBlocksTheImportAndIsKept() async throws {
+        try await using { model, _, url in
+            let original = try Data(contentsOf: url)
+            let session = makeSession(model)
+            session.open(good, name: "가")
+            await session.reading?.value
+            model.select(4)
+            model.draft.title = "입력 중"
+            model.select(0)
+            session.apply()
+            #expect(!session.isStale && session.blocker != nil && !session.isFinished)
+            #expect(model.hasDraft(at: 4))
+            #expect(try Data(contentsOf: url) == original)
+            model.select(4)
+            #expect(model.draft.title == "입력 중")
+        }
+    }
 
     @Test func nothingIsApprovedOrSavedUnasked() async throws {
         try await using { model, store, url in
@@ -190,6 +287,7 @@ struct ElgatoImportTests {
 
             session.apply()
             #expect(session.isFinished && model.slots[14]?.action == .nextPage)
+            #expect(model.slots[14]?.importIssue == nil && model.slots[7]?.importIssue == .unsupported)
             let saved = try store.load()
             session.apply()
             #expect(saved.pages.count == 2)
@@ -304,7 +402,7 @@ struct ElgatoImportTests {
             let isApplied = model.applyElgatoImport(expected: model.layout) { try preview.applying($0, []) }
             #expect(isApplied)
             let key = try #require(model.slots[7])
-            #expect(key.action == nil && key.longAction == nil && !key.visible)
+            #expect(key.action == nil && key.longAction == nil && !key.visible && key.importIssue == .unsupported)
             #expect(try store.load() == model.layout)
         }
     }

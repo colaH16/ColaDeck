@@ -321,20 +321,26 @@ private struct EditorHeader: View {
 private struct PageControls: View {
     @ObservedObject var model: EditorModel
     let home: HomeAssistant
+    @State private var managingPages = false
     @State private var managingFolders = false
     @State private var managingMultis = false
 
     var body: some View {
         HStack(spacing: 10) {
             FolderBackButton(model: model)
-            Menu(model.pageLabel) {
-                ForEach(model.layout.pages, id: \.self) { id in
-                    Button(name(id)) { model.navigate(to: id) }
+            Menu(model.pageMenuTitle) {
+                ForEach(model.menuPages, id: \.self) { id in
+                    Button(model.label(for: id)) { model.navigate(to: id) }
                 }
             }
             .frame(width: 135)
-            Button { model.addPage() } label: { Label("페이지 추가", systemImage: "plus") }
+            .disabled(model.menuPages.isEmpty)
+            .help(model.pageMenuTitle)
+            Button { managingPages = true } label: { Label("페이지 관리", systemImage: "rectangle.stack") }
                 .disabled(model.readOnly)
+                .help("페이지를 추가·삭제하고 이름, 순서와 잠금 중 표시를 바꿉니다.")
+                .accessibilityIdentifier("page.manage")
+                .sheet(isPresented: $managingPages) { PageManager(model: model) }
             Button { managingFolders = true } label: { Label("폴더 관리", systemImage: "folder") }
                 .disabled(model.readOnly)
                 .sheet(isPresented: $managingFolders) { FolderManager(model: model) }
@@ -343,26 +349,14 @@ private struct PageControls: View {
                 .help("여러 키가 함께 쓰는 다중 동작을 만들고 편집합니다.")
                 .sheet(isPresented: $managingMultis) { MultiLibrarySheet(model: model, home: home) }
             Spacer()
-            startPicker(locked: true)
-            startPicker(locked: false)
+            // The locked preview must not name pages that the device would not show.
+            if !model.preview {
+                StartPagePicker(model: model, locked: true).frame(width: 178)
+                StartPagePicker(model: model, locked: false).frame(width: 178)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 12)
-    }
-
-    private func name(_ id: UUID) -> String {
-        "페이지 \((model.layout.pages.firstIndex(of: id) ?? 0) + 1)"
-    }
-
-    private func startPicker(locked: Bool) -> some View {
-        Picker(locked ? "잠글 때" : "잠금 해제 시", selection: Binding(
-            get: { locked ? model.layout.lockedStart : model.layout.normalStart },
-            set: { model.setStart($0, locked: locked) }
-        )) {
-            ForEach(model.layout.pages, id: \.self) { id in Text(name(id)).tag(id) }
-        }
-        .frame(width: 178)
-        .disabled(model.readOnly)
     }
 }
 
@@ -406,6 +400,9 @@ private struct DeckPreview: View {
     }
 
     private var hint: String {
+        if model.isBlackout {
+            return "잠금 시작 페이지가 없어 잠금 중 모든 키가 꺼집니다."
+        }
         if model.preview {
             return "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요. 길게 누르기는 오른쪽 클릭으로 엽니다."
         }
@@ -1093,6 +1090,11 @@ private struct InspectorView: View {
                     ActionNote(text: "일반 키로 바뀌어 잠금 중에는 숨깁니다. 계속 보이려면 켜세요.", color: .orange)
                 } else {
                     ActionNote(text: "허용하면 이름과 아이콘이 잠금 중에도 보입니다.")
+                }
+                if !model.preview, model.draft.visible, model.layout.pages.contains(model.page),
+                   !model.layout.lockedPages.contains(model.page) {
+                    ActionNote(text: "이 페이지는 잠금 중 숨겨져 있습니다. 저장한 뒤 ‘페이지 관리’에서 ‘잠금 중 표시’를 켜세요.",
+                               color: .orange)
                 }
             case .folder:
                 ActionNote(text: "잠금 중 표시하는 일반 키가 안에 있을 때만 잠금 중에 보입니다.")

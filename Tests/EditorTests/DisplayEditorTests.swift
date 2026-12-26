@@ -67,13 +67,15 @@ private let catalog = [
 struct DisplayEditorTests {
     private let server = UUID()
 
-    private func usingStore(_ check: (EditorModel, BoardStore) throws -> Void) throws {
+    /// Only with `allowingExposure` may a save open a page to the lock screen.
+    private func usingStore(allowingExposure: Bool = false,
+                            _ check: (EditorModel, BoardStore) throws -> Void) throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = BoardStore(url: dir.appending(path: "board.json"))
         try store.save(Board(first: []))
-        try check(EditorModel(store: store), store)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in allowingExposure }), store)
     }
 
     private func sensor(_ id: String = "sensor.room_temperature", on server: UUID? = nil) -> KeyDisplay {
@@ -342,7 +344,7 @@ struct DisplayEditorTests {
     }
 
     @Test func lockPermissionEndsWithTheKindItWasGivenFor() throws {
-        try usingStore { model, _ in
+        try usingStore(allowingExposure: true) { model, _ in
             model.chooseClimateReadout(.temperature, server: server)
             model.draft.display?.entityID = "sensor.room_temperature"
             model.draft.visible = true
@@ -362,6 +364,12 @@ struct DisplayEditorTests {
             #expect(model.draft.display == withoutPermission && model.draft.visible)
             model.revertDraft()
             #expect(model.draft.display == saved)
+
+            // The permission alone shows nothing while the page is off.
+            model.activeProfile = .locked
+            #expect(model.selectedEntry == nil && model.draft.display == nil)
+            model.activeProfile = .normal
+            #expect(model.setPageLocked(model.page, enabled: true))
 
             model.activeProfile = .locked
             model.chooseClimateReadout(.humidity, server: server)

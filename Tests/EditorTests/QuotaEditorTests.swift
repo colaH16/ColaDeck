@@ -10,13 +10,13 @@ struct QuotaEditorTests {
     private let usage = QuotaPresentation(account: "Max", primary: "5h 80%", countdown: "3시간 25분",
                                           secondary: "주84% 4일", note: nil, detail: "Claude Max 사용량")
 
-    private func usingStore(_ check: (EditorModel, BoardStore) throws -> Void) throws {
+    private func usingStore(allowingExposure: Bool = false, _ check: (EditorModel, BoardStore) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = BoardStore(url: folder.appending(path: "board.json"))
         try store.save(Board(first: []))
-        try check(EditorModel(store: store), store)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in allowingExposure }), store)
     }
 
     private func refresh(_ target: QuotaTarget, allowLocked: Bool = false) -> KeyAction {
@@ -378,10 +378,12 @@ struct QuotaEditorTests {
     }
 
     @Test func lockedPreviewChangesNothing() throws {
-        try usingStore { model, _ in
+        try usingStore(allowingExposure: true) { model, _ in
             enterPermittedKey(in: model)
             model.saveDraft()
+            #expect(model.setPageLocked(model.page, enabled: true))
             model.activeProfile = .locked
+            #expect(model.selectedEntry?.action != nil)
             let before = model.draft
             var modeSwitch = InputModeSwitch()
             model.openQuota(longPress: false, with: &modeSwitch)

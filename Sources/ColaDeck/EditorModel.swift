@@ -15,6 +15,7 @@ struct TileDraft: Equatable, Sendable {
 
     var kind: KeyKind = .regular
     var visible = false
+    var importIssue: ImportIssue?
     /// The folder opened by a `.folder` key. Nil keeps the saved folder, or creates one.
     var child: UUID?
     var action: KeyAction?
@@ -64,6 +65,7 @@ struct TileDraft: Equatable, Sendable {
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
         kind = entry.kind
         visible = entry.visible
+        importIssue = entry.importIssue
         child = entry.child
         action = entry.action
         longAction = entry.longAction
@@ -105,6 +107,7 @@ struct TileDraft: Equatable, Sendable {
         var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
         tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
         var entry = Entry(tile: tile, kind: kind, visible: visible)
+        if kind == .regular && action == nil && longAction == nil { entry.importIssue = importIssue }
         entry.display = display
         if display == nil {
             entry.serviceDisplay = serviceDisplay
@@ -280,6 +283,10 @@ final class EditorModel: ObservableObject {
     private var removedInputs: RemovedInputs?
     private let store: BoardStore
     private let load: () throws -> Board
+    /// Gets the names of the pages that a save would newly open to the lock screen.
+    private let confirmPageExposure: ([String]) -> Bool
+    /// The question may keep the main run loop going, so other edits can arrive before its answer.
+    private var isConfirmingExposure = false
 
     private static let conflictStatus = EditorStatus(
         kind: .failure,
@@ -293,11 +300,14 @@ final class EditorModel: ObservableObject {
         diagnostic == nil ? Self.conflictStatus : Self.blockedStatus
     }
 
+    /// Without `confirmPageExposure`, no save may open more pages to the lock screen.
     /// Tests may replace `load` to simulate migration failures.
-    init(store: BoardStore, load: (() throws -> Board)? = nil) {
+    init(store: BoardStore, confirmPageExposure: @escaping ([String]) -> Bool = { _ in false },
+         load: (() throws -> Board)? = nil) {
         let load = load ?? { try store.load() }
         self.store = store
         self.load = load
+        self.confirmPageExposure = confirmPageExposure
         switch Self.read(load) {
         case .loaded(let saved):
             page = saved.normalStart
@@ -427,7 +437,11 @@ final class EditorModel: ObservableObject {
 
     /// The name of a page or folder.
     func label(for id: UUID) -> String {
-        BoardPlace.label(for: id, in: layout)
+        Self.label(for: id, in: layout)
+    }
+
+    private static func label(for id: UUID, in board: Board) -> String {
+        BoardPlace.label(for: id, in: board)
     }
 
     func tile(at index: Int) -> Tile? {
@@ -498,9 +512,13 @@ final class EditorModel: ObservableObject {
     // MARK: Navigation
 
     /// Opens a page, or any folder while editing, even one that no key opens.
-    /// The locked preview reaches folders only through `follow`.
+    /// The locked preview opens only pages that can be reached while locked, and folders only through `follow`.
     func navigate(to id: UUID) {
         if layout.pages.contains(id) {
+            guard !preview || layout.reachableLockedPages.contains(id) else {
+                _ = reject("잠금 화면에서 갈 수 없는 페이지입니다.")
+                return
+            }
             path = []
             show(id)
         } else if id == path.last?.page {
@@ -563,7 +581,12 @@ final class EditorModel: ObservableObject {
 
     private func showStart() {
         path = []
-        show(preview ? layout.lockedStart : layout.normalStart)
+        show(start(of: layout))
+    }
+
+    /// Without an active locked start, the preview stays on the inert one, whose locked slots are blank.
+    private func start(of board: Board) -> UUID {
+        preview ? board.activeLockedStart ?? board.lockedStart : board.normalStart
     }
 
     /// Returns to the last panel that can still be reached the way it was reached before.
@@ -573,7 +596,8 @@ final class EditorModel: ObservableObject {
             let isOpen: Bool
             switch step.origin {
             case .manager:
-                isOpen = !preview && layout.contains(next)
+                // The page to return to can be deleted as well.
+                isOpen = !preview && layout.contains(step.page) && layout.contains(next)
             case .key(let longPress):
                 isOpen = layout.destination(from: step.page, index: step.index, locked: preview, longPress: longPress,
                                             path: path[..<depth].map(\.page)) == next
@@ -595,9 +619,151 @@ final class EditorModel: ObservableObject {
     }
 
     func setStart(_ id: UUID, locked: Bool) {
-        if commit("기본 페이지 변경", { try $0.setStart(id, locked: locked) }) {
+        if commit("기본 페이지 변경", failure: locked ? Self.lockedStartFailure : nil,
+                  { try $0.setStart(id, locked: locked) }) {
             status = EditorStatus(kind: .success, text: "기본 페이지를 저장했습니다.")
         }
+    }
+
+    private static let lockedStartFailure = "잠금 표시가 켜져 있고 보이는 키가 있는 페이지만 잠금 시작으로 고를 수 있습니다."
+
+    @discardableResult
+    func renamePage(_ id: UUID, to name: String) -> Bool {
+        changePages("페이지 이름 변경", failure: "페이지 이름을 확인하세요. 너무 길 수 있습니다.",
+                    done: "페이지 이름을 저장했습니다.") { try $0.renamePage(id, to: name) }
+    }
+
+    /// `index` is the position after the move, starting at zero.
+    @discardableResult
+    func movePage(_ id: UUID, to index: Int) -> Bool {
+        changePages("페이지 순서 변경", failure: "페이지를 옮길 수 없습니다. 목록을 다시 확인하세요.",
+                    done: "페이지 순서를 저장했습니다.") { try $0.movePage(id, to: index) }
+    }
+
+    /// Replacing the locked start and hiding the old one are a single commit and undo step.
+    @discardableResult
+    func hideLockedStart(_ id: UUID, replacement: UUID?) -> Bool {
+        guard layout.activeLockedStart == id, replacement != id else { return false }
+        return changePages("잠금 시작 페이지 숨기기", failure: "대신 표시할 페이지를 다시 확인하세요.",
+                           done: replacement == nil ? "잠금 중 모든 페이지를 숨겼습니다." : "잠금 시작 페이지를 바꿨습니다.") {
+            try $0.setLockedStart(replacement)
+            try $0.setPageLocked(id, enabled: false)
+        }
+    }
+
+    @discardableResult
+    func setPageLocked(_ id: UUID, enabled: Bool) -> Bool {
+        let failure = enabled && layout.lockableKeyCount(id) == 0
+            ? "잠금 중에 보이는 키가 없습니다. 키를 먼저 잠금 중에 보이게 하세요." : "페이지의 잠금 표시를 바꿀 수 없습니다."
+        let hadStart = layout.activeLockedStart != nil
+        guard changePages(enabled ? "페이지 잠금 표시 켜기" : "페이지 잠금 표시 끄기", failure: failure,
+                          done: enabled ? "페이지의 잠금 표시를 켰습니다." : "페이지의 잠금 표시를 껐습니다.",
+                          { try $0.setPageLocked(id, enabled: enabled) }) else { return false }
+        if hadStart, layout.activeLockedStart == nil {
+            status = EditorStatus(kind: .success, text: "잠금 시작 페이지를 껐습니다. 잠금 화면은 비어 있습니다.")
+        }
+        return true
+    }
+
+    /// Nil leaves the lock screen blank, and keeps which pages may be shown.
+    @discardableResult
+    func setLockedStart(_ id: UUID?) -> Bool {
+        changePages("잠금 시작 페이지 변경", failure: Self.lockedStartFailure,
+                    done: id == nil ? "잠금 화면을 비웠습니다." : "잠금 시작 페이지를 저장했습니다.") {
+            try $0.setLockedStart(id)
+        }
+    }
+
+    /// Deletes a reviewed page, only if the board is still `expected` and nothing needs the page.
+    @discardableResult
+    func deletePage(_ id: UUID, expected: Board) -> Bool {
+        guard canChangePages() else { return false }
+        guard layout == expected else {
+            return reject("배치가 바뀌어 삭제하지 않았습니다. 다시 확인하세요.")
+        }
+        let name = label(for: id), blocks = pageDeletionBlocks(id)
+        guard blocks.isEmpty else {
+            return reject("페이지를 삭제할 수 없습니다.\n\(blocks.joined(separator: "\n"))")
+        }
+        return changePages("페이지 삭제", failure: "페이지를 삭제할 수 없습니다.",
+                           done: "‘\(name)’ 페이지를 삭제했습니다.") { try $0.deletePage(id) }
+    }
+
+    /// Everything that keeps the page from being deleted, with the places that use it. Empty if nothing does.
+    func pageDeletionBlocks(_ id: UUID) -> [String] {
+        guard layout.pages.contains(id) else { return ["페이지를 찾을 수 없습니다."] }
+        var blocks: [String] = []
+        if layout.pages.count == 1 { blocks.append("마지막 페이지입니다.") }
+        if layout.normalStart == id { blocks.append("일반 시작 페이지입니다. 다른 페이지를 먼저 고르세요.") }
+        if layout.activeLockedStart == id { blocks.append("잠금 시작 페이지입니다. 다른 페이지를 고르거나 끄세요.") }
+
+        let unsaved = draftEntries
+        func place(_ page: UUID, _ index: Int, isLong: Bool) -> String {
+            "\(location(SlotKey(page: page, index: index))) · \(isLong ? "길게 누르기" : "짧게 누르기")"
+        }
+        for list in layout.multis {
+            guard let step = list.steps.firstIndex(where: { $0.command == .page(id) }) else { continue }
+            var uses = layout.multiReferences(to: list.id).map { place($0.page, $0.index, isLong: $0.isLong) }
+            if uses.isEmpty { uses = ["할당된 키 없음"] }
+            for item in unsaved {
+                for isLong in [false, true] where item.draft.shownAction(longPress: isLong) == .multi(list.id) {
+                    uses.append("저장 안 됨 · \(place(item.page, item.index, isLong: isLong))")
+                }
+            }
+            blocks += uses.map { "다중 동작 ‘\(list.name)’ \(step + 1)단계 · \($0)" }
+        }
+        for item in unsaved where item.page == id {
+            blocks.append("저장 안 됨 · \(location(SlotKey(page: id, index: item.index)))")
+        }
+        if let incompleteSlot, incompleteSlot.page == id {
+            blocks.append("고르던 동작 있음 · \(location(incompleteSlot))")
+        }
+        return blocks
+    }
+
+    private func canChangePages() -> Bool {
+        if isProtected {
+            status = protectedStatus
+            return false
+        }
+        return preview ? reject("잠금 미리보기에서는 바꿀 수 없습니다. ‘배치 편집’으로 돌아가세요.") : true
+    }
+
+    private func changePages(_ title: String, failure: String, done: String,
+                             _ change: (inout Board) throws -> Void) -> Bool {
+        guard canChangePages() else { return false }
+        let previous = layout
+        guard commit(title, failure: failure, change) else { return false }
+        status = layout == previous ? EditorStatus(kind: .info, text: "바뀐 내용이 없습니다.")
+            : EditorStatus(kind: .success, text: done)
+        return true
+    }
+
+    /// Asks once before a save lets the lock screen reach more pages, whatever kind of edit does so.
+    /// Fails if anything the save was based on changed before the answer.
+    private func allowsExposure(of next: Board) -> Bool {
+        guard !isConfirmingExposure else { return reject("먼저 열려 있는 확인에 답하세요.") }
+        let exposed = next.reachableLockedPages.subtracting(layout.reachableLockedPages)
+        let labels = next.pages.filter { exposed.contains($0) }.map { next.pageLabel($0) }
+        guard !labels.isEmpty else { return true }
+
+        // The nonce changes with every commit, reload, navigation and profile change.
+        let nonce = dragNonce, input = drafts, slot = key(selection), incomplete = incompleteSlot
+        isConfirmingExposure = true
+        let isAllowed = confirmPageExposure(labels)
+        isConfirmingExposure = false
+        guard !isProtected else {
+            status = protectedStatus
+            return false
+        }
+        guard isAllowed else {
+            status = EditorStatus(kind: .info, text: "저장을 취소했습니다. 잠금 화면은 그대로입니다.")
+            return false
+        }
+        guard !preview, dragNonce == nonce, drafts == input, key(selection) == slot, incompleteSlot == incomplete else {
+            return reject("확인하는 동안 내용이 바뀌어 저장하지 않았습니다. 다시 시도하세요.")
+        }
+        return true
     }
 
     /// Saves a new folder that no key opens yet. With `climate`, it can hold that climate's presets.
@@ -1063,16 +1229,27 @@ final class EditorModel: ObservableObject {
         return "\(text)\n\n함께 저장할 키 \(others.count)개\n\n\(lines.joined(separator: "\n"))"
     }
 
+    /// What came of accepting the new timing.
+    enum TimingConfirmation {
+        case saved
+        /// The comparison no longer fits the input, so the timing has to be compared again.
+        case outdated
+        /// The save failed or was cancelled, as `status` tells. Comparing again would not help.
+        case stopped
+    }
+
     /// Saves the reviewed drafts together with the switch to common timing.
-    func confirmTimingChange() {
-        guard let pending = pendingSave else { return }
+    @discardableResult
+    func confirmTimingChange() -> TimingConfirmation {
+        guard let pending = pendingSave else { return .outdated }
         dropPendingSave()
         guard !readOnly, pending.board == layout, pending.saves.allSatisfy({ drafts[$0.slot] == $0.draft }) else {
             _ = reject("확인하는 동안 내용이 바뀌어 저장하지 않았습니다. 다시 저장하세요.")
-            return
+            return .outdated
         }
-        guard let steps = staged(pending.saves, switchingTiming: true, isAll: pending.saves.count > 1) else { return }
-        write(steps)
+        guard let steps = staged(pending.saves, switchingTiming: true, isAll: pending.saves.count > 1),
+              write(steps) else { return .stopped }
+        return .saved
     }
 
     /// The draft stays unsaved.
@@ -1157,6 +1334,9 @@ final class EditorModel: ObservableObject {
                 var next = board
                 do {
                     try apply(save.draft, at: save.slot, switchingTiming: switchingTiming, to: &next)
+                    // A page may be without visible keys only until the next key of the same save. Done for
+                    // every step, so that undoing a later one does not switch the page off again.
+                    try next.keepLockedPages(of: layout)
                     fitting = (position, next)
                     break
                 } catch {
@@ -1182,7 +1362,8 @@ final class EditorModel: ObservableObject {
     /// Saves all steps at once. Each of them can be undone on its own, without its unsaved input.
     @discardableResult
     private func write(_ steps: [StagedSave]) -> Bool {
-        guard let first = steps.first, let last = steps.last, persist(last.after) else { return false }
+        guard let first = steps.first, let last = steps.last,
+              allowsExposure(of: last.after), persist(last.after) else { return false }
         let wasOccupied = layout.slots(first.slot.page)[first.slot.index] != nil
         let input = drafts
         publish(last.after)
@@ -1278,7 +1459,7 @@ final class EditorModel: ObservableObject {
     var redoTitle: String? { canTravel ? history.nextRedo?.title : nil }
 
     private var canTravel: Bool {
-        !readOnly && pendingSave == nil && timingComparison == nil && historyWarning == nil
+        !readOnly && pendingSave == nil && timingComparison == nil && historyWarning == nil && !isConfirmingExposure
     }
 
     /// Takes back the last change of unsaved input, or else the last saved edit. Never runs or reverses
@@ -1325,7 +1506,7 @@ final class EditorModel: ObservableObject {
                 return
             }
             if !isConfirmed, let restored, widensLock(restored, replacing: current, stored: storedEntry(slot, in: layout)) {
-                return askForHistory(step, isUndo: isUndo)
+                return askForHistory(step, isUndo: isUndo, widening: [slot.page], in: layout)
             }
             drafts[slot] = restored
             target = slot
@@ -1345,8 +1526,13 @@ final class EditorModel: ObservableObject {
                 _ = reject("\(location(slot))의 저장하지 않은 입력이 필요로 하는 항목입니다. 먼저 저장하거나 되돌리세요.")
                 return
             }
-            if !isConfirmed, widensLock(change, to: restored, isUndo: isUndo) {
-                return askForHistory(step, isUndo: isUndo)
+            if let slot = incompleteSlot, !restored.contains(slot.page) {
+                _ = reject("\(location(slot))에서 고르던 동작이 있습니다. 먼저 정하거나 되돌리세요.")
+                return
+            }
+            let widened = isConfirmed ? [] : widenedPanels(change, to: restored, isUndo: isUndo)
+            guard widened.isEmpty else {
+                return askForHistory(step, isUndo: isUndo, widening: widened, in: restored)
             }
             guard persist(restored) else { return }
             drafts = input
@@ -1361,10 +1547,13 @@ final class EditorModel: ObservableObject {
         status = EditorStatus(kind: .success, text: "\(isUndo ? "실행 취소" : "다시 실행"): \(step.title)")
     }
 
-    private func askForHistory(_ step: EditorHistory.Step, isUndo: Bool) {
+    /// Names the pages and folders where `board` would allow more.
+    private func askForHistory(_ step: EditorHistory.Step, isUndo: Bool, widening panels: Set<UUID>, in board: Board) {
         pendingHistory = PendingHistory(isUndo: isUndo, serial: step.serial, board: layout, drafts: drafts)
+        let labels = (board.pages + board.folderIDs).filter { panels.contains($0) }.map { Self.label(for: $0, in: board) }
         historyWarning = """
         ‘\(step.title)’ 단계를 \(isUndo ? "되돌리면" : "다시 실행하면") 잠금 중에 보이거나 쓸 수 있는 항목이 늘어날 수 있습니다.
+        대상: \(labels.joined(separator: ", "))
         계속할까요?
         """
     }
@@ -1397,12 +1586,16 @@ final class EditorModel: ObservableObject {
         return LockGrants(draft.entry).exceeds(known)
     }
 
-    private func widensLock(_ change: EditorHistory.BoardChange, to board: Board, isUndo: Bool) -> Bool {
-        if LockGrants(board).exceeds(LockGrants(layout)) { return true }
-        return change.drafts.contains { slot, draft in
+    /// Where a saved step or the input that returns with it would allow more while locked.
+    private func widenedPanels(_ change: EditorHistory.BoardChange, to board: Board, isUndo: Bool) -> Set<UUID> {
+        var panels = LockGrants(board).panels(exceeding: LockGrants(layout))
+        for (slot, draft) in change.drafts {
             let (current, restored) = isUndo ? (draft.after, draft.before) : (draft.before, draft.after)
-            return restored.map { widensLock($0, replacing: current, stored: storedEntry(slot, in: board)) } ?? false
+            if let restored, widensLock(restored, replacing: current, stored: storedEntry(slot, in: board)) {
+                panels.insert(slot.page)
+            }
         }
+        return panels
     }
 
     // MARK: Drag and drop
@@ -1480,16 +1673,25 @@ final class EditorModel: ObservableObject {
         var next = layout
         do {
             try change(&next)
+        } catch BoardError.duplicatePageName {
+            return reject("이미 사용 중인 페이지 이름입니다. 다른 이름을 입력하세요.")
+        } catch BoardError.reservedPageName {
+            return reject("‘페이지 1’ 같은 이름은 자동 번호로 사용합니다. 번호로 표시하려면 이름을 비우세요.")
         } catch {
             status = EditorStatus(kind: .failure, text: failure ?? Self.message(for: error))
             return false
         }
-        guard persist(next) else { return false }
+        guard allowsExposure(of: next), persist(next) else { return false }
 
-        let previous = layout, input = drafts
+        let previous = layout, input = drafts, shown = key(selection)
         publish(next)
         var step = EditorHistory.BoardChange(before: previous, after: next)
         step.drafts = draftChanges(since: input)
+        // Undo and redo show a single page again once it is back.
+        let changedPages = Set(previous.pages).symmetricDifference(next.pages)
+        if changedPages.count == 1, let id = changedPages.first {
+            step.slot = id == shown.page ? shown : SlotKey(page: id, index: 0)
+        }
         switch effect {
         case .none:
             break
@@ -1663,7 +1865,7 @@ final class EditorModel: ObservableObject {
         forgetHistory()
         layout = newLayout
         path = []
-        page = preview ? newLayout.lockedStart : newLayout.normalStart
+        page = start(of: newLayout)
         drafts = newDrafts
         preservedInput = nil
         isProtected = protects

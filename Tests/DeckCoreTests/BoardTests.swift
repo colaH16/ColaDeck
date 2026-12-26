@@ -41,6 +41,7 @@ final class BoardTests: XCTestCase {
     func testAC002AndAC004OnlyVisibleKeysShowInPlaceAndHiddenKeysMove() throws {
         var board = abcd()
         try board.set(Entry(tile: tile("A"), visible: true), at: 0, on: zero)
+        try board.setPageLocked(zero, enabled: true)
         XCTAssertEqual(titles(board.slots(zero, locked: true)), padded(["A"]))
         XCTAssertEqual(titles(board.slots(zero)), padded(["A", "B", "C", "D"]))
         try board.move(from: 1, to: 10, on: zero)
@@ -59,6 +60,13 @@ final class BoardTests: XCTestCase {
             try board.set(Entry(tile: tile("Next"), kind: .next), at: 13, on: page)
             try board.set(Entry(tile: tile("Previous"), kind: .previous), at: 14, on: page)
         }
+        // Page keys are always visible, but new pages stay hidden until they are switched on.
+        for page in board.pages {
+            XCTAssertEqual(board.slots(page, locked: true), Array(repeating: nil, count: 15))
+            for index in [13, 14] { XCTAssertNil(board.destination(from: page, index: index, locked: true)) }
+        }
+        for page in board.pages { try board.setPageLocked(page, enabled: true) }
+        XCTAssertEqual(board.activeLockedStart, zero)
         for locked in [false, true] {
             XCTAssertEqual(board.pages.map { board.destination(from: $0, index: 13, locked: locked) }, [second, third, zero])
             XCTAssertEqual(board.pages.map { board.destination(from: $0, index: 14, locked: locked) }, [third, zero, second])
@@ -75,6 +83,10 @@ final class BoardTests: XCTestCase {
         let inner = try addFolder(&board, on: outer, at: 1)
         try board.set(Entry(tile: tile("Next"), kind: .next), at: 2, on: inner)
         try board.set(Entry(tile: tile("Folder"), kind: .folder, visible: true), at: 5, on: zero)
+        // Another visible key keeps the page on, whatever happens to the folder.
+        try board.set(Entry(tile: tile("A"), visible: true), at: 0, on: zero)
+        try board.setPageLocked(zero, enabled: true)
+        XCTAssertEqual(titles(board.slots(zero, locked: true)), padded(["A"]))
         XCTAssertNil(board.slots(zero, locked: true)[5], "Navigation alone must not reveal a folder")
         XCTAssertNil(board.destination(from: zero, index: 5, locked: true))
         for page in [outer, inner] {
@@ -96,6 +108,7 @@ final class BoardTests: XCTestCase {
             XCTAssertNil(detached.parent(of: outer))
             XCTAssertEqual(detached.slots(outer), board.slots(outer))
             XCTAssertEqual(detached.slots(inner), board.slots(inner))
+            XCTAssertEqual(detached.activeLockedStart, zero)
             XCTAssertEqual(detached.slots(outer, locked: true), Array(repeating: nil, count: 15))
         }
     }
@@ -157,6 +170,8 @@ final class BoardTests: XCTestCase {
         var board = abcd()
         let second = try board.addPage(), third = try board.addPage()
         try board.setStart(second, locked: false)
+        try board.set(Entry(tile: tile("Home"), visible: true), at: 0, on: third)
+        try board.setPageLocked(third, enabled: true)
         try board.setStart(third, locked: true)
         let child = try addFolder(&board, on: zero, at: 5)
         let data = try JSONEncoder().encode(board)

@@ -12,11 +12,12 @@ final class DeviceScreenTests: XCTestCase {
         let first = board.normalStart
         let second = try board.addPage()
         let third = try board.addPage()
-        try board.setStart(second, locked: true)
         try board.setStart(third, locked: false)
         for page in board.pages {
             try board.set(Entry(tile: tile, kind: .next), at: 14, on: page)
+            try board.setPageLocked(page, enabled: true)
         }
+        try board.setStart(second, locked: true)
         var live = DeviceScreen()
         live.transition(to: .unlocked, board: board)
         XCTAssertEqual(live.page, third)
@@ -42,6 +43,7 @@ final class DeviceScreenTests: XCTestCase {
         try board.set(Entry(tile: tile, kind: .folder), at: 3, on: home)
         let child = try XCTUnwrap(board.slots(home)[3]?.child)
         try board.set(Entry(tile: tile, visible: true), at: 7, on: child)
+        try board.setPageLocked(home, enabled: true)
         var live = DeviceScreen()
         live.transition(to: .locked, board: board)
         XCTAssertTrue(live.press([3], board: board))
@@ -51,7 +53,7 @@ final class DeviceScreenTests: XCTestCase {
         XCTAssertTrue(live.press([3], board: board))
         try board.set(Entry(tile: tile), at: 7, on: child)
         live.refresh(board)
-        XCTAssertEqual(live.page, home)
+        XCTAssertNil(live.page) // The last visible key is gone.
         XCTAssertNil(live.entries[3])
     }
 
@@ -96,6 +98,34 @@ final class DeviceScreenTests: XCTestCase {
         XCTAssertTrue(live.press([4], board: board))
         XCTAssertEqual(live.page, first)
         XCTAssertTrue(live.path.isEmpty)
+    }
+
+    // AC-043, AC-048. A previously open root cannot linger after its last incoming edge disappears.
+    func testRefreshRevokesUnreachableRootAndBlacksOutWithoutStart() throws {
+        var board = Board(first: [])
+        let first = board.normalStart
+        let hidden = try board.addPage()
+        let last = try board.addPage()
+        for id in [first, hidden, last] { try board.set(key(.nextPage), at: 0, on: id) }
+        try board.setPageLocked(first, enabled: true)
+        try board.setPageLocked(last, enabled: true)
+        var live = DeviceScreen()
+        live.transition(to: .locked, board: board)
+        XCTAssertTrue(live.press([0], board: board))
+        XCTAssertEqual(live.page, last)
+        try board.set(key(nil), at: 0, on: first)
+        XCTAssertFalse(live.press([0], board: board))
+        live.refresh(board)
+        XCTAssertEqual(live.page, first)
+        try board.setLockedStart(nil)
+        live.refresh(board)
+        XCTAssertNil(live.page)
+        XCTAssertTrue(live.entries.allSatisfy { $0 == nil })
+        XCTAssertFalse(live.press([0], board: board))
+        try board.set(key(.nextPage), at: 0, on: first)
+        live.transition(to: .unlocked, board: board)
+        XCTAssertTrue(live.press([0], board: board))
+        XCTAssertEqual(live.page, hidden)
     }
 
     func testChordDoesNotNavigate() throws {
@@ -156,6 +186,7 @@ final class DeviceScreenTests: XCTestCase {
         }
         try board.set(key(.ha(climate), long: .folder(folder)), at: 3, on: home)
         try board.set(key(.folder(folder)), at: 4, on: home)
+        try board.setPageLocked(home, enabled: true)
 
         var live = DeviceScreen()
         live.transition(to: .unlocked, board: board)

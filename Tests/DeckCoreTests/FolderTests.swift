@@ -71,6 +71,8 @@ final class FolderTests: XCTestCase {
         try board.set(folderKey(shared), at: 1, on: first)
         try board.set(key(visible: true, tap: .obs(.launch), long: .folder(shared)), at: 2, on: second)
         try board.set(key(visible: true, tap: .nextPage, long: .previousPage), at: 3, on: shared)
+        try board.set(key(visible: true), at: 1, on: third)
+        for id in board.pages { try board.setPageLocked(id, enabled: true) }
 
         for locked in [false, true] {
             XCTAssertEqual(board.destination(from: first, index: 1, locked: locked), shared)
@@ -98,7 +100,9 @@ final class FolderTests: XCTestCase {
         let page = board.normalStart
         let folder = try board.createFolder(name: "Folder")
         try board.set(key(visible: true, tap: .folder(folder)), at: 1, on: page)
+        try board.set(key(visible: true), at: 2, on: page) // Keeps the page on once the link is hidden.
         XCTAssertTrue(board.canEnter(from: page, index: 1, longPress: false, locked: false))
+        try board.setPageLocked(page, enabled: true)
         XCTAssertFalse(board.canEnter(from: page, index: 1, longPress: false, locked: true), "Nothing is visible inside")
 
         try board.set(key(visible: true), at: 4, on: folder)
@@ -109,6 +113,7 @@ final class FolderTests: XCTestCase {
         try board.set(key(visible: false, tap: .folder(folder)), at: 1, on: page)
         XCTAssertTrue(board.canEnter(from: page, index: 1, longPress: false, locked: false))
         XCTAssertFalse(board.canEnter(from: page, index: 1, longPress: false, locked: true))
+        XCTAssertEqual(board.activeLockedStart, page)
         XCTAssertEqual(board.slots(folder, locked: true), blank)
     }
 
@@ -121,6 +126,8 @@ final class FolderTests: XCTestCase {
         XCTAssertEqual(board.climateSource(folder), climate(), "The source carries no permission")
         try board.set(presetKey(), at: 1, on: folder)
         try board.set(key(visible: true, tap: .ha(climate(controlLocked: true)), long: .folder(folder)), at: 0, on: page)
+        try board.set(key(visible: true), at: 5, on: page) // Keeps the page on without the climate key.
+        try board.setPageLocked(page, enabled: true)
         XCTAssertTrue(board.canEnter(from: page, index: 0, longPress: true, locked: true))
         XCTAssertNotNil(board.slots(folder, locked: true)[1])
 
@@ -140,6 +147,7 @@ final class FolderTests: XCTestCase {
             XCTAssertFalse(shared.canEnter(from: page, index: 1, longPress: long, locked: true), "\(index)")
             XCTAssertNil(shared.destination(from: page, index: 1, locked: true, longPress: long), "\(index)")
             try shared.set(nil, at: 0, on: page)
+            XCTAssertEqual(shared.activeLockedStart, page, "\(index)")
             XCTAssertEqual(shared.slots(folder, locked: true), blank, "\(index)")
         }
 
@@ -155,6 +163,9 @@ final class FolderTests: XCTestCase {
         try board.set(key(visible: true), at: 1, on: inner)
         try board.set(folderKey(inner), at: 1, on: presets)
         try board.set(folderKey(presets), at: 1, on: page)
+        try board.set(key(visible: true), at: 5, on: page)
+        try board.setPageLocked(page, enabled: true)
+        XCTAssertNotNil(board.slots(page, locked: true)[5])
         XCTAssertEqual(board.slots(page)[1]?.visible, false)
         XCTAssertEqual(board.slots(inner, locked: true), blank)
 
@@ -211,6 +222,8 @@ final class FolderTests: XCTestCase {
         let page = board.normalStart
         var location: String?
         try board.importLegacyFolders(location: &location)
+        try board.migratePageSettings()
+        XCTAssertNoThrow(try tampered(board) { _ in }.validated())
         let folder = try XCTUnwrap(board.folderIDs.first)
         XCTAssertEqual(board.slots(page)[0]?.ha, climate(controlLocked: true))
         XCTAssertEqual(board.slots(page)[0]?.longAction, .folder(folder))
@@ -424,6 +437,14 @@ final class FolderTests: XCTestCase {
         var board = try legacyBoard(deep)
         var location: String?
         try board.importLegacyFolders(location: &location)
+        XCTAssertThrowsError(try board.validated(), "What may show while locked is still unknown") {
+            XCTAssertEqual($0 as? BoardError, .invalidStructure)
+        }
+        XCTAssertNil(board.activeLockedStart)
+        XCTAssertEqual(board.slots(ids[0], locked: true), blank)
+        try board.migratePageSettings()
+        XCTAssertEqual(board.activeLockedStart, ids[0])
+        XCTAssertEqual(board.lockedPages, [ids[0]])
         XCTAssertEqual(board.folderIDs.count, 8)
         XCTAssertEqual(board.folderName(ids[7]), "Level 7")
         let presets = try XCTUnwrap(board.destination(from: ids[7], index: 1, locked: false, longPress: true))
@@ -434,6 +455,8 @@ final class FolderTests: XCTestCase {
         // Preset folders do not count, but the 64 pages leave no room for an ordinary folder.
         var wide = try legacyBoard((0..<64).map { _ in (UUID(), [0: ac, 1: ac]) }, pages: 64)
         try wide.importLegacyFolders(location: &location)
+        try wide.migratePageSettings()
+        XCTAssertEqual(wide.lockedPages, [wide.normalStart], "No key leads to the other pages")
         XCTAssertEqual(wide.folderIDs.count, 128, "Equal climates are not merged")
         XCTAssertNoThrow(try wide.set(nil, at: 0, on: wide.normalStart))
         assertRejected(wide, .panelLimitExceeded) { _ = try $0.createFolder(name: "X") }
@@ -445,9 +468,11 @@ final class FolderTests: XCTestCase {
         var location: String?
         var board = try legacyBoard((0..<8).map { _ in (UUID(), keys) }, pages: 8)
         try board.importLegacyFolders(location: &location)
+        try board.migratePageSettings()
         XCTAssertEqual(board.folderIDs.count, 120)
 
         let page = try board.addPage()
+        XCTAssertEqual(board.lockedPages, [board.normalStart], "A new page starts hidden")
         _ = try board.createFolder(name: "Plain")
         try board.set(folderKey(nil), at: 0, on: page)
         XCTAssertEqual(ordinaryPanels(board), 11)
@@ -460,6 +485,7 @@ final class FolderTests: XCTestCase {
         // 64 pages with 960 preset folders reach the absolute limit.
         var full = try legacyBoard((0..<64).map { _ in (UUID(), keys) }, pages: 64)
         try full.importLegacyFolders(location: &location)
+        try full.migratePageSettings()
         XCTAssertEqual(full.pages.count + full.folderIDs.count, 1024)
         assertRejected(full, .panelLimitExceeded) {
             _ = try $0.createFolder(name: "Presets", climate: self.climate())

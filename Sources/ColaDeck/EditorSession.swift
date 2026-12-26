@@ -35,9 +35,9 @@ extension EditorModel {
     /// Accepts the timing on display, then saves whatever did not wait for it.
     func acceptTiming() -> SaveAllOutcome {
         guard timingComparison != nil else { return saveEverything() }
-        confirmTimingChange()
-        // Checked first: a failed save can also leave nothing to review.
-        if isProtected || status.kind == .failure { return .failed(status.text) }
+        // Checked first: a failed save can also leave nothing to review, and a cancelled one must not
+        // ask about the same timing again.
+        if confirmTimingChange() == .stopped || isProtected { return .failed(status.text) }
         return needsReview ? saveEverything() : .saved
     }
 }

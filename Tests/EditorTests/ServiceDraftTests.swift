@@ -15,7 +15,7 @@ struct ServiceDraftTests {
 
     /// Opens a board whose first key has the given actions and, as in old files, no chosen state.
     private func using(
-        tap: KeyAction? = nil, long: KeyAction? = nil, visible: Bool = false,
+        tap: KeyAction? = nil, long: KeyAction? = nil, visible: Bool = false, allowingExposure: Bool = false,
         _ check: (EditorModel, BoardStore) throws -> Void
     ) throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -30,7 +30,7 @@ struct ServiceDraftTests {
             try board.set(entry, at: 0, on: board.normalStart)
         }
         try store.save(board)
-        try check(EditorModel(store: store), store)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in allowingExposure }), store)
     }
 
     private func bind(_ model: EditorModel, _ action: KeyAction?, long: Bool = false) {
@@ -515,8 +515,10 @@ struct ServiceDraftTests {
     }
 
     @Test func lockedPreviewChangesNothing() throws {
-        try using(tap: mute, visible: true) { model, _ in
+        try using(tap: mute, visible: true, allowingExposure: true) { model, _ in
+            #expect(model.setPageLocked(model.page, enabled: true))
             model.activeProfile = .locked
+            #expect(model.selectedEntry?.action != nil)
             let layout = model.layout
             model.chooseServiceDisplay(.recording)
             model.setServiceLocked(true)

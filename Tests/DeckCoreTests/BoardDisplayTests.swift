@@ -222,6 +222,7 @@ final class BoardDisplayTests: XCTestCase {
 
     // MARK: - Files
 
+    /// A v5 file is converted once. The current file that results is only read from then on.
     func testCurrentFilesWithoutADisplayStayValidAndUnchanged() throws {
         let entry = #"{"tile":{"title":"키","symbol":"star","colorIndex":0},"kind":"regular","visible":true,"suppressDefaultLong":false}"#
         let slots = ([entry] + Array(repeating: "null", count: 14)).joined(separator: ",")
@@ -234,8 +235,12 @@ final class BoardDisplayTests: XCTestCase {
         let board = try store.load()
         XCTAssertEqual(board.slots(board.normalStart)[0]?.tile.title, "키")
         XCTAssertNil(board.slots(board.normalStart)[0]?.display)
-        XCTAssertEqual(try Data(contentsOf: url), data)
-        XCTAssertFalse(String(decoding: try StoredBoard.encode(board), as: UTF8.self).contains("display"))
+        let converted = try Data(contentsOf: url)
+        XCTAssertNotEqual(converted, data)
+        XCTAssertEqual(try StoredBoard(board: converted).version, 6)
+        XCTAssertFalse(String(decoding: converted, as: UTF8.self).contains("display"))
+        XCTAssertEqual(try store.load(), board)
+        XCTAssertEqual(try Data(contentsOf: url), converted, "Loading must not rewrite a current file")
     }
 
     func testCorruptDisplaysFailClosedAndAreKept() throws {

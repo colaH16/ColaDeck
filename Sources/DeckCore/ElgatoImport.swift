@@ -110,7 +110,7 @@ public struct ElgatoImport: Sendable {
 
     /// Returns a copy of `board` with the profile appended, or throws without a partial result.
     /// Every call creates new pages and folders. Keys that are unsupported or not approved keep
-    /// their place, do nothing, and say why in the second caption.
+    /// their place, do nothing, and say why in the second caption and in `Entry.importIssue`.
     public func applying(to board: Board, approved: Set<Int>) throws -> Board {
         guard approved.isSubset(of: rows.filter(\.canApprove).map(\.id)) else { throw Failure.invalidApproval }
         // Chosen up front, so keys can link to folders before the board has them.
@@ -143,10 +143,12 @@ public struct ElgatoImport: Sendable {
     private static func entry(for key: Key, isApproved: Bool, folders: [UUID]) -> Entry {
         let mapping = key.mapping
         guard mapping.status == .ready || (mapping.status == .review && isApproved) else {
-            let symbol = mapping.status == .review ? "hourglass" : "nosign"
-            var tile = Tile(title: key.title, symbol: symbol, colorIndex: 0)
+            let issue: ImportIssue = mapping.status == .review ? .unapproved : .unsupported
+            var tile = Tile(title: key.title, symbol: issue == .unapproved ? "hourglass" : "nosign", colorIndex: 0)
             tile.subtitle = mapping.caption
-            return Entry(tile: tile)
+            var entry = Entry(tile: tile)
+            entry.importIssue = issue
+            return entry
         }
         var entry = Entry(tile: Tile(title: key.title, symbol: mapping.symbol, colorIndex: 0))
         switch mapping.plan {
@@ -163,14 +165,17 @@ public struct ElgatoImport: Sendable {
         return entry
     }
 
-    /// Whether everything that was on the old board is still there unchanged.
+    /// Whether everything that was on the old board is still there unchanged. Equal `lockedPages`
+    /// also mean that no added page is switched on for the lock screen.
     private static func isKept(_ old: Board, in new: Board) -> Bool {
         guard new.pages.starts(with: old.pages), Set(old.folderIDs).isSubset(of: new.folderIDs),
               new.normalStart == old.normalStart, new.lockedStart == old.lockedStart,
+              new.activeLockedStart == old.activeLockedStart, new.lockedPages == old.lockedPages,
               new.usesCommonTiming == old.usesCommonTiming, new.timing == old.timing,
               new.multis == old.multis else { return false }
         for id in old.pages + old.folderIDs {
             guard new.slots(id) == old.slots(id), new.folderName(id) == old.folderName(id),
+                  new.pageName(id) == old.pageName(id),
                   new.climateSource(id) == old.climateSource(id) else { return false }
         }
         return true

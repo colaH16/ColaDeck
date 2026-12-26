@@ -8,7 +8,8 @@ import DeckCore
 /// Undo, redo and saving everything at once, as edited through the model. No key is ever run.
 @MainActor
 struct EditorHistoryTests {
-    private func using(_ board: Board = Board(first: []),
+    /// Only with `allowingExposure` may a save open a page to the lock screen. Undo and redo ask on their own.
+    private func using(_ board: Board = Board(first: []), allowingExposure: Bool = false,
                        _ check: (EditorModel, BoardStore, URL) throws -> Void) throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -16,7 +17,7 @@ struct EditorHistoryTests {
         let url = dir.appending(path: "board.json")
         let store = BoardStore(url: url)
         try store.save(board)
-        try check(EditorModel(store: store), store, url)
+        try check(EditorModel(store: store, confirmPageExposure: { _ in allowingExposure }), store, url)
     }
 
     private func edit(_ model: EditorModel, _ index: Int, _ title: String) {
@@ -313,27 +314,42 @@ struct EditorHistoryTests {
     // MARK: Lock screen
 
     @Test func returningToAShownKeyNeedsConsent() throws {
-        try using { (model, store, _) throws in
-            edit(model, 1, "가")
-            model.draft.visible = true
-            model.saveDraft()
-            model.draft.visible = false
-            model.saveDraft()
-            let hidden = model.layout
+        // Hiding the last visible key also switches its page off, which undo has to bring back.
+        for hasOtherKey in [true, false] {
+            try using(allowingExposure: true) { (model, store, _) throws in
+                let page = model.page
+                if hasOtherKey {
+                    edit(model, 5, "나")
+                    model.draft.visible = true
+                    model.saveDraft()
+                }
+                edit(model, 1, "가")
+                model.draft.visible = true
+                model.saveDraft()
+                #expect(model.setPageLocked(page, enabled: true))
+                let shown = model.layout
+                #expect(shown.slots(page, locked: true)[1] != nil)
+                model.draft.visible = false
+                model.saveDraft()
+                let hidden = model.layout
+                #expect(hidden.lockedPages == (hasOtherKey ? [page] : []))
+                #expect(hidden.slots(page, locked: true)[1] == nil)
 
-            model.undo()
-            #expect(model.historyWarning != nil && model.layout == hidden && model.undoTitle == nil)
-            #expect(!model.saveAll())
-            model.cancelHistory()
-            #expect(model.historyWarning == nil && model.undoTitle != nil)
-            #expect(try store.load() == hidden)
+                model.undo()
+                #expect(model.historyWarning != nil && model.layout == hidden && model.undoTitle == nil)
+                #expect(!model.saveAll())
+                model.cancelHistory()
+                #expect(model.historyWarning == nil && model.undoTitle != nil)
+                #expect(try store.load() == hidden)
 
-            model.undo()
-            model.confirmHistory()
-            #expect(model.historyWarning == nil && model.selectedEntry?.visible == true)
-            #expect(try store.load() == model.layout)
-            model.redo() // Hiding it again adds nothing.
-            #expect(model.historyWarning == nil && model.layout == hidden)
+                model.undo()
+                model.confirmHistory()
+                #expect(model.historyWarning == nil && model.selectedEntry?.visible == true)
+                #expect(model.layout == shown)
+                #expect(try store.load() == shown)
+                model.redo() // Hiding it again adds nothing.
+                #expect(model.historyWarning == nil && model.layout == hidden)
+            }
         }
     }
 
@@ -362,13 +378,16 @@ struct EditorHistoryTests {
     }
 
     @Test func movingAShownKeyAddsNothing() throws {
-        try using { model, _, _ in
+        try using(allowingExposure: true) { model, _, _ in
             edit(model, 1, "가")
             model.draft.visible = true
             model.saveDraft()
+            #expect(model.setPageLocked(model.page, enabled: true))
             #expect(model.acceptDrop([model.dragPayload(for: 1)], at: 6))
+            #expect(model.layout.slots(model.page, locked: true)[6] != nil)
             model.undo()
             #expect(model.historyWarning == nil && title(model, 1) == "가" && title(model, 6) == nil)
+            #expect(model.layout.slots(model.page, locked: true)[1] != nil)
         }
     }
 

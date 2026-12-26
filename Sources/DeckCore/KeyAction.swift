@@ -44,7 +44,7 @@ struct UnknownEntryField: Error {
 
 private enum EntryField: String, CodingKey {
     case tile, kind, visible, child, action, longAction, suppressDefaultLong, cancelOverride
-    case display, serviceDisplay, serviceLocked, showStatus
+    case display, serviceDisplay, serviceLocked, showStatus, importIssue
 }
 
 /// Matches every key. A container keyed by `EntryField` would hide unknown ones.
@@ -86,6 +86,7 @@ extension Entry {
         // Absent in v5 files from before they existed. Kept nil, so loading such a file changes nothing.
         serviceDisplay = try fields.decodeIfPresent(ServiceDisplay.self, forKey: .serviceDisplay)
         serviceLocked = try fields.decodeIfPresent(Bool.self, forKey: .serviceLocked)
+        importIssue = try fields.decodeIfPresent(ImportIssue.self, forKey: .importIssue)
         showStatus = try fields.decodeIfPresent(Bool.self, forKey: .showStatus)
     }
 

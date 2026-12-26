@@ -26,6 +26,7 @@ private func list(_ name: String, endingIn last: MultiCommand = .delay(2)) -> Mu
 }
 
 /// Two root pages and a folder. Key 2 of the first page runs `list`, and key 14 goes to the second page.
+/// Only the first page is open while locked.
 private struct Scene {
     var board = Board(first: [])
     let first: UUID
@@ -37,6 +38,7 @@ private struct Scene {
         second = try board.addPage()
         folder = try board.createFolder(name: "작업")
         try board.set(key(.nextPage), at: 14, on: first)
+        try board.setPageLocked(first, enabled: true)
     }
 
     mutating func bind(_ list: MultiAction, long: Bool = false) throws {
@@ -185,6 +187,16 @@ private struct Scene {
         locked.transition(to: .locked, board: scene.board)
         #expect(locked.page == scene.first && locked.path.isEmpty)
 
+        // Neither a page that is off nor an unknown session shows anything.
+        var closed = scene.board
+        try closed.setPageLocked(scene.first, enabled: false)
+        for (session, board) in [(ConsoleSession.locked, closed), (.unknown, scene.board)] {
+            var dark = live
+            dark.transition(to: session, board: board)
+            #expect(dark.page == nil && dark.path.isEmpty)
+            #expect(dark.entries.allSatisfy { $0 == nil })
+        }
+
         shared.steps[1].command = .delay(3)
         try scene.board.saveMulti(shared)
         let back = live.press([0], board: scene.board)
@@ -222,6 +234,7 @@ private struct Scene {
         for session in [ConsoleSession.locked, .unknown] {
             var live = scene.screen(session)
             let before = live.page
+            #expect(before == (session == .locked ? scene.first : nil))
             let finished = live.finish(end, from: 2, longPress: false, board: scene.board)
             #expect(!finished && live.page == before)
         }

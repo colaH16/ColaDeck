@@ -168,15 +168,20 @@ enum ElgatoAppend {
     static func firstPage(of next: Board, after old: Board) throws -> UUID {
         guard next.pages.starts(with: old.pages),
               next.normalStart == old.normalStart, next.lockedStart == old.lockedStart,
+              next.activeLockedStart == old.activeLockedStart,
               next.usesCommonTiming == old.usesCommonTiming, next.timing == old.timing, next.multis == old.multis
         else { throw Failure.changesExisting }
         let existing = old.pages + old.folderIDs
         for id in existing {
             guard next.contains(id), next.slots(id) == old.slots(id), next.folderName(id) == old.folderName(id),
+                  next.pageName(id) == old.pageName(id),
                   next.climateSource(id) == old.climateSource(id) else { throw Failure.changesExisting }
         }
-        guard let first = next.pages.dropFirst(old.pages.count).first else { throw Failure.noPages }
         let known = Set(existing)
+        guard next.lockedPages.filter(known.contains) == old.lockedPages else { throw Failure.changesExisting }
+        guard let first = next.pages.dropFirst(old.pages.count).first else { throw Failure.noPages }
+        // New pages start switched off, even without a key that could show.
+        guard next.lockedPages == old.lockedPages else { throw Failure.shownWhileLocked }
         for id in next.pages + next.folderIDs where !known.contains(id) {
             // Page and Back keys are always visible, and folder keys only follow their contents.
             let isShown = next.slots(id).compactMap { $0 }.contains {

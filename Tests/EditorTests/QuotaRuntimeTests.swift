@@ -97,6 +97,7 @@ private func refresh(_ target: QuotaTarget, locked: Bool = false) -> KeyAction {
 private func makeBoard(_ entries: Entry...) throws -> Board {
     var board = Board(first: [])
     for (index, entry) in entries.enumerated() { try board.set(entry, at: index, on: board.normalStart) }
+    if board.lockableKeyCount(board.normalStart) > 0 { try board.setPageLocked(board.normalStart, enabled: true) }
     return board
 }
 
@@ -184,6 +185,7 @@ struct QuotaRuntimeTests {
         var board = try makeBoard(key(refresh(.codex, locked: true)), key(refresh(.all, locked: true)))
         let other = try board.addPage()
         try board.set(key(shows: .codex, locked: true), at: 0, on: other)
+        try board.setPageLocked(other, enabled: true)
         for index in 0...1 { #expect(try binding(index, .locked, board) == nil) }
         #expect(try binding(0, .unlocked, board) != nil)
 
@@ -291,6 +293,7 @@ struct QuotaRuntimeTests {
         let item = key(refresh(.codex, locked: true), shows: .codex, locked: true)
         try board.set(item, at: 3, on: folder)
         try board.set(key(.folder(folder)), at: 0, on: board.normalStart)
+        try board.setPageLocked(board.normalStart, enabled: true)
         var screen = makeScreen(.locked, board)
         let opened = screen.open(0, longPress: false, board: board)
         #expect(opened && screen.quotaTarget(at: 3, board: board) == .codex)
