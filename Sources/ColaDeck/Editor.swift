@@ -203,7 +203,7 @@ struct TimingComparisonSheet: View {
 // MARK: - Header
 
 private enum SettingsSheet: String, Identifiable {
-    case general, deck, elgato, startup, connections, quota
+    case general, deck, elgato, startup, connections, quota, lockPreview, permissions
     var id: Self { self }
 }
 
@@ -231,6 +231,8 @@ private struct EditorHeader: View {
         .accessibilitySettingsFallback(isPresented: $accessibilityFailed)
         .sheet(item: $settings) { sheet in
             switch sheet {
+            case .lockPreview: LockPreview(model: model, device: device)
+            case .permissions: LockPermissions(model: model, device: device)
             case .general: LongPressSettingsView(model: model)
             case .deck: deckSettings
             case .elgato: ElgatoImportSheet(model: model)
@@ -269,14 +271,15 @@ private struct EditorHeader: View {
                 .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크, OBS 녹화를 제어합니다.")
             Spacer()
             settingsMenu
-            Picker("보기", selection: $model.activeProfile) {
-                Text("배치 편집").tag(Profile.normal)
-                Text("잠금 미리보기").tag(Profile.locked)
-            }
-            .disabled(model.diagnostic != nil)
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 210)
+            // Keep the inspector mounted so even a partially chosen action survives a preview.
+            Button("잠금 미리보기", systemImage: "lock.rectangle") { settings = .lockPreview }
+                .disabled(model.diagnostic != nil)
+                .accessibilityIdentifier("lock.preview")
+                .help("저장한 배치와 편집 중인 초안을 실제 동작 없이 확인합니다.")
+            Button("권한 관리", systemImage: "checklist") { settings = .permissions }
+                .disabled(model.diagnostic != nil)
+                .accessibilityIdentifier("lock.permissions")
+                .help("잠금 중 표시할 키와 정보, 실행을 허용할 입력을 확인합니다.")
         }
         .padding(.horizontal, 18)
         .frame(height: 54)
@@ -308,7 +311,7 @@ private struct EditorHeader: View {
             Label("설정", systemImage: "gearshape")
         }
         .fixedSize()
-        .help("롱클릭 타이밍, 기기 화면, Elgato 설정 가져오기, 자동 시작, Home Assistant·Discord·OBS 연결과 AI 사용량 출처를 설정합니다. 일반 설정, Stream Deck 설정과 Elgato 설정 가져오기는 ‘배치 편집’에서만 열 수 있습니다.")
+        .help("롱클릭 타이밍, 기기 화면, Elgato 설정 가져오기, 자동 시작, Home Assistant·Discord·OBS 연결과 AI 사용량 출처를 설정합니다.")
     }
 
     private var deckSettings: some View {
@@ -614,6 +617,8 @@ extension TileDraft {
         entry.display = display?.isReadyToSave == true ? display : nil
         entry.serviceDisplay = serviceDisplay
         entry.serviceLocked = serviceLocked
+        entry.homeStatusLocked = homeStatusLocked
+        entry.longHomeStatusLocked = longHomeStatusLocked
         entry.showStatus = showStatus
         return entry
     }

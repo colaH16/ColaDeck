@@ -62,7 +62,7 @@ enum SaveBlock: Equatable, Sendable {
         switch self {
         case .conflict: return "다른 곳에서 파일이 바뀌었습니다. 아래 ‘편집 취소 후 다시 불러오기’를 누르세요."
         case .unavailable: return "배치를 열지 못해 저장할 수 없습니다. 배치를 다시 불러오세요."
-        case .preview: return "잠금 미리보기에서는 저장할 수 없습니다. 위에서 ‘배치 편집’을 선택하세요."
+        case .preview: return "잠금 미리보기에서는 저장할 수 없습니다. 미리보기를 닫고 편집하세요."
         case .unchanged: return "저장할 변경 사항이 없습니다."
         case .awaitsAction: return "바꾼 입력 방식에 맞는 동작을 고르거나 이전 방식으로 돌아가세요."
         case .awaitsTarget: return "고르던 동작의 대상을 아직 정하지 않아 바뀐 내용이 없습니다."

@@ -64,6 +64,30 @@ final class DeviceScreenTests: XCTestCase {
         return entry
     }
 
+    func testLockedFrameRejectsLateValuesAfterDisclosureIsRevoked() throws {
+        var board = Board(first: [])
+        let page = board.normalStart
+        var sensor = key(nil)
+        sensor.display = KeyDisplay(kind: .sensor, serverID: UUID(), entityID: "sensor.room", showLocked: true)
+        var service = key(nil)
+        service.serviceDisplay = .recording
+        service.serviceLocked = true
+        try board.set(sensor, at: 0, on: page)
+        try board.set(service, at: 1, on: page)
+        try board.setPageLocked(page, enabled: true)
+        var live = DeviceScreen()
+        live.transition(to: .locked, board: board)
+        XCTAssertNotNil(live.display(at: 0, board: board))
+        XCTAssertEqual(live.service(at: 1, board: board), .recording)
+
+        sensor.display?.showLocked = false
+        service.serviceLocked = false
+        try board.set(sensor, at: 0, on: page)
+        try board.set(service, at: 1, on: page)
+        XCTAssertNil(live.display(at: 0, board: board))
+        XCTAssertNil(live.service(at: 1, board: board))
+    }
+
     func testSharedFolderReturnsToTheKeyThatOpenedIt() throws {
         var board = Board(first: [])
         let first = board.normalStart

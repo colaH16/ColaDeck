@@ -31,6 +31,10 @@ struct TileDraft: Equatable, Sendable {
     var serviceDisplay: ServiceDisplay? = nil
     /// Shows the chosen state while locked. Independent of any permission to control.
     var serviceLocked = false
+    /// Shows the own state of the tap's Home Assistant entity while locked. No permission to control it.
+    var homeStatusLocked = false
+    /// The same for the long press.
+    var longHomeStatusLocked = false
     /// Captions the key with its ordinary status, unless there is a second caption.
     var showStatus = true
     var serviceBasis = ServiceBasis()
@@ -76,6 +80,8 @@ struct TileDraft: Equatable, Sendable {
         subtitle = tile.subtitle ?? ""
         serviceDisplay = entry.serviceDisplay
         serviceLocked = entry.serviceLocked == true
+        homeStatusLocked = entry.homeStatusLocked
+        longHomeStatusLocked = entry.longHomeStatusLocked
         showStatus = entry.showStatus ?? true
         faceBasis.isSaved = true
         faceBasis.presetName = preset?.item.title ?? ""
@@ -126,6 +132,8 @@ struct TileDraft: Equatable, Sendable {
                 preset.item.visible = visible
                 entry.action = .preset(preset)
             }
+            entry.homeStatusLocked = homeStatusLocked && visible && entry.action?.isHome == true
+            entry.longHomeStatusLocked = longHomeStatusLocked && visible && entry.longAction?.isHome == true
         case .folder:
             entry.child = child
         case .next, .previous, .back:
@@ -137,6 +145,16 @@ struct TileDraft: Equatable, Sendable {
 
 private extension Entry {
     var hasLongPress: Bool { longAction != nil || integratedOBS != nil }
+}
+
+private extension KeyAction {
+    /// Whether the action is about a Home Assistant entity with a state of its own.
+    var isHome: Bool {
+        switch self {
+        case .ha, .preset: true
+        default: false
+        }
+    }
 }
 
 struct EditorStatus: Equatable, Sendable {
@@ -213,6 +231,8 @@ final class EditorModel: ObservableObject {
         case none
         /// The key has no input, but its earlier input no longer fits it.
         case replaces(SlotKey)
+        /// The same for all `changed` keys. The given one is shown after undo and redo.
+        case permits(SlotKey?, changed: [SlotKey])
         case discards(SlotKey)
         case exchanges(SlotKey, SlotKey)
     }
@@ -268,6 +288,7 @@ final class EditorModel: ObservableObject {
     @Published private var history = EditorHistory()
     /// The selected key while an input is opened but not chosen yet. Ends with the selection.
     @Published private var incompleteSlot: SlotKey?
+    var hasIncompleteInput: Bool { incompleteSlot != nil }
 
     private struct EntityKey: Hashable {
         var server: UUID
@@ -739,6 +760,84 @@ final class EditorModel: ObservableObject {
         return true
     }
 
+    // MARK: Lock permissions
+
+    private static let lockedSessionText = "Mac이 잠겨 있거나 잠금 상태를 확인할 수 없어 저장하지 않았습니다."
+
+    /// Saves a lock plan that the user confirmed in full, as one step to undo, so newly opened pages are
+    /// not asked about again. The plan must still be exactly what the policy makes of the current board,
+    /// and `unlocked` is asked again right before writing.
+    @discardableResult
+    func applyLockPlan(_ plan: LockPlan, unlocked: () -> Bool) -> Bool {
+        guard canChangePages() else { return false }
+        guard unlocked() else { return reject(Self.lockedSessionText) }
+        guard !hasUnsavedInput, incompleteSlot == nil else {
+            return reject("저장하지 않은 입력이 있습니다. 먼저 저장하거나 되돌리세요.")
+        }
+        guard pendingHistory == nil, historyWarning == nil, !isConfirmingExposure else {
+            return reject("먼저 열려 있는 확인에 답하세요.")
+        }
+        guard layout == plan.before else {
+            return reject("배치가 바뀌어 저장하지 않았습니다. 다시 확인하고 적용하세요.")
+        }
+        let next: Board
+        do {
+            let current = try LockPolicy.plan(plan.change, in: layout)
+            next = try current.after.validated()
+            guard current.before == plan.before, current.after == plan.after, current.change == plan.change,
+                  current.details == plan.details, next == plan.after else {
+                return reject("확인한 내용과 달라져 저장하지 않았습니다. 다시 확인하고 적용하세요.")
+            }
+        } catch {
+            let text = (error as? any LocalizedError)?.errorDescription ?? Self.message(for: error)
+            status = EditorStatus(kind: .failure, text: text)
+            return false
+        }
+        guard next != layout else {
+            return reject("바뀐 내용이 없습니다.")
+        }
+
+        let effect = InputEffect.permits(slot(of: plan.change), changed: changedSlots(in: next))
+        var refusal: String?
+        let saved = commit("잠금 권한 변경", input: effect, isReviewed: true) { board in
+            guard unlocked() else {
+                refusal = Self.lockedSessionText
+                throw CancellationError()
+            }
+            // Nothing else may have changed while the session was checked.
+            guard canTravel, layout == plan.before, drafts.isEmpty, incompleteSlot == nil else {
+                refusal = "확인하는 동안 내용이 바뀌어 저장하지 않았습니다. 다시 시도하세요."
+                throw CancellationError()
+            }
+            board = next
+        }
+        guard saved else { return refusal.map { reject($0) } ?? false }
+        status = EditorStatus(kind: .success, text: "잠금 권한을 저장했습니다.")
+        return true
+    }
+
+    /// The key to show after undo, or nil for a change of a whole page.
+    private func slot(of change: LockChange) -> SlotKey? {
+        switch change {
+        case .execute(let inputs, _):
+            return ordered(Set(inputs.map { SlotKey(page: $0.page, index: $0.index) })).first
+        case .visible(let page, let index, _), .sensor(let page, let index, _), .service(let page, let index, _):
+            return SlotKey(page: page, index: index)
+        case .home(let input, _):
+            return SlotKey(page: input.page, index: input.index)
+        case .page:
+            return nil
+        }
+    }
+
+    private func changedSlots(in next: Board) -> [SlotKey] {
+        (layout.pages + layout.folderIDs).flatMap { page in
+            zip(layout.slots(page), next.slots(page)).enumerated().compactMap { index, entries in
+                entries.0 == entries.1 ? nil : SlotKey(page: page, index: index)
+            }
+        }
+    }
+
     /// Asks once before a save lets the lock screen reach more pages, whatever kind of edit does so.
     /// Fails if anything the save was based on changed before the answer.
     private func allowsExposure(of next: Board) -> Bool {
@@ -1044,6 +1143,9 @@ final class EditorModel: ObservableObject {
         if removed.keepsPermissions {
             restored.display = old.display
             restored.restoreService(of: old)
+            restored.homeStatusLocked = old.homeStatusLocked
+            restored.longHomeStatusLocked = old.longHomeStatusLocked
+            Self.settleHomeStatus(of: &restored, replacing: old)
             restored.settleIcon()
         }
         removedInputs = nil
@@ -1084,9 +1186,18 @@ final class EditorModel: ObservableObject {
         }
         // A later long press must not inherit the setting of a removed one.
         if !keepsLongPress(new, replacing: selectedEntry) { new.cancelOverride = nil }
+        Self.settleHomeStatus(of: &new, replacing: old)
         new.settleService(replacing: old)
         new.settleIcon()
         return new
+    }
+
+    /// Showing an entity's own state while locked is a permission for one gesture with one target on a
+    /// visible key. It has to be given after the target was chosen, and never follows from another one.
+    private static func settleHomeStatus(of new: inout TileDraft, replacing old: TileDraft) {
+        let isShown = new.kind == .regular && new.visible
+        new.homeStatusLocked = new.homeStatusLocked && isShown && sameTarget(new.action, old.action)
+        new.longHomeStatusLocked = new.longHomeStatusLocked && isShown && sameTarget(new.longAction, old.longAction)
     }
 
     /// Showing the value while locked is a permission for exactly one source on a visible key.
@@ -1174,22 +1285,66 @@ final class EditorModel: ObservableObject {
         }
         if let incompleteSlot { return rejectIncomplete(incompleteSlot) }
 
+        if let problem = firstProblem {
+            reveal(problem.slot)
+            return reject("\(location(problem.slot)): \(problem.reason) 아무 키도 저장하지 않았습니다.")
+        }
+        return save(allSaves, isAll: true)
+    }
+
+    private struct PreviewFailure: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// The board that `saveAll` would write, including a switch to common timing it would ask about.
+    /// Only reads the model, so nothing is saved, asked or shown, and also works in the locked preview.
+    func lockPreviewDraft() throws -> Board {
+        guard !isProtected else { throw PreviewFailure(errorDescription: protectedStatus.text) }
+        if let incompleteSlot { throw PreviewFailure(errorDescription: incompleteText(incompleteSlot)) }
+        if let problem = firstProblem {
+            throw PreviewFailure(errorDescription: "\(location(problem.slot)): \(problem.reason)")
+        }
+        let saves = allSaves
+        do {
+            return try stage(saves, switchingTiming: !savesNeedingTiming(saves).isEmpty).last?.after ?? layout
+        } catch {
+            let failure = error as? StageFailure
+            let text = Self.message(for: failure?.cause ?? error)
+            throw PreviewFailure(errorDescription: failure.map { "\(location($0.slot)): \(text)" } ?? text)
+        }
+    }
+
+    /// All unsaved input in the order it is saved. The key edited last is saved last, so it is also the
+    /// first one to be undone.
+    private var allSaves: [KeySave] {
         let saves = ordered(Set(drafts.keys)).compactMap { slot in
             drafts[slot].map { KeySave(slot: slot, draft: $0) }
         }
-        for save in saves {
-            let isMixed = mixesHoldAndLong(save.draft)
-            guard isMixed || !isReady(save.draft, at: save.slot) else { continue }
-            reveal(save.slot)
-            let reason = isMixed ? Self.holdMessage : saveBlock(awaitsAction: false)?.text
-            return reject("\(location(save.slot)): \(reason ?? "설정을 확인하세요.") 아무 키도 저장하지 않았습니다.")
-        }
-        // The key edited last is saved last, so it is also the first one to be undone.
-        let sorted = saves.enumerated().sorted { first, second in
+        return saves.enumerated().sorted { first, second in
             (history.lastEdit(of: first.element.slot), first.offset)
                 < (history.lastEdit(of: second.element.slot), second.offset)
+        }.map { $0.element }
+    }
+
+    /// The first key, in the order of the board, whose input cannot be saved, and why.
+    private var firstProblem: (slot: SlotKey, reason: String)? {
+        for slot in ordered(Set(drafts.keys)) {
+            guard let draft = drafts[slot] else { continue }
+            if mixesHoldAndLong(draft) { return (slot, Self.holdMessage) }
+            if !isReady(draft, at: slot) { return (slot, blockReason(of: draft, at: slot)) }
         }
-        return save(sorted.map { $0.element }, isAll: true)
+        return nil
+    }
+
+    /// `saveBlock` explains the selected key only, so a model of its own selects this one. It gets the
+    /// board from memory and never uses the store.
+    private func blockReason(of draft: TileDraft, at slot: SlotKey) -> String {
+        let board = layout
+        let probe = EditorModel(store: store, load: { board })
+        probe.page = slot.page
+        probe.selection = slot.index
+        probe.drafts = [slot: draft]
+        return probe.saveBlock(awaitsAction: false)?.text ?? "설정을 확인하세요."
     }
 
     private static let holdMessage = "누르는 동안만 적용되는 Discord 키에는 길게 동작을 함께 쓸 수 없습니다."
@@ -1199,15 +1354,24 @@ final class EditorModel: ObservableObject {
     }
 
     private func rejectIncomplete(_ slot: SlotKey) -> Bool {
-        reject("\(location(slot)): 고르던 동작을 마저 정하거나 되돌린 뒤 저장하세요.")
+        reject(incompleteText(slot))
+    }
+
+    private func incompleteText(_ slot: SlotKey) -> String {
+        "\(location(slot)): 고르던 동작을 마저 정하거나 되돌린 뒤 저장하세요."
+    }
+
+    /// The keys that make a board with the old delays switch to common timing.
+    private func savesNeedingTiming(_ saves: [KeySave]) -> [KeySave] {
+        layout.usesCommonTiming ? [] : saves.filter {
+            needsCommonTiming($0.draft, replacing: layout.slots($0.slot.page)[$0.slot.index])
+        }
     }
 
     /// Asks for consent first if the board has to switch to common timing.
     @discardableResult
     private func save(_ saves: [KeySave], isAll: Bool = false) -> Bool {
-        let timed = layout.usesCommonTiming ? [] : saves.filter {
-            needsCommonTiming($0.draft, replacing: layout.slots($0.slot.page)[$0.slot.index])
-        }
+        let timed = savesNeedingTiming(saves)
         guard let steps = staged(saves, switchingTiming: !timed.isEmpty, isAll: isAll) else { return false }
         guard let shown = timed.last, let next = steps.last?.after else { return write(steps) }
         pendingSave = PendingSave(saves: saves, board: layout)
@@ -1663,8 +1827,9 @@ final class EditorModel: ObservableObject {
     /// Applies a change to a copy and publishes it only after the save succeeds.
     /// `failure` replaces the general message if the board refuses the change.
     /// The change can be undone as one step, unless it has no title.
+    /// With `isReviewed`, the user already confirmed which pages it opens to the lock screen.
     private func commit(_ title: String?, failure: String? = nil, input effect: InputEffect = .none,
-                        _ change: (inout Board) throws -> Void) -> Bool {
+                        isReviewed: Bool = false, _ change: (inout Board) throws -> Void) -> Bool {
         guard !readOnly else {
             if isProtected { status = protectedStatus }
             return false
@@ -1681,7 +1846,7 @@ final class EditorModel: ObservableObject {
             status = EditorStatus(kind: .failure, text: failure ?? Self.message(for: error))
             return false
         }
-        guard allowsExposure(of: next), persist(next) else { return false }
+        guard isReviewed || allowsExposure(of: next), persist(next) else { return false }
 
         let previous = layout, input = drafts, shown = key(selection)
         publish(next)
@@ -1698,6 +1863,9 @@ final class EditorModel: ObservableObject {
         case .replaces(let slot):
             step.slot = slot
             history.removeDrafts(at: slot)
+        case .permits(let slot, let changed):
+            step.slot = slot
+            for slot in changed { history.removeDrafts(at: slot) }
         case .discards(let slot):
             step.slot = slot
             step.drafts[slot] = input[slot].map { EditorHistory.DraftChange(before: $0, after: nil) }

@@ -136,20 +136,27 @@ struct DeviceScreen {
         return (climate, visible)
     }
 
+    /// A late update may arrive after the key or its route was changed but before the next frame.
+    func stillShows(_ entry: Entry, at index: Int, board: Board) -> Bool {
+        guard session != .unknown, entries.indices.contains(index), entries[index] == entry,
+              let page, isRouteValid(to: page, board: board) else { return false }
+        return !locked || board.slots(page, locked: true)[index] == entry
+    }
+
     /// The live value a key may show here, or nil to draw the key without it.
     /// While locked, the key, its display and the route taken must all permit it.
     func display(at index: Int, board: Board) -> KeyDisplay? {
-        guard session != .unknown, entries.indices.contains(index),
-              let display = entries[index]?.shownDisplay(locked: locked),
-              let page, isRouteValid(to: page, board: board) else { return nil }
+        guard entries.indices.contains(index), let entry = entries[index],
+              let display = entry.shownDisplay(locked: locked),
+              stillShows(entry, at: index, board: board) else { return nil }
         return display
     }
 
     /// The chosen Discord or OBS state a key may show here, by the same rules as a live value.
     func service(at index: Int, board: Board) -> ServiceDisplay? {
-        guard session != .unknown, entries.indices.contains(index),
-              let service = entries[index]?.shownService(locked: locked),
-              let page, isRouteValid(to: page, board: board) else { return nil }
+        guard entries.indices.contains(index), let entry = entries[index],
+              let service = entry.shownService(locked: locked),
+              stillShows(entry, at: index, board: board) else { return nil }
         return service
     }
 
@@ -225,6 +232,46 @@ struct DeviceScreen {
         self.page = target
         refresh(board)
         return true
+    }
+}
+
+// AC-049: the colors of a press reach its key and all neighbors, so while locked they must not tell more
+// than the key itself may.
+extension DeviceScreen {
+    /// The service whose loss ends the warning before a long action. Nil if only the time held may count,
+    /// because losing the warning would tell about a connection that the key must not reveal.
+    func warningService(for press: HAKeys.Press, board: Board) -> FeedbackService? {
+        let action = press.action(longPress: true)
+        guard session != .unlocked else { return FeedbackService(action) }
+        switch action {
+        case .ha?, .preset?:
+            return showsHomeStatus(of: press.entry, at: press.key, longPress: true, board: board) ? .home : nil
+        case .discord(let binding)?:
+            return binding.permits(locked: true, visible: press.entry.visible) ? .discord : nil
+        default:
+            return nil // OBS never runs while locked.
+        }
+    }
+
+    /// Runs a device or preset action. Without permission to tell its state, the press looks the same
+    /// whether or not the request was sent.
+    @MainActor
+    func runHome(_ press: HAKeys.Press, longPress: Bool, board: Board, home: HomeAssistant,
+                 feedback: FeedbackLifecycle) {
+        let binding: HABinding, visible: Bool, preset: Int?
+        switch press.action(longPress: longPress) {
+        case .ha(let device)?:
+            (binding, visible, preset) = (device, press.entry.visible, nil)
+        case .preset?:
+            guard let route = presetBinding(at: press.key, board: board) else { return }
+            (binding, visible, preset) = (route.binding, route.visible, 0)
+        default:
+            return
+        }
+        guard press.generation == home.generation,
+              home.invoke(binding, visible: visible, preset: preset, session: session),
+              showsHomeStatus(of: press.entry, at: press.key, longPress: longPress, board: board) else { return }
+        feedback.mark(.stopRequested, key: press.key, started: press.started, service: .home)
     }
 }
 
@@ -1000,7 +1047,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                 // The warning means the threshold was reached, not that the service is ready.
                 // Home Assistant may be resyncing on the same connection and be ready again by the release.
                 // A press that outlived its connection is refused by `feedback` itself.
-                let service = FeedbackService(keys.press?.action(longPress: true))
+                let service = keys.press.flatMap { screen.warningService(for: $0, board: board) }
                 feedback.mark(.warning, key: key, started: keys.press?.started, service: service)
             case .cancelled(let key): feedback.mark(.cancelled, key: key)
             case .interrupted: feedback.disarm()
@@ -1028,17 +1075,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             guard screen.open(press.key, longPress: longPress, board: board) else { return }
             cancelMulti()
             showPage(openedBy: press.key, started: press.started, from: depth)
-        case .ha(let binding):
-            guard press.generation == home.generation,
-                  home.invoke(binding, visible: press.entry.visible, preset: nil, session: screen.session)
-            else { return }
-            feedback.mark(.stopRequested, key: press.key, started: press.started, service: .home)
-        case .preset:
-            guard press.generation == home.generation,
-                  let route = screen.presetBinding(at: press.key, board: board),
-                  home.invoke(route.binding, visible: route.visible, preset: 0, session: screen.session)
-            else { return }
-            feedback.mark(.stopRequested, key: press.key, started: press.started, service: .home)
+        case .ha, .preset:
+            screen.runHome(press, longPress: longPress, board: board, home: home, feedback: feedback)
         case .obs(let output):
             if let target = press.outputs[output] {
                 // The client reports the request once it is really sent.

@@ -165,78 +165,138 @@ struct EditorHistory {
 }
 
 /// What keys may show or do while locked. Only tells whether a change would add to it.
-/// Counts by page and not by slot, so that moving a key within its page adds nothing.
+/// Compares each gesture of each slot, so a permission never passes from one key to another unnoticed.
+/// Only a key that moved within its page, or two that traded places, take theirs along.
 struct LockGrants {
+    /// What a Home Assistant action is about.
+    private enum Home: Hashable {
+        case device(server: UUID, entity: String)
+        case preset(server: UUID, climate: String, entity: String)
+
+        init?(_ action: KeyAction?) {
+            switch action {
+            case .ha(let binding)?:
+                self = .device(server: binding.serverID, entity: binding.entityID)
+            case .preset(let preset)?:
+                self = .preset(server: preset.serverID, climate: preset.climateID, entity: preset.item.entityID)
+            default:
+                return nil
+            }
+        }
+    }
+
     private enum Grant: Hashable {
         case start, shown
         /// The page or folder can be reached from the locked start page, by whatever keys.
         case reached
         case folder(UUID)
-        case power(server: UUID, entity: String)
-        case preset(server: UUID, climate: String, entity: String)
+        case control(Home)
+        /// The permission to show the entity's own state, even while something else holds it back.
+        case homeStatus(Home)
+        /// The state is really shown.
+        case shownHomeStatus(Home)
         case mute
         case refresh(QuotaTarget)
         case value(KeyDisplay)
         case service(ServiceDisplay)
     }
 
+    private struct Permission {
+        var grant: Grant
+        var isLong = false
+    }
+
     private struct Place: Hashable {
+        /// Nil for a single key.
         var page: UUID?
+        /// Nil for a single key, and for what belongs to the whole page.
+        var index: Int?
+        var isLong = false
         /// Whether a locked route leads to the key. Permissions count without one too.
         var isReachable = false
         var grant: Grant
     }
 
-    private var counts: [Place: Int] = [:]
+    private var places: Set<Place> = []
+    /// The keys of every page and folder, to tell a move from a change. Empty for a single key.
+    private var keys: [UUID: [Entry?]] = [:]
 
     init() {}
 
     init(_ board: Board) {
         for page in board.pages + board.folderIDs {
-            for case let entry? in board.slots(page) {
-                for grant in Self.permissions(of: entry) { add(Place(page: page, grant: grant)) }
+            let slots = board.slots(page)
+            keys[page] = slots
+            for (index, slot) in slots.enumerated() {
+                guard let entry = slot else { continue }
+                add(Self.permissions(of: entry), page: page, index: index)
             }
-            for case let entry? in board.slots(page, locked: true) {
-                let folders = [false, true].compactMap { entry.folderTarget(longPress: $0) }.map(Grant.folder)
-                for grant in Self.permissions(of: entry) + folders + [.shown] {
-                    add(Place(page: page, isReachable: true, grant: grant))
+            for (index, slot) in board.slots(page, locked: true).enumerated() {
+                guard let entry = slot else { continue }
+                var permissions = Self.permissions(of: entry)
+                permissions.append(Permission(grant: .shown))
+                for isLong in [false, true] {
+                    guard let folder = entry.folderTarget(longPress: isLong) else { continue }
+                    permissions.append(Permission(grant: .folder(folder), isLong: isLong))
                 }
+                add(permissions, page: page, index: index, isReachable: true)
             }
         }
         // Another first page can show other keys, even if both could be reached before.
         if let start = board.activeLockedStart, board.slots(start, locked: true).contains(where: { $0 != nil }) {
-            add(Place(page: start, isReachable: true, grant: .start))
+            places.insert(Place(page: start, isReachable: true, grant: .start))
         }
         // A page without visible keys adds nothing until it gets one, which counts as shown.
         for id in Self.reached(in: board) where board.slots(id, locked: true).contains(where: { $0 != nil }) {
-            add(Place(page: id, isReachable: true, grant: .reached))
+            places.insert(Place(page: id, isReachable: true, grant: .reached))
         }
     }
 
     /// A single key, saved or not. Folder and page keys are shown by rules of the board, not by a choice.
     /// Where a key leads depends on the board as well, so it only counts there.
     init(_ entry: Entry) {
-        for grant in Self.permissions(of: entry) { add(Place(grant: grant)) }
-        if entry.kind == .regular, entry.visible { add(Place(grant: .shown)) }
+        add(Self.permissions(of: entry))
+        if entry.kind == .regular, entry.visible { add([Permission(grant: .shown)]) }
     }
 
     func exceeds(_ other: LockGrants) -> Bool {
-        counts.contains { $0.value > other.counts[$0.key, default: 0] }
+        !added(to: other).isEmpty
     }
 
     /// The pages and folders where this board allows more than the other one.
     func panels(exceeding other: LockGrants) -> Set<UUID> {
-        Set(counts.compactMap { $0.value > other.counts[$0.key, default: 0] ? $0.key.page : nil })
+        Set(added(to: other).compactMap(\.page))
     }
 
     func union(_ other: LockGrants) -> LockGrants {
         var result = self
-        result.counts.merge(other.counts) { max($0, $1) }
+        result.places.formUnion(other.places)
         return result
     }
 
-    private mutating func add(_ place: Place) {
-        counts[place, default: 0] += 1
+    private func added(to other: LockGrants) -> Set<Place> {
+        let added = places.subtracting(other.places)
+        let moved = Set(added.compactMap(\.page)).filter { onlyMovesKeys(on: $0, from: other) }
+        // What belongs to the page as a whole counts even if its keys only moved.
+        return added.filter { place in
+            guard let page = place.page, place.index != nil else { return true }
+            return !moved.contains(page)
+        }
+    }
+
+    /// Whether the page differs only by exchanging two slots, one of which may be empty.
+    private func onlyMovesKeys(on page: UUID, from other: LockGrants) -> Bool {
+        guard let new = keys[page], let old = other.keys[page], new.count == old.count else { return false }
+        let changed = new.indices.filter { new[$0] != old[$0] }
+        return changed.count == 2 && new[changed[0]] == old[changed[1]] && new[changed[1]] == old[changed[0]]
+    }
+
+    private mutating func add(_ permissions: [Permission], page: UUID? = nil, index: Int? = nil,
+                              isReachable: Bool = false) {
+        for permission in permissions {
+            places.insert(Place(page: page, index: index, isLong: permission.isLong, isReachable: isReachable,
+                                grant: permission.grant))
+        }
     }
 
     /// The pages the board can reach while locked, and the folders that visible keys open from them.
@@ -258,24 +318,33 @@ struct LockGrants {
         return seen
     }
 
-    private static func permissions(of entry: Entry) -> [Grant] {
-        var grants: [Grant] = []
-        for action in [entry.action, entry.longAction] {
+    private static func permissions(of entry: Entry) -> [Permission] {
+        var permissions: [Permission] = []
+        for isLong in [false, true] {
+            func add(_ grant: Grant) { permissions.append(Permission(grant: grant, isLong: isLong)) }
+            let action = isLong ? entry.longAction : entry.action
             switch action {
-            case .ha(let binding)? where binding.controlLocked:
-                grants.append(.power(server: binding.serverID, entity: binding.entityID))
-            case .preset(let preset)? where preset.item.controlLocked:
-                grants.append(.preset(server: preset.serverID, climate: preset.climateID, entity: preset.item.entityID))
-            case .discord(let binding)? where binding.muteWhileLocked:
-                grants.append(.mute)
-            case .quota(let binding)? where binding.allowLocked:
-                grants.append(.refresh(binding.target))
-            default:
-                break
+            case .discord(let binding)? where binding.muteWhileLocked: add(.mute)
+            case .quota(let binding)? where binding.allowLocked: add(.refresh(binding.target))
+            default: break
             }
+            guard let home = Home(action) else { continue }
+            if controlsLocked(action) { add(.control(home)) }
+            if isLong ? entry.longHomeStatusLocked : entry.homeStatusLocked { add(.homeStatus(home)) }
+            if entry.homeStatusAllowed(longPress: isLong) { add(.shownHomeStatus(home)) }
         }
-        if let display = entry.display, display.showLocked { grants.append(.value(display)) }
-        if entry.serviceLocked == true, let service = entry.serviceDisplay { grants.append(.service(service)) }
-        return grants
+        if let display = entry.display, display.showLocked { permissions.append(Permission(grant: .value(display))) }
+        if entry.serviceLocked == true, let service = entry.serviceDisplay {
+            permissions.append(Permission(grant: .service(service)))
+        }
+        return permissions
+    }
+
+    private static func controlsLocked(_ action: KeyAction?) -> Bool {
+        switch action {
+        case .ha(let binding)?: return binding.controlLocked
+        case .preset(let preset)?: return preset.item.controlLocked
+        default: return false
+        }
     }
 }

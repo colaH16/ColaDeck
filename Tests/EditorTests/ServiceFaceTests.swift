@@ -568,14 +568,25 @@ struct ServiceFaceTests {
         defer { studio.obs.disconnect() }
         try await studio.connect()
         let server = try studio.connectHome()
-        func light(_ permitted: Bool) -> KeyAction {
-            .ha(HABinding(serverID: server, entityID: "light.a", controlLocked: permitted))
+        // Permission to control is the opposite of permission to tell, so that neither stands in for the other.
+        func light(told: Bool) -> KeyAction {
+            .ha(HABinding(serverID: server, entityID: "light.a", controlLocked: !told))
         }
-        func keys(_ long: KeyAction) -> [Entry] {
-            [key(.fixed, .nextPage, long: long), key(.recording, .nextPage, long: long),
-             key(.recording, .nextPage, long: long, locked: true)]
+        func keys(told: Bool) -> [Entry] {
+            let long = light(told: told)
+            return [key(.fixed, .nextPage, long: long), key(.recording, .nextPage, long: long),
+                    key(.recording, .nextPage, long: long, locked: true)].map { entry in
+                var entry = entry
+                entry.longHomeStatusLocked = told
+                return entry
+            }
         }
-        let entries = keys(light(false)) + keys(light(true)) + [key(.fixed, light(false))]
+        func tap(told: Bool) -> Entry {
+            var entry = key(.fixed, light(told: told))
+            entry.homeStatusLocked = told
+            return entry
+        }
+        let entries = keys(told: false) + keys(told: true) + [tap(told: true), tap(told: false)]
         let board = try makeBoard(entries)
         let locked = makeScreen(.locked, board), unlocked = makeScreen(.unlocked, board)
 
@@ -590,11 +601,12 @@ struct ServiceFaceTests {
             let after = studio.faces(locked, board)
             // Equal faces, including the part that is never drawn, so nothing is repainted either.
             #expect(Array(after.prefix(3)) == Array(before.prefix(3)))
+            #expect(after[7] == before[7] && after[7]?.state == nil)
             #expect(plan(Array(before.prefix(3)), Array(after.prefix(3)), locked).valuesOnly)
-            // Permitted long actions and the tap action still warn.
+            // Permitted long and tap actions still warn.
             for index in 3..<7 { #expect(after[index]?.state == warning, "Key \(index)") }
             let open = studio.faces(unlocked, board)
-            for index in 0..<7 { #expect(open[index]?.state == warning, "Key \(index)") }
+            for index in 0..<8 { #expect(open[index]?.state == warning, "Key \(index)") }
         }
     }
 

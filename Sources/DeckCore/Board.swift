@@ -38,9 +38,24 @@ public struct Entry: Codable, Equatable, Sendable {
     /// or create one", and ignores this field for other kinds.
     public var child: UUID?
     /// Tap action, or an exclusive temporary Discord hold. Regular keys only.
-    public var action: KeyAction?
+    public var action: KeyAction? {
+        didSet {
+            // Permission to tell the state of one device must not carry over to another.
+            if let old = oldValue?.homeTarget, old != action?.homeTarget { homeStatusLocked = false }
+        }
+    }
     /// Long-press action. Regular keys only.
-    public var longAction: KeyAction?
+    public var longAction: KeyAction? {
+        didSet {
+            if let old = oldValue?.homeTarget, old != longAction?.homeTarget { longHomeStatusLocked = false }
+        }
+    }
+    /// Whether the state of the Home Assistant device behind `action` may appear while locked. Separate from
+    /// the permission to control it, from `KeyDisplay.showLocked` and from `serviceLocked`.
+    /// `homeStatusAllowed(longPress:)` tells whether it is in effect.
+    public var homeStatusLocked: Bool = false
+    /// The same for the device behind `longAction`.
+    public var longHomeStatusLocked: Bool = false
     /// Disables the long press built into some actions, such as stopping a recording.
     public var suppressDefaultLong = false
     /// Whether holding too long cancels the long press; nil inherits `Board.timing`.
@@ -780,6 +795,10 @@ public struct Board: Codable, Equatable, Sendable {
                 guard var entry = panel.slots[index] else { continue }
                 let place = "panels[\(source)].slots[\(index)]"
                 location = place
+                // These permissions came with v6. Older boards get them only from `migratePageSettings`.
+                guard hasSettings || !(entry.homeStatusLocked || entry.longHomeStatusLocked) else {
+                    throw BoardError.invalidStructure
+                }
                 entry.tile = try entry.tile.validated()
                 try Self.validateActions(of: &entry, in: panel.source)
                 guard entry.display?.isValid ?? true else { throw BoardError.invalidStructure }
@@ -810,6 +829,7 @@ public struct Board: Codable, Equatable, Sendable {
                 }
                 // An edit inside the folder can hide its key. That must not fail, but ends the permission.
                 if entry.serviceLocked == true, !entry.visible { entry.serviceLocked = false }
+                entry.dropUnusedHomeStatus()
                 panel.slots[index] = entry
             }
             // Every folder is at least one level below a page.
@@ -956,7 +976,8 @@ public struct Board: Codable, Equatable, Sendable {
     /// Adds the page settings that boards from before v6 lack; call it after `importLegacyFolders`.
     /// Before v6, every page was open while locked. Only the pages that keys really led to from the
     /// locked start stay open, by the old page order, in which a page without visible keys was a dead
-    /// end. A blank locked start leaves every page off. A board that has settings is only validated.
+    /// end. A blank locked start leaves every page off. Keys on the routes that stay open keep telling the
+    /// Home Assistant states they told before. A board that has settings is only validated.
     mutating func migratePageSettings() throws {
         var location: String?
         try migratePageSettings(location: &location)
@@ -976,7 +997,19 @@ public struct Board: Codable, Equatable, Sendable {
         }
         let hasStart = draft.lockableKeyCount(draft.lockedStart) > 0
         draft.pageSettings = PageSettings(hasLockedStart: hasStart, pages: records)
+        draft = try draft.validated(location: &location)
+        draft.grantShownHomeStatus()
         self = try draft.validated(location: &location)
+    }
+
+    /// Only where a locked route leads, so a page or folder that opens later tells nothing by itself.
+    private mutating func grantShownHomeStatus() {
+        let reached = lockedGraph.panels
+        for position in panels.indices where reached.contains(panels[position].id) {
+            for index in panels[position].slots.indices {
+                panels[position].slots[index]?.grantShownHomeStatus()
+            }
+        }
     }
 
     /// Checks a board by the rules used before v5, where each folder belonged to one key, then
@@ -1044,6 +1077,7 @@ public struct Board: Codable, Equatable, Sendable {
                       entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
                       entry.display == nil, entry.serviceDisplay == nil, entry.serviceLocked == nil,
                       entry.showStatus == nil, entry.importIssue == nil, entry.tile.subtitle == nil,
+                      !entry.homeStatusLocked, !entry.longHomeStatusLocked,
                       (entry.child != nil) == (entry.kind == .folder)
                 else { throw BoardError.invalidStructure }
                 switch entry.action {

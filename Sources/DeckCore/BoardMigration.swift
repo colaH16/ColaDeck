@@ -189,7 +189,8 @@ struct StoredBoard {
 
     // MARK: - Converting v5
 
-    /// v5 already has shared folders and preset keys, so it only gains page settings.
+    /// v5 already has shared folders and preset keys, so it only gains page settings, and the permission
+    /// to go on telling the Home Assistant states that its lock screen told.
     /// None of the rules for v2 through v4 apply to it.
     private static func convertingV5(_ object: Any, from data: Data) throws -> Board {
         try requireV5Fields(in: object)

@@ -45,6 +45,7 @@ struct UnknownEntryField: Error {
 private enum EntryField: String, CodingKey {
     case tile, kind, visible, child, action, longAction, suppressDefaultLong, cancelOverride
     case display, serviceDisplay, serviceLocked, showStatus, importIssue
+    case homeStatusLocked, longHomeStatusLocked
 }
 
 /// Matches every key. A container keyed by `EntryField` would hide unknown ones.
@@ -88,6 +89,9 @@ extension Entry {
         serviceLocked = try fields.decodeIfPresent(Bool.self, forKey: .serviceLocked)
         importIssue = try fields.decodeIfPresent(ImportIssue.self, forKey: .importIssue)
         showStatus = try fields.decodeIfPresent(Bool.self, forKey: .showStatus)
+        // Absent in v6 files from before they existed, which must not gain a permission.
+        homeStatusLocked = try fields.decodeIfPresent(Bool.self, forKey: .homeStatusLocked) ?? false
+        longHomeStatusLocked = try fields.decodeIfPresent(Bool.self, forKey: .longHomeStatusLocked) ?? false
     }
 
     public var ha: HABinding? {

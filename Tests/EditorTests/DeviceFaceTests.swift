@@ -68,10 +68,13 @@ import Testing
 
 private let tile = Tile(title: "거실", symbol: "thermometer", colorIndex: 2)
 
-private func key(_ display: KeyDisplay?, _ action: KeyAction? = nil, visible: Bool = true) -> Entry {
+/// `status` permits the state of the action's own device while locked.
+private func key(_ display: KeyDisplay?, _ action: KeyAction? = nil, visible: Bool = true,
+                 status: Bool = false) -> Entry {
     var entry = Entry(tile: tile, visible: visible)
     entry.action = action
     entry.display = display
+    entry.homeStatusLocked = status
     return entry
 }
 
@@ -162,11 +165,99 @@ private func makeScreen(_ session: ConsoleSession, _ board: Board) -> DeviceScre
     @Test func actionLabelDoesNotRevealTheHiddenEntity() throws {
         let rig = try Rig()
         let action = KeyAction.ha(rig.binding("sensor.room"))
-        let board = try makeBoard(key(rig.display(), action), key(nil, action))
+        let board = try makeBoard(key(rig.display(), action, status: true), key(nil, action, status: true),
+                                  key(nil, action), key(rig.display(showLocked: true), action))
         let locked = makeScreen(.locked, board)
         #expect(try rig.face(locked, board) == DeviceFace(tile: tile))
-        // Without a display, the key keeps showing its state as before.
         #expect(try rig.face(locked, board, 1).state?.contains("23.5") == true)
+        #expect(try rig.face(locked, board, 2) == DeviceFace(tile: tile))
+        // The value has a permission of its own.
+        #expect(try rig.face(locked, board, 3).value?.contains("23.5") == true)
+    }
+
+    @Test func lockedStatusNeedsItsOwnPermission() throws {
+        let rig = try Rig()
+        // Control without the permission to tell, and the other way round.
+        let board = try makeBoard(key(nil, .ha(rig.binding("switch.fan", locked: true))),
+                                  key(nil, .ha(rig.binding("switch.fan")), status: true))
+        let locked = makeScreen(.locked, board), open = makeScreen(.unlocked, board)
+        func faces(_ screen: DeviceScreen) throws -> [DeviceFace?] {
+            [try rig.face(screen, board), try rig.face(screen, board, 1)]
+        }
+        let before = try faces(locked)
+        #expect(before[0] == DeviceFace(tile: tile))
+        #expect(before[1]?.state == "켜짐" && before[1]?.tile.colorIndex == 1)
+        #expect(try faces(open).allSatisfy { $0?.state == "켜짐" && $0?.tile.colorIndex == 1 })
+
+        // Neither a change, a failure nor a lost connection leaves a trace on the first key.
+        let changes: [(HAIncoming?, String)] = [
+            (.changed(1, "switch.fan", rig.entity("switch.fan", "off", age: 0.5)), "꺼짐"),
+            (.changed(1, "switch.fan", rig.entity("switch.fan", "unavailable", age: 0)), "불명"), (nil, "미연결"),
+        ]
+        for (message, state) in changes {
+            rig.socket.emit(message)
+            let after = try faces(locked)
+            #expect(after[0] == before[0] && after[1]?.state == state)
+            #expect(try faces(open).allSatisfy { $0?.state == state })
+            let plan = RepaintPlan(from: [before[0]], to: [after[0]], onlyIfChanged: true, holding: false,
+                                   deferred: false, screen: locked)
+            #expect(plan.valuesOnly && plan.keepsInput)
+        }
+    }
+
+    @Test func longStatusHasItsOwnPermission() throws {
+        let rig = try Rig()
+        func long(_ permitted: Bool) -> Entry {
+            var entry = key(nil)
+            entry.longAction = .ha(rig.binding("switch.fan"))
+            entry.homeStatusLocked = !permitted
+            entry.longHomeStatusLocked = permitted
+            return entry
+        }
+        let board = try makeBoard(long(true), long(false))
+        let locked = makeScreen(.locked, board)
+        #expect(try rig.face(locked, board).state == "켜짐")
+        #expect(try rig.face(locked, board, 1) == DeviceFace(tile: tile))
+        #expect(try rig.face(makeScreen(.unlocked, board), board, 1).state == "켜짐")
+    }
+
+    @Test func withdrawnStatusIsHiddenBeforeTheScreenRefreshes() throws {
+        let rig = try Rig()
+        let shown = key(nil, .ha(rig.binding("switch.fan")), status: true)
+        var board = try makeBoard(shown, key(nil))
+        let live = makeScreen(.locked, board)
+        #expect(try rig.face(live, board).state == "켜짐")
+        var closed = board
+        try closed.setPageLocked(board.normalStart, enabled: false)
+        #expect(try rig.face(live, closed) == DeviceFace(tile: tile))
+        var withdrawn = shown
+        withdrawn.homeStatusLocked = false
+        try board.set(withdrawn, at: 0, on: board.normalStart)
+        #expect(try rig.face(live, board) == DeviceFace(tile: tile))
+    }
+
+    @Test func presetTellsItsStateOnlyWithPermission() throws {
+        let rig = try Rig()
+        var binding = rig.binding("climate.room", locked: true)
+        binding.presets[0] = HAPreset(entityID: "scene.cool", title: "냉방", visible: true, controlLocked: true)
+        var board = Board(first: [])
+        try board.setClimateKey(key(nil), binding: binding, at: 0, on: board.normalStart)
+        guard case .folder(let folder)? = board.slots(board.normalStart)[0]?.longAction else {
+            Issue.record("Missing preset folder")
+            return
+        }
+        let silent = try #require(board.slots(folder)[1])
+        var telling = silent
+        telling.homeStatusLocked = true
+        try board.set(telling, at: 2, on: folder)
+        try board.setPageLocked(board.normalStart, enabled: true)
+
+        var live = makeScreen(.locked, board)
+        let opened = live.open(0, longPress: true, board: board)
+        #expect(opened)
+        // The scene is unknown to this home. Both keys may run it, so neither shows a lock.
+        #expect(try rig.face(live, board, 1) == DeviceFace(tile: silent.tile))
+        #expect(try rig.face(live, board, 2) == DeviceFace(tile: silent.tile, state: "미연결"))
     }
 
     @Test func captionSettingsNeverHideHomeLabels() throws {
@@ -174,7 +265,7 @@ private func makeScreen(_ session: ConsoleSession, _ board: Board) -> DeviceScre
         let sensor = KeyAction.ha(rig.binding("sensor.room")), fan = KeyAction.ha(rig.binding("switch.fan"))
         for (subtitle, showStatus) in [("에어컨", nil), (nil, false), ("에어컨", false)] as [(String?, Bool?)] {
             func styled(_ display: KeyDisplay?, _ action: KeyAction) -> Entry {
-                var entry = key(display, action)
+                var entry = key(display, action, status: true)
                 entry.tile.subtitle = subtitle
                 entry.showStatus = showStatus
                 return entry

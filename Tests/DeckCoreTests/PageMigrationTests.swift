@@ -107,6 +107,20 @@ final class PageMigrationTests: XCTestCase {
         let loaded = try store.load()
         var fields = try boardFields(Data(contentsOf: url))
         XCTAssertNotNil(fields.removeValue(forKey: "pageSettings"))
+        // Every key gains these two. `HomeStatusTests` covers their values.
+        var panels = try XCTUnwrap(fields["panels"] as? [[String: Any]])
+        for panel in panels.indices {
+            var slots = try XCTUnwrap(panels[panel]["slots"] as? [Any])
+            for index in slots.indices {
+                guard var entry = slots[index] as? [String: Any] else { continue }
+                for name in ["homeStatusLocked", "longHomeStatusLocked"] {
+                    XCTAssertNotNil(entry.removeValue(forKey: name) as? Bool)
+                }
+                slots[index] = entry
+            }
+            panels[panel]["slots"] = slots
+        }
+        fields["panels"] = panels
         XCTAssertEqual(fields as NSDictionary, try boardFields(original) as NSDictionary)
 
         let first = try id(BoardFixtures.first), second = try id(BoardFixtures.second)

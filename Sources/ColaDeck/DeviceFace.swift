@@ -7,12 +7,19 @@ extension Entry {
         guard let display, !locked || (visible && display.showLocked) else { return nil }
         return display
     }
+}
 
-    /// Whether the long action may control its device while locked. Without that, not even a warning about
-    /// the device may show. A preset is never a long action, so it gets no permission here.
-    fileprivate var permitsLockedLongHome: Bool {
-        guard case .ha(let binding)? = longAction else { return false }
-        return binding.target(preset: nil, locked: true, visible: visible) != nil
+extension DeviceScreen {
+    /// Whether a key may tell the state of the device behind this gesture, be it as a label, a color or a
+    /// warning. While locked, the saved key has to permit it for the same action where a locked route
+    /// leads, since the entries of the screen can be older than the board.
+    func showsHomeStatus(of entry: Entry, at index: Int, longPress: Bool, board: Board) -> Bool {
+        switch session {
+        case .unlocked: return true
+        case .unknown: return false
+        case .locked:
+            return entry.homeStatusAllowed(longPress: longPress) && stillShows(entry, at: index, board: board)
+        }
     }
 }
 
@@ -133,9 +140,11 @@ struct DeviceFace: Hashable {
         // At most a lock in place of the icon, because the key cannot be used now.
         case .preset?, .local?, .quota?, .multi?, .folder?, .previousPage?, .nextPage?, nil: base = tile
         }
-        var controls = [entry.action ?? entry.longAction]
-        if entry.action != nil, !locked || entry.permitsLockedLongHome { controls.append(entry.longAction) }
-        let others = controls.compactMap { home.control($0) }
+        // Without permission, not even a warning about the device may show.
+        let others = [false, true].compactMap { longPress in
+            screen.showsHomeStatus(of: entry, at: index, longPress: longPress, board: board)
+                ? home.control(longPress ? entry.longAction : entry.action) : nil
+        }
         let plain = services.chosen(entry, shown: nil, locked: locked, on: base, others: others)
         // While locked, a change without permission to be shown must not even cause a repaint.
         control = locked ? Control(tile: plain.tile, state: plain.state) : Control(tile: tile, state: state)
@@ -150,6 +159,8 @@ struct DeviceFace: Hashable {
     /// Adds the progress of a running list to a finished face. A warning keeps the key to itself.
     mutating func show(progress: String, of entry: Entry, at index: Int, screen: DeviceScreen, board: Board,
                        home: HomeAssistant, now: Date = Date(), services: ServiceReader) {
+        // A progress update queued before the session changed must not reveal a warning or a step.
+        guard screen.session == .unlocked else { return }
         guard state != nil else {
             self.progress = progress
             return
@@ -190,6 +201,7 @@ struct DeviceFace: Hashable {
 
         self.init(tile: entry.tile)
         let action = entry.action ?? entry.longAction
+        let showsHome = screen.showsHomeStatus(of: entry, at: index, longPress: entry.action == nil, board: board)
         switch action {
         case .obs?, .discord?:
             if let action, let face = service(action) {
@@ -197,7 +209,7 @@ struct DeviceFace: Hashable {
                 state = face.1
             }
         case .ha(let binding)?:
-            guard !isHidden(binding.serverID, binding.entityID) else { break }
+            guard showsHome, !isHidden(binding.serverID, binding.entityID) else { break }
             let label = home.label(binding.entityID, server: binding.serverID)
             if binding.canTogglePower {
                 tile.colorIndex = label == "켜짐" ? 1 : label == "꺼짐" ? 0 : 3
@@ -210,7 +222,8 @@ struct DeviceFace: Hashable {
                 tile.symbol = "lock.fill"
                 tile.colorIndex = 0
             }
-            guard !isHidden(preset.serverID, preset.item.entityID) else { break }
+            // The lock above is about running the preset, not about the state of its device.
+            guard showsHome, !isHidden(preset.serverID, preset.item.entityID) else { break }
             let label = home.label(preset.item.entityID, server: preset.serverID, preset: true)
             state = label.isEmpty ? nil : label
         case .local?, .multi?:
