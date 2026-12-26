@@ -195,6 +195,11 @@ struct LockSwitch: Identifiable {
     let note: String?
     /// Whatever is on can always be switched off.
     let canSwitch: Bool
+
+    /// For VoiceOver. `block` is why nothing can be changed now, which the sheet shows only at its top.
+    func hint(block: String?) -> String {
+        [block.map { "지금은 바꿀 수 없습니다. \($0)" }, note].compactMap { $0 }.joined(separator: " ")
+    }
 }
 
 struct LockKey: Identifiable {
@@ -743,7 +748,7 @@ struct LockPermissions: View {
                         placeSection(place)
                         if keys.isEmpty { SettingsNote("할당한 키가 없습니다.") }
                         ForEach(keys) { key in
-                            LockKeyCard(session: session, key: key, device: device, isBlocked: session.block != nil,
+                            LockKeyCard(session: session, key: key, device: device, block: session.block,
                                         isEdited: place.id == model.page && key.index == model.selection,
                                         name: { name($0) })
                         }
@@ -777,11 +782,14 @@ struct LockPermissions: View {
                 }
             } else {
                 let isEmpty = session.catalog.board.lockableKeyCount(place.id) == 0
+                let hint: String = session.block.map { "지금은 바꿀 수 없습니다. \($0)" }
+                    ?? (isEmpty ? "잠금 중 보이는 키가 없습니다." : "")
                 Toggle("이 페이지를 잠금 중 표시", isOn: Binding(
                     get: { place.isOn }, set: { session.request(.page(place.id, $0)) }
                 ))
                 .toggleStyle(.switch)
                 .disabled(session.block != nil || (isEmpty && !place.isOn))
+                .accessibilityHint(hint)
                 .accessibilityIdentifier("lock.page")
                 if isEmpty { SettingsNote("잠금 중 보이는 키가 없습니다. 키의 ‘잠금 중 표시’를 먼저 켜세요.") }
             }
@@ -848,7 +856,8 @@ private struct LockKeyCard: View {
     @ObservedObject var session: LockPermissionsSession
     let key: LockKey
     let device: DeckController
-    let isBlocked: Bool
+    /// Why no change can be saved now, or nil.
+    let block: String?
     /// Selected in the editor behind the sheet.
     let isEdited: Bool
     let name: (KeyAction) -> String
@@ -889,8 +898,8 @@ private struct LockKeyCard: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(isBlocked || !item.canSwitch)
-            .accessibilityHint(item.note ?? "")
+            .disabled(block != nil || !item.canSwitch)
+            .accessibilityHint(item.hint(block: block))
             if let note = item.note { SettingsNote(note).accessibilityHidden(true) }
         }
     }

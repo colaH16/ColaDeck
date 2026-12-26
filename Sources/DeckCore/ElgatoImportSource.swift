@@ -10,6 +10,8 @@ extension ElgatoImport {
             let name: String
             let title: String
             let settings: [String: Any]
+            /// Whether the shown state has a picture of its own.
+            let hasImage: Bool
             /// The folder this key opens.
             let child: UUID?
         }
@@ -169,7 +171,8 @@ extension ElgatoImport {
                 guard child != nil else { throw Failure.missingReference }
             }
             return RawKey(index: index, action: action, name: object["Name"] as? String ?? "",
-                          title: state?["Title"] as? String ?? "", settings: settings, child: child)
+                          title: state?["Title"] as? String ?? "", settings: settings,
+                          hasImage: (state?["Image"] as? String)?.isEmpty == false, child: child)
         }
     }
 }

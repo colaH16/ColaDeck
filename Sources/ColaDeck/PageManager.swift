@@ -95,7 +95,9 @@ struct StartPagePicker: View {
         Picker("잠금 해제 시", selection: Binding(
             get: { model.layout.normalStart },
             set: { id in
-                if id != model.layout.normalStart { model.setStart(id, locked: false) }
+                guard id != model.layout.normalStart else { return }
+                model.setStart(id, locked: false)
+                Spoken.status(of: model)
             }
         )) {
             ForEach(model.layout.pages, id: \.self) { id in Text(model.label(for: id)).tag(id) }
@@ -107,7 +109,9 @@ struct StartPagePicker: View {
         Picker("잠글 때", selection: Binding(
             get: { model.layout.activeLockedStart },
             set: { id in
-                if id != model.layout.activeLockedStart { model.setLockedStart(id) }
+                guard id != model.layout.activeLockedStart else { return }
+                model.setLockedStart(id)
+                Spoken.status(of: model)
             }
         )) {
             Text(EditorModel.allHidden).tag(nil as UUID?)
@@ -256,7 +260,12 @@ struct PageManager: View {
     private func add() {
         let before = Set(pages)
         model.addPage()
-        if let added = pages.first(where: { !before.contains($0) }) { selection = added }
+        if let added = pages.first(where: { !before.contains($0) }) {
+            selection = added
+            Spoken.say("‘\(model.label(for: added))’ 페이지를 추가했습니다.")
+        } else {
+            Spoken.status(of: model)
+        }
     }
 
     private func open(_ id: UUID) {
@@ -369,7 +378,7 @@ private struct PageDetail: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .alert("페이지 이름", isPresented: $renaming) {
             TextField("페이지 이름", text: $name)
-            Button("변경") { model.renamePage(id, to: name.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            Button("변경") { rename(to: name.trimmingCharacters(in: .whitespacesAndNewlines)) }
             Button("취소", role: .cancel) {}
         } message: {
             Text("비우면 순서 번호로 표시합니다.")
@@ -401,7 +410,7 @@ private struct PageDetail: View {
                 }
                 .disabled(model.readOnly)
                 .accessibilityIdentifier("page.rename")
-                Button("이름 지우기") { model.renamePage(id, to: "") }
+                Button("이름 지우기") { rename(to: "") }
                     .disabled(model.readOnly || model.layout.pageName(id) == nil)
                     .accessibilityIdentifier("page.clearName")
             }
@@ -479,7 +488,13 @@ private struct PageDetail: View {
             hidingStart = true
         } else {
             model.setPageLocked(id, enabled: enabled)
+            Spoken.status(of: model)
         }
+    }
+
+    private func rename(to name: String) {
+        model.renamePage(id, to: name)
+        Spoken.status(of: model)
     }
 
     private func askDelete() {
@@ -516,6 +531,7 @@ private struct HideStartSheet: View {
                 Button("취소", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(replacement == nil ? "모두 숨기기" : "바꾸고 숨기기") {
                     if model.hideLockedStart(id, replacement: replacement) { dismiss() } else { refused = true }
+                    Spoken.status(of: model)
                 }
                 .buttonStyle(.borderedProminent)
             }

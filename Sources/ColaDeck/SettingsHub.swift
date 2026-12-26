@@ -131,7 +131,9 @@ extension SettingsSection {
                           note: "단축키와 미디어 키에 필요합니다. 시스템 설정에서 직접 켜세요.")]
         case .importing:
             [SettingsFact(title: "새 페이지로 가져오기", effect: .onConfirm, storage: .layout,
-                          note: "기존 페이지는 그대로 두고 끝에 새 페이지를 추가합니다.")]
+                          note: "기존 페이지는 그대로 두고 끝에 새 페이지를 추가합니다."),
+             SettingsFact(title: "표시 전용으로 해결", effect: .immediate, storage: .layout,
+                          note: "확인할 목록에서만 뺍니다. 키 모양과 잠금 설정은 그대로입니다.")]
         case .firstUse:
             [SettingsFact(title: "편집 화면의 안내 표시", effect: .immediate, storage: .mac,
                           note: "숨겨도 ‘설정 > 처음 사용’에서 언제든 다시 볼 수 있습니다.")]
@@ -171,7 +173,7 @@ enum StartupChoice: CaseIterable, Identifiable {
 
 /// The existing settings sheets, opened on top of the hub.
 enum SettingsEditor: Hashable, Identifiable {
-    case general, deck, startup, quota, permissions, lockPreview, elgato
+    case general, deck, startup, quota, permissions, lockPreview, elgato, importedKeys
     case connections(LinkedService)
 
     var id: Self { self }
@@ -186,7 +188,7 @@ enum SettingsEditor: Hashable, Identifiable {
             if let reason = model.saveAllBlock { return reason }
             // Importing opens a new page, which would end the choice.
             return model.hasIncompleteInput ? "고르던 동작이 있습니다. 먼저 정하거나 취소한 뒤 가져오세요." : nil
-        case .permissions, .lockPreview:
+        case .permissions, .lockPreview, .importedKeys:
             return model.diagnostic == nil ? nil : "배치를 열지 못해 지금은 볼 수 없습니다."
         case .startup, .connections, .quota:
             return nil
@@ -199,6 +201,8 @@ enum SettingsEditor: Hashable, Identifiable {
 struct SettingsNavigation: Equatable {
     private(set) var section: SettingsSection
     private(set) var editor: SettingsEditor?
+    /// Set when a sheet leads back to the key layout. The hub closes only after that sheet is gone.
+    private(set) var isLeaving = false
 
     init(_ section: SettingsSection) { self.section = section }
 
@@ -210,11 +214,23 @@ struct SettingsNavigation: Equatable {
 
     @MainActor
     mutating func open(_ editor: SettingsEditor, in model: EditorModel) {
-        guard self.editor == nil, editor.block(in: model) == nil else { return }
+        guard self.editor == nil, !isLeaving, editor.block(in: model) == nil else { return }
         self.editor = editor
     }
 
     mutating func closeEditor() { editor = nil }
+
+    mutating func leaveFromEditor() {
+        guard editor != nil else { return }
+        editor = nil
+        isLeaving = true
+    }
+
+    /// Call once the sheet is gone. Returns whether the hub should close as well.
+    mutating func finishLeaving() -> Bool {
+        defer { isLeaving = false }
+        return isLeaving && editor == nil
+    }
 }
 
 // MARK: - USB
@@ -396,7 +412,11 @@ struct SettingsHub: View {
         }
         .frame(width: 760, height: 600)
         .interactiveDismissDisabled(!navigation.canClose)
-        .sheet(item: editor) { sheet($0) }
+        .sheet(item: editor, onDismiss: {
+            guard navigation.finishLeaving() else { return }
+            dismiss()
+            AccessibilityNotification.Announcement(model.status.text).post()
+        }) { sheet($0) }
         .onChange(of: device.recoveryHistory) { copyResult = nil }
     }
 
@@ -435,6 +455,7 @@ struct SettingsHub: View {
         case .permissions: LockPermissions(model: model, device: device)
         case .lockPreview: LockPreview(model: model, device: device)
         case .elgato: ElgatoImportSheet(model: model)
+        case .importedKeys: ImportResolutionSheet(model: model) { navigation.leaveFromEditor() }
         case .connections(let service):
             ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs, selection: service)
         }
@@ -609,7 +630,20 @@ struct SettingsHub: View {
         }
     }
 
-    private var importing: some View {
+    @ViewBuilder private var importing: some View {
+        Section("가져온 키 확인") {
+            let keys = model.layout.unresolvedImports
+            if keys.isEmpty, model.diagnostic == nil {
+                SettingsNote("동작을 정해야 할 가져온 키가 없습니다.")
+            } else {
+                let counts = ImportCounts(keys, in: model.layout)
+                if !keys.isEmpty {
+                    LabeledContent("동작이 없는 키 \(counts.total)곳", value: counts.places)
+                    SettingsNote(counts.reasons)
+                }
+                openButton("확인할 키 보기…", .importedKeys)
+            }
+        }
         Section("Elgato 프로필") {
             SettingsNote("프로필을 고르면 먼저 내용을 보여 줍니다. 적용하기 전에는 저장하거나 실행하지 않습니다.")
             openButton("Elgato 설정 가져오기…", .elgato)

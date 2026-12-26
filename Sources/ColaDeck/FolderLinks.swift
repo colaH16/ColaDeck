@@ -332,6 +332,8 @@ private struct FolderLinksSheet: View {
                 .keyboardShortcut(.cancelAction)
             Button("\(chosen.count)개 연결 바꾸기", action: apply)
                 .disabled(chosen.isEmpty || isStale || model.readOnly)
+                .help(isStale ? "배치가 바뀌었습니다. 먼저 새로 고치세요."
+                      : chosen.isEmpty ? "바꿀 키를 먼저 고르세요." : "고른 키가 이 폴더를 열게 합니다.")
         }
     }
 
@@ -372,8 +374,9 @@ private struct FolderLinksSheet: View {
             var trial = snapshot.board
             try FolderLinks.repoint(chosen, to: folder, in: &trial)
         } catch {
-            failure = FolderLinks.message(for: error)
-            return
+            let reason = FolderLinks.message(for: error)
+            failure = reason
+            return Spoken.say(reason)
         }
         let applied = model.applyFolderLinks(expected: snapshot.board) { board in
             try FolderLinks.repoint(chosen, to: folder, in: &board)
@@ -383,5 +386,6 @@ private struct FolderLinksSheet: View {
         } else {
             failure = model.status.text
         }
+        Spoken.status(of: model)
     }
 }

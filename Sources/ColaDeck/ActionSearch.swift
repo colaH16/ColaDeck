@@ -27,6 +27,11 @@ struct ActionSearchItem: Identifiable, Sendable {
         return "\(service), \(title)\(id == current ? ", 현재 동작" : "")\(reason)"
     }
 
+    /// The rest of the row. Being selected in the list does not tell which action the key has now.
+    func spokenDetail(isCurrent: Bool, blockedReason: String?) -> String {
+        (isCurrent ? "현재 동작. " : "") + (blockedReason.map { "선택할 수 없음. \($0)" } ?? detail)
+    }
+
     /// Every word has to appear somewhere in the service, the title or an alias.
     func matches(_ query: String) -> Bool {
         let fields = ([service, title] + aliases).map(Self.searchable)
@@ -417,7 +422,8 @@ private struct ActionSearchSheet: View {
         } else {
             ScrollViewReader { proxy in
                 List(results.items, selection: $results.highlight) { row($0) }
-                    .onKeyPress(.return) { submit(); return .handled }
+                    // A held Return must not pick twice.
+                    .onKeyPress(keys: [.return], phases: .down) { _ in submit(); return .handled }
                     .onChange(of: results.highlight) { _, id in
                         failed = false
                         if let id { proxy.scrollTo(id) }
@@ -452,12 +458,12 @@ private struct ActionSearchSheet: View {
         .buttonStyle(.plain)
         .disabled(reason != nil)
         .accessibilityLabel("\(item.service), \(item.title)")
-        .accessibilityValue(reason.map { "선택할 수 없음. \($0)" } ?? item.detail)
+        .accessibilityValue(item.spokenDetail(isCurrent: isCurrent, blockedReason: reason))
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
     @ViewBuilder private var footer: some View {
-        let reason = failed ? "키가 바뀌어 적용하지 않았습니다. 닫고 다시 여세요." : results.highlight.flatMap(blockedReason)
+        let reason = failed ? Self.failure : results.highlight.flatMap(blockedReason)
         Text(verbatim: reason ?? "\(results.items.count)개 · ↑↓ 이동 · Return 선택 · Esc 취소")
             .font(.caption)
             .foregroundStyle(reason == nil ? Color.secondary : Color.orange)
@@ -482,8 +488,12 @@ private struct ActionSearchSheet: View {
 
     private func choose(_ choice: ActionChoice) {
         if let reason = blockedReason(choice) { return announce(reason) }
-        failed = !onPick(choice)
+        let isPicked = onPick(choice)
+        failed = !isPicked
+        if !isPicked { announce(Self.failure) }
     }
+
+    private static let failure = "키가 바뀌어 적용하지 않았습니다. 닫고 다시 여세요."
 
     /// The focus stays in the search field, so VoiceOver would not read the highlighted row by itself.
     private func move(_ delta: Int) -> KeyPress.Result {

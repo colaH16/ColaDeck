@@ -446,6 +446,7 @@ struct MultiStepSheet: View {
         }
         .frame(width: 460, height: 480)
         .onChange(of: draft) { failure = nil }
+        .onChange(of: failure) { if let failure { Spoken.say(failure) } }
         .task(id: draft.shownTarget) {
             targetState = nil
             guard let target = draft.shownTarget else { return }
@@ -689,7 +690,14 @@ struct MultiStepSheet: View {
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(draft.kind == .local(.shortcut) ? nil : .defaultAction)
                 .disabled((try? command.get()) == nil || picked != nil)
+                .help(applyHelp(command))
         }
+    }
+
+    private func applyHelp(_ command: Result<MultiCommand, MultiStepDraft.Problem>) -> String {
+        if picked != nil { return "고른 항목을 확인하는 중입니다." }
+        if case .failure(let problem) = command { return problem.text }
+        return isNew ? "단계를 목록에 추가합니다." : "바꾼 단계를 목록에 적용합니다."
     }
 
     private func apply() {
@@ -754,6 +762,41 @@ struct MultiStepSheet: View {
 
 // MARK: - Devices
 
+/// The rows of the device search and the one that Return picks.
+struct MultiStepDeviceResults {
+    private(set) var ids: [String] = []
+    /// The text the rows belong to. Nil until the first search.
+    private(set) var query: String?
+    var highlight: String?
+
+    /// New text highlights its first result. When only the devices changed, no other row may take the place
+    /// of the highlighted one, since Return would pick it unnoticed.
+    mutating func show(_ ids: [String], for query: String) {
+        let isNew = query != self.query
+        self.ids = ids
+        self.query = query
+        if isNew {
+            highlight = query.allSatisfy(\.isWhitespace) ? nil : ids.first
+        } else if let highlight, !ids.contains(highlight) {
+            self.highlight = nil
+        }
+    }
+
+    /// Returns the row that is highlighted now, or nil if there is none.
+    mutating func move(_ delta: Int) -> String? {
+        guard !ids.isEmpty else { return nil }
+        let index = highlight.flatMap { ids.firstIndex(of: $0) }
+        highlight = ids[index.map { min(max($0 + delta, 0), ids.count - 1) } ?? 0]
+        return highlight
+    }
+
+    /// Nil if the rows still belong to other text.
+    func choice(for query: String) -> String? {
+        guard query == self.query, let highlight, ids.contains(highlight) else { return nil }
+        return highlight
+    }
+}
+
 /// Searches the entities a step can control. Caches matching IDs; rows read live values.
 @MainActor
 private struct MultiStepDevicePicker: View {
@@ -765,8 +808,7 @@ private struct MultiStepDevicePicker: View {
     let selectedID: String?
     let onPick: (String) -> Void
     @State private var query = ""
-    /// Nil until the first search.
-    @State private var results: [String]?
+    @State private var results = MultiStepDeviceResults()
     @FocusState private var searching: Bool
 
     private var key: Key {
@@ -775,29 +817,65 @@ private struct MultiStepDevicePicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("이름, ID로 검색", text: $query).textFieldStyle(.roundedBorder).focused($searching)
+            TextField("이름, ID로 검색", text: $query)
+                .textFieldStyle(.roundedBorder)
+                .focused($searching)
+                .accessibilityLabel("기기 검색")
+                .onSubmit(submit)
+                .onKeyPress(.downArrow) { move(1) }
+                .onKeyPress(.upArrow) { move(-1) }
             list.frame(maxWidth: .infinity, maxHeight: .infinity)
+            Text("↑↓ 이동 · Return 선택").font(.caption).foregroundStyle(.secondary)
         }
         .padding(12)
         .frame(width: 400, height: 340)
         .onAppear { searching = true }
         .task(id: key) {
-            if results != nil {
+            if results.query != nil {
                 try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled else { return }
             }
-            results = home.ready ? MultiStepDraft.devices(in: home.entities, matching: query).map(\.id) : []
+            search()
         }
+    }
+
+    private func search() {
+        let isTyped = results.query != nil && results.query != query
+        results.show(home.ready ? MultiStepDraft.devices(in: home.entities, matching: query).map(\.id) : [], for: query)
+        guard isTyped, home.ready else { return }
+        if let id = results.highlight { announce(id) } else if results.ids.isEmpty { Spoken.say("항목 없음") }
+    }
+
+    /// If typing outran the search, the first Return only shows the new results.
+    private func submit() {
+        guard results.query == query else { return search() }
+        if let id = results.choice(for: query) { onPick(id) }
+    }
+
+    /// The focus stays in the search field, so VoiceOver would not read the highlighted row by itself.
+    private func move(_ delta: Int) -> KeyPress.Result {
+        guard let id = results.move(delta) else { return .ignored }
+        announce(id)
+        return .handled
+    }
+
+    private func announce(_ id: String) {
+        let name = home.entity(id)?.name ?? "찾을 수 없는 항목"
+        Spoken.say("\(name), \(MultiCommand.deviceKind(id))\(id == selectedID ? ", 현재 선택" : "")")
     }
 
     @ViewBuilder private var list: some View {
         if !home.ready {
             ContentUnavailableView("오프라인", systemImage: "wifi.slash", description: Text("연결 후 선택할 수 있습니다."))
-        } else if let results, results.isEmpty {
+        } else if results.query != nil, results.ids.isEmpty {
             ContentUnavailableView("항목 없음", systemImage: "magnifyingglass",
                                    description: Text("다른 이름이나 ID로 검색하세요."))
         } else {
-            List(results ?? [], id: \.self) { row($0) }
+            ScrollViewReader { proxy in
+                List(results.ids, id: \.self, selection: $results.highlight) { row($0) }
+                    .onKeyPress(keys: [.return], phases: .down) { _ in submit(); return .handled }
+                    .onChange(of: results.highlight) { _, id in if let id { proxy.scrollTo(id) } }
+            }
         }
     }
 

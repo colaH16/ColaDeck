@@ -15,7 +15,6 @@ struct TileDraft: Equatable, Sendable {
 
     var kind: KeyKind = .regular
     var visible = false
-    var importIssue: ImportIssue?
     /// The folder opened by a `.folder` key. Nil keeps the saved folder, or creates one.
     var child: UUID?
     var action: KeyAction?
@@ -69,7 +68,6 @@ struct TileDraft: Equatable, Sendable {
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
         kind = entry.kind
         visible = entry.visible
-        importIssue = entry.importIssue
         child = entry.child
         action = entry.action
         longAction = entry.longAction
@@ -109,11 +107,11 @@ struct TileDraft: Equatable, Sendable {
     }
 
     /// The key to store. A preset always carries the visibility of its key, and the title if there is one.
+    /// `importIssue` belongs to the saved key and not to the draft, so `EditorModel.apply` adds it.
     fileprivate var entry: Entry {
         var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
         tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
         var entry = Entry(tile: tile, kind: kind, visible: visible)
-        if kind == .regular && action == nil && longAction == nil { entry.importIssue = importIssue }
         entry.display = display
         if display == nil {
             entry.serviceDisplay = serviceDisplay
@@ -979,6 +977,45 @@ final class EditorModel: ObservableObject {
         return true
     }
 
+    // MARK: Imported keys
+
+    private func isCurrent(_ key: UnresolvedImport) -> Bool {
+        layout.slots(key.slot.page)[key.slot.index] == key.entry
+    }
+
+    /// Selects a listed key for editing, on any page or in any folder. Changes no key and no unsaved input.
+    @discardableResult
+    func openImportedKey(_ key: UnresolvedImport) -> Bool {
+        guard !isProtected else {
+            status = protectedStatus
+            return false
+        }
+        guard isCurrent(key) else { return reject("그사이 키가 바뀌었습니다. 목록에서 다시 고르세요.") }
+        if preview { selectProfile(.normal) }
+        reveal(key.slot)
+        guard page == key.slot.page, selection == key.slot.index else { return reject("키를 열 수 없습니다.") }
+        status = EditorStatus(kind: .info, text: "\(location(key.slot)): ‘입력’ 탭에서 동작을 정하고 저장하세요.")
+        return true
+    }
+
+    /// Accepts that a listed key only shows something, as one step to undo. Only its import issue goes;
+    /// the rest of the key and all unsaved input stay.
+    @discardableResult
+    func resolveImportedKey(_ key: UnresolvedImport) -> Bool {
+        guard canChangePages() else { return false }
+        guard isCurrent(key) else { return reject("그사이 키가 바뀌었습니다. 목록에서 다시 고르세요.") }
+        let slot = key.slot, place = location(slot)
+        var entry = key.entry
+        entry.importIssue = nil
+        // Without changed keys, this effect only tells undo and redo which key to show.
+        let saved = commit("\(slot.index + 1)번 키 표시 전용으로 해결", input: .permits(slot, changed: [])) { next in
+            try next.set(entry, at: slot.index, on: slot.page)
+        }
+        guard saved else { return false }
+        status = EditorStatus(kind: .success, text: "\(place) 키를 표시 전용으로 해결했습니다.")
+        return true
+    }
+
     /// Gives the selected key its own copy of the folder it opens. Other keys keep the original.
     func copyHere(longPress: Bool) {
         guard !readOnly else { return }
@@ -1467,6 +1504,10 @@ final class EditorModel: ObservableObject {
                                                                 climate: climate))
         }
         if !entry.hasLongPress { entry.cancelOverride = nil }
+        // Read from the saved key, so older input never brings back an issue that was resolved.
+        if entry.kind == .regular, entry.action == nil, entry.longAction == nil {
+            entry.importIssue = old?.importIssue
+        }
         if switchingTiming { board.usesCommonTiming = true }
         try board.set(entry, at: slot.index, on: slot.page)
     }
@@ -1952,15 +1993,17 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    /// Whether this commit hid the folder key of a draft, which ends its permission as in `Board`.
+    /// Whether this commit hid the folder key of a draft, which ends its permission to show a value or a
+    /// service state as in `Board`.
     /// Compares folders and not slots, because a drop moves the drafts only after the commit.
     /// A permission given later, even while the key is still hidden, is a new one and stays.
-    private static func losesServicePermission(_ draft: TileDraft, at slot: SlotKey,
-                                               from previous: Board, to next: Board) -> Bool {
-        guard draft.serviceLocked, draft.kind == .folder else { return false }
+    private static func losesFolderPermission(_ draft: TileDraft, at slot: SlotKey,
+                                              from previous: Board, to next: Board) -> Bool {
+        guard draft.serviceLocked || draft.display?.showLocked == true, draft.kind == .folder else { return false }
         // The permission may also come from the saved key, which opened another folder.
         let saved = previous.slots(slot.page)[slot.index]
-        let inherited = saved?.serviceLocked == true ? saved?.child : nil
+        let isInherited = draft.display == nil ? saved?.serviceLocked == true : saved?.display == draft.display
+        let inherited = isInherited ? saved?.child : nil
         return [draft.child, inherited].compactMap { $0 }.contains {
             showsFolderKey(for: $0, in: previous) && !showsFolderKey(for: $0, in: next)
         }
@@ -2010,7 +2053,10 @@ final class EditorModel: ObservableObject {
                 updated.cancelOverride = nil
             }
         }
-        if losesServicePermission(draft, at: slot, from: previous, to: next) { updated.serviceLocked = false }
+        if losesFolderPermission(draft, at: slot, from: previous, to: next) {
+            updated.serviceLocked = false
+            updated.display?.showLocked = false
+        }
         guard updated != draft else { return draft }
         updated.settleService(replacing: draft)
         return updated

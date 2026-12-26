@@ -1,5 +1,3 @@
-import Accessibility
-import AppKit
 import DeckCore
 import SwiftUI
 
@@ -37,8 +35,49 @@ extension EditorModel {
 
     /// Nil if this move is not allowed.
     func keyMove(from source: Int, to destination: Int) -> KeyMove? {
-        guard source != destination, canMoveKey(at: source), acceptsKey(at: destination) else { return nil }
+        guard source != destination, canMoveKey(at: source) else { return nil }
+        return keyDrop(at: destination)
+    }
+
+    /// What dropping any other key here does, or nil if this is not allowed.
+    func keyDrop(at destination: Int) -> KeyMove? {
+        guard acceptsKey(at: destination) else { return nil }
         return slots[destination] == nil ? .move : .swap
+    }
+
+    /// Shown while a key is dragged over the slot. The drag does not tell which key it is.
+    func dropText(at destination: Int) -> String {
+        switch keyDrop(at: destination) {
+        case .move?: return "놓으면 \(destination + 1)번 빈 칸으로 이동합니다."
+        case .swap?: return "다른 키를 놓으면 \(destination + 1)번 키와 자리를 바꿉니다."
+        case nil: return dropBlock(at: destination)
+        }
+    }
+
+    /// Why this move is not allowed and what to do instead. Nil exactly when `keyMove` allows it.
+    func moveBlock(from source: Int, to destination: Int?) -> String? {
+        if let destination, keyMove(from: source, to: destination) != nil { return nil }
+        if let editBlock { return editBlock }
+        guard slots.indices.contains(source), let entry = slots[source] else {
+            return hasDraft(at: source) ? "저장하지 않은 입력만 있는 칸입니다. 먼저 저장하세요."
+                : "빈 칸은 옮길 수 없습니다. 키가 있는 칸을 고르세요."
+        }
+        if entry.kind == .back { return "뒤로 키는 옮길 수 없습니다. 다른 키를 고르세요." }
+        guard let destination else { return "가장자리입니다. 다른 방향을 고르세요." }
+        return source == destination ? "원래 자리입니다." : dropBlock(at: destination)
+    }
+
+    private func dropBlock(at destination: Int) -> String {
+        if let editBlock { return editBlock }
+        guard slots.indices.contains(destination) else { return "가장자리입니다. 다른 방향을 고르세요." }
+        if slots[destination]?.kind == .back { return "\(destination + 1)번은 뒤로 키 자리입니다. 다른 칸을 고르세요." }
+        return "\(destination + 1)번 칸에 저장하지 않은 입력이 있습니다. 먼저 저장하거나 되돌리세요."
+    }
+
+    /// Previews a move by keyboard, for the screen and for VoiceOver.
+    func moveText(_ move: GridMove) -> String {
+        if let block = moveBlock(from: move.source, to: move.target) { return "\(block) Esc로 취소" }
+        return "\(move.source + 1)번 키: \(moveTitle(from: move.source, to: move.target)). Return으로 확정, Esc로 취소"
     }
 
     /// The same as dragging the key there.
@@ -53,7 +92,8 @@ extension EditorModel {
         switch keyMove(from: source, to: destination) {
         case .move?: return "\(place) 빈 칸으로 이동"
         case .swap?:
-            let name = KeyRenderer.visibleText(slots[destination]?.tile.title)
+            let tile = slots[destination]?.tile
+            let name = tile?.firstCaption ?? KeyIconName.name(of: tile?.symbol ?? "").map { "\($0) 아이콘" }
             return "\(place)과 바꾸기" + (name.map { " · \($0)" } ?? "")
         case nil:
             guard slots.indices.contains(destination) else { return place }
@@ -63,12 +103,28 @@ extension EditorModel {
     }
 
     /// For the keyboard, menus and VoiceOver, where nothing else shows that a key has moved.
-    func moveKeyAndAnnounce(from source: Int, to destination: Int?) {
-        if let destination, moveKey(from: source, to: destination) {
-            AccessibilityNotification.Announcement(status.text).post()
-        } else {
-            NSSound.beep()
-            AccessibilityNotification.Announcement("이 키를 옮길 수 없습니다.").post()
+    @discardableResult
+    func moveKeyAndAnnounce(from source: Int, to destination: Int?) -> Bool {
+        if let destination, moveBlock(from: source, to: destination) == nil {
+            let isMoved = moveKey(from: source, to: destination)
+            // Saving can still fail, or be declined. The status tells.
+            if isMoved { GridVoice.say(status.text) } else { GridVoice.refuse(status.text) }
+            return isMoved
+        }
+        GridVoice.refuse(moveBlock(from: source, to: destination) ?? "이 키를 옮길 수 없습니다.")
+        return false
+    }
+}
+
+/// How the slot under a key that is being moved is marked. Not by color alone.
+enum SlotDrop: Equatable {
+    case allowed(KeyMove), blocked
+
+    var symbol: String {
+        switch self {
+        case .allowed(.move): return "arrow.down.to.line"
+        case .allowed(.swap): return "arrow.left.arrow.right"
+        case .blocked: return "nosign"
         }
     }
 }
@@ -94,6 +150,7 @@ struct KeyMoveItems: View {
 struct KeyMoveActions: View {
     @ObservedObject var model: EditorModel
     let source: Int
+    let onMoved: () -> Void
 
     private static let directions: [(name: String, direction: MoveCommandDirection)] = [
         ("왼쪽", .left), ("오른쪽", .right), ("위쪽", .up), ("아래쪽", .down)
@@ -105,7 +162,7 @@ struct KeyMoveActions: View {
             if let destination = DeckSpec.neighbor(of: source, toward: item.direction),
                model.keyMove(from: source, to: destination) != nil {
                 Button("\(item.name) \(model.moveTitle(from: source, to: destination))") {
-                    model.moveKeyAndAnnounce(from: source, to: destination)
+                    if model.moveKeyAndAnnounce(from: source, to: destination) { onMoved() }
                 }
             }
         }

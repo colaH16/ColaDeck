@@ -322,6 +322,7 @@ struct FolderContext: View {
             }
             .folderNamePrompt("폴더 이름 바꾸기", confirm: "변경", isPresented: $renaming, name: $name) {
                 model.renameFolder(model.page, name: $0)
+                Spoken.status(of: model)
             }
         }
     }
@@ -391,6 +392,7 @@ struct FolderManager: View {
         .frame(width: 680, height: 460)
         .folderNamePrompt("새 폴더", confirm: "만들기", isPresented: $creating, name: $name) {
             _ = model.createFolder(name: $0)
+            Spoken.status(of: model)
         }
     }
 
@@ -445,7 +447,7 @@ private struct FolderRow: View {
         let usage = model.folderUsage(id)
         let block = FolderUsage.deletionBlock(for: usage)
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "folder.fill").foregroundStyle(.secondary)
+            Image(systemName: "folder.fill").foregroundStyle(.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 titleLine
                 if usage.isEmpty {
@@ -461,6 +463,7 @@ private struct FolderRow: View {
         .padding(.vertical, 5)
         .folderNamePrompt("폴더 이름 바꾸기", confirm: "변경", isPresented: $renaming, name: $name) {
             model.renameFolder(id, name: $0)
+            Spoken.status(of: model)
         }
         .confirmationDialog("‘\(title)’ 폴더를 삭제할까요?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("폴더 삭제", role: .destructive, action: delete)
@@ -481,20 +484,26 @@ private struct FolderRow: View {
 
     /// Asks again, since the folder may have come into use while the confirmation was open.
     private func delete() {
-        refusedDelete = model.folderDeletionBlock(id) != nil
-        if !refusedDelete { model.deleteFolder(id) }
+        let block = model.folderDeletionBlock(id)
+        refusedDelete = block != nil
+        if let block { return Spoken.say(block) }
+        model.deleteFolder(id)
+        Spoken.status(of: model)
     }
 
     private func buttons(block: String?) -> some View {
         HStack(spacing: 6) {
-            Button("열기", action: onOpen)
-            FolderLinksButton(model: model, folder: id)
+            // Every row has the same buttons, so each also says which folder it is for.
+            Button("열기", action: onOpen).accessibilityLabel("열기, \(title)")
+            FolderLinksButton(model: model, folder: id).accessibilityLabel("기존 키 연결, \(title)")
             Button("이름 변경") {
                 name = title
                 renaming = true
             }
+            .accessibilityLabel("이름 변경, \(title)")
             Button("삭제", role: .destructive) { confirmingDelete = true }
                 .disabled(block != nil)
+                .accessibilityLabel("삭제, \(title)")
                 .help(block ?? "폴더를 삭제합니다.")
         }
         .controlSize(.small)

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A preview of a Stream Deck profile that can be appended to a board as new pages and folders.
@@ -17,7 +18,14 @@ public struct ElgatoImport: Sendable {
         public let id: Int
         public let location: String
         public let title: String
-        public let detail: String
+        /// What the key does in Stream Deck. Never contains its settings, which may hold secrets.
+        public let before: String
+        /// What the key does here, once approved if it needs approval.
+        public let after: String
+        /// How `after` behaves differently. Empty if it does not.
+        public let difference: String
+        /// What is left behind, and why. Empty if nothing is.
+        public let missing: String
         public let status: Status
         public let canApprove: Bool
     }
@@ -60,6 +68,8 @@ public struct ElgatoImport: Sendable {
     public let rows: [Row]
     public let pageCount: Int
     public let folderCount: Int
+    /// Identifies the exact manifests, to notice a change after the review. Not reversible, and never stored.
+    public let fingerprint: Data
     private let pages: [Panel]
     private let folders: [Panel]
 
@@ -86,9 +96,13 @@ public struct ElgatoImport: Sendable {
                     .map { Text.clean($0, limit: 64) }.first { !$0.isEmpty } ?? "이름 없음"
                 let caption = Text.clean(title, limit: 16)
                 let row = rows.count
+                let shortened = caption == title ? "" : "제목은 16자로 줄입니다."
+                let image = raw.hasImage ? "원본 아이콘 이미지는 가져오지 않습니다." : ""
                 rows.append(Row(
                     id: row, location: "\(heading) · \(raw.index + 1)번 키", title: title,
-                    detail: caption == title ? mapping.detail : mapping.detail + " 제목은 16자로 줄입니다.",
+                    before: Mapping.original(raw, environment: environment), after: mapping.after,
+                    difference: [mapping.difference, shortened].filter { !$0.isEmpty }.joined(separator: " "),
+                    missing: [mapping.missing, image].filter { !$0.isEmpty }.joined(separator: " "),
                     status: mapping.status, canApprove: mapping.status == .review
                 ))
                 keys.append(Key(index: raw.index, row: row, title: caption, mapping: mapping))
@@ -106,6 +120,19 @@ public struct ElgatoImport: Sendable {
         self.rows = rows
         pageCount = pages.count
         folderCount = folders.count
+        fingerprint = Self.fingerprint(of: manifests)
+    }
+
+    private static func fingerprint(of manifests: [String: Data]) -> Data {
+        var hash = SHA256()
+        for (path, data) in manifests.sorted(by: { $0.key < $1.key }) {
+            // With their lengths, no two sets of files run together into the same bytes.
+            for part in [Data(path.utf8), data] {
+                hash.update(data: Data("\(part.count):".utf8))
+                hash.update(data: part)
+            }
+        }
+        return Data(hash.finalize())
     }
 
     /// Returns a copy of `board` with the profile appended, or throws without a partial result.

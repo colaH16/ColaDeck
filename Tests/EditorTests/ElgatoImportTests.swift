@@ -42,10 +42,12 @@ struct ElgatoImportTests {
 
     nonisolated private static var preview: ElgatoPreview {
         let rows: [ElgatoPreview.Row] = [
-            .init(id: 0, location: "페이지 1 · 1번", title: "폴더", detail: "", status: .ready, canApprove: false),
-            .init(id: 1, location: "페이지 1 · 8번", title: "미지원", detail: "지원하지 않는 동작", status: .unsupported,
-                  canApprove: false),
-            .init(id: 2, location: "페이지 1 · 15번", title: "승인", detail: "다음 페이지", status: .review, canApprove: true)
+            .init(id: 0, location: "페이지 1 · 1번", title: "폴더", before: "폴더 열기", after: "새 폴더 열기",
+                  status: .ready, canApprove: false),
+            .init(id: 1, location: "페이지 1 · 8번", title: "미지원", before: "플러그인 동작", after: "동작 없음",
+                  missing: "지원하지 않는 동작", status: .unsupported, canApprove: false),
+            .init(id: 2, location: "페이지 1 · 15번", title: "승인", before: "다음 페이지", after: "다음 페이지",
+                  status: .review, canApprove: true)
         ]
         return ElgatoPreview(rows: rows, pageCount: 1, folderCount: 1,
                              applying: { try append(to: $0, approved: $1) })
@@ -236,14 +238,17 @@ struct ElgatoImportTests {
             session.setApproved(true, row: 2)
             try store.save(renamed)
             session.apply()
+            await session.checking?.value
             #expect(!session.isFinished && session.notice != nil && model.isProtected)
             #expect(try store.load() == renamed)
 
             model.reload()
             #expect(session.isStale && !session.canApply)
             session.reviewAgain()
+            await session.reading?.value
             #expect(session.approved.isEmpty)
             session.apply()
+            await session.checking?.value
             #expect(session.isFinished && model.slots[14]?.importIssue == .unapproved)
             #expect(model.layout.pageName(renamed.normalStart) == "새 이름")
         }
@@ -259,6 +264,7 @@ struct ElgatoImportTests {
             model.draft.title = "입력 중"
             model.select(0)
             session.apply()
+            await session.checking?.value
             #expect(!session.isStale && session.blocker != nil && !session.isFinished)
             #expect(model.hasDraft(at: 4))
             #expect(try Data(contentsOf: url) == original)
@@ -286,10 +292,12 @@ struct ElgatoImportTests {
             #expect(try Data(contentsOf: url) == original)
 
             session.apply()
+            await session.checking?.value
             #expect(session.isFinished && model.slots[14]?.action == .nextPage)
             #expect(model.slots[14]?.importIssue == nil && model.slots[7]?.importIssue == .unsupported)
             let saved = try store.load()
             session.apply()
+            await session.checking?.value
             #expect(saved.pages.count == 2)
             #expect(try store.load() == saved, "Applying twice adds nothing")
         }
@@ -337,14 +345,17 @@ struct ElgatoImportTests {
             model.addPage()
             #expect(session.isStale && !session.canApply)
             session.apply()
+            await session.checking?.value
             #expect(model.layout.pages.count == 2 && !session.isFinished)
 
             session.reviewAgain()
+            await session.reading?.value
             #expect(session.approved.isEmpty && session.canApply)
             model.draft.title = "입력 중"
             #expect(session.blocker != nil && !session.canApply)
             model.revertDraft()
             session.apply()
+            await session.checking?.value
             #expect(session.isFinished && model.layout.pages.count == 3 && model.slots[14]?.action == nil)
         }
     }

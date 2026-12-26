@@ -167,6 +167,20 @@ struct MultiListEdit: Equatable {
         list.steps.swapAt(index, index + offset)
     }
 
+    /// The step to select once this one is gone: the one that takes its place, or the new last one.
+    func neighbor(ofRemoved id: UUID) -> UUID? {
+        guard let index = steps.firstIndex(where: { $0.id == id }) else { return nil }
+        let rest = steps.filter { $0.id != id }
+        return rest.isEmpty ? nil : rest[min(index, rest.count - 1)].id
+    }
+
+    /// Where a step is now, for VoiceOver, with the problem that its new place may cause.
+    func placement(of id: UUID, title: String, in board: Board) -> String? {
+        guard let index = steps.firstIndex(where: { $0.id == id }) else { return nil }
+        let place = "\(title), \(steps.count)개 중 \(index + 1)번째"
+        return stepProblem(at: index, in: board).map { "\(place). \($0.text)" } ?? place
+    }
+
     // MARK: Problems
 
     /// The first reason not to save. Apps, files and devices that are missing right now are not among them.
@@ -521,9 +535,10 @@ private struct MultiLibraryRow: View {
             }
             Spacer(minLength: 8)
             HStack(spacing: 6) {
-                Button("편집…", action: onEdit)
+                Button("편집…", action: onEdit).accessibilityLabel("편집, \(item.name)")
                 Button("삭제", role: .destructive) { confirmingDelete = true }
                     .disabled(!usage.isEmpty)
+                    .accessibilityLabel("삭제, \(item.name)")
                     .help(usage.isEmpty ? "다중 동작을 삭제합니다." : "연결된 키가 있어 삭제할 수 없습니다.")
             }
             .controlSize(.small)
@@ -532,7 +547,10 @@ private struct MultiLibraryRow: View {
         .padding(.vertical, 5)
         .confirmationDialog("‘\(item.name)’ 다중 동작을 삭제할까요?", isPresented: $confirmingDelete,
                             titleVisibility: .visible) {
-            Button("다중 동작 삭제", role: .destructive) { model.deleteMulti(item.id) }
+            Button("다중 동작 삭제", role: .destructive) {
+                model.deleteMulti(item.id)
+                Spoken.status(of: model)
+            }
             Button("취소", role: .cancel) {}
         } message: {
             Text("키를 편집하면서 아직 저장하지 않은 연결도 사라집니다.")
@@ -557,6 +575,7 @@ private struct MultiListEditor: View {
     @Environment(\.multiTester) private var tester
     @State private var edit: MultiListEdit
     @State private var request: StepRequest?
+    @State private var selection: UUID?
     @State private var failure: String?
     @State private var confirmingClose = false
 
@@ -603,9 +622,60 @@ private struct MultiListEditor: View {
         HStack {
             Text("단계 \(edit.steps.count)/\(MultiListEdit.stepCounts.upperBound)").font(.headline)
             Spacer()
+            shiftButton("arrow.up", "위로 이동", "⌥⌘↑", by: -1).keyboardShortcut(.upArrow, modifiers: [.command, .option])
+            shiftButton("arrow.down", "아래로 이동", "⌥⌘↓", by: 1).keyboardShortcut(.downArrow, modifiers: [.command, .option])
             Button { request = StepRequest() } label: { Label("단계 추가…", systemImage: "plus") }
                 .disabled(!edit.canAdd)
+                .help(edit.canAdd ? "단계를 추가합니다." : MultiListProblem.tooManySteps.text)
         }
+    }
+
+    private func shiftButton(_ symbol: String, _ title: String, _ keys: String, by offset: Int) -> some View {
+        Button { if let selection { shift(selection, by: offset) } } label: { Image(systemName: symbol) }
+            .disabled(!(selection.map { edit.canShift($0, by: offset) } ?? false))
+            .help(selection == nil ? "옮길 단계를 먼저 고르세요." : "고른 단계 \(title) (\(keys))")
+            .accessibilityLabel("고른 단계 \(title)")
+    }
+
+    // MARK: Step actions
+
+    private func shift(_ id: UUID, by offset: Int) {
+        guard edit.canShift(id, by: offset) else { return }
+        var next = edit
+        next.shift(id, by: offset)
+        edit = next
+        selection = id
+        announce(id, in: next)
+    }
+
+    private func duplicate(_ id: UUID) {
+        var next = edit
+        next.duplicate(id)
+        guard next != edit, let index = next.steps.firstIndex(where: { $0.id == id }) else { return }
+        edit = next
+        let copy = next.steps[index + 1].id
+        selection = copy
+        announce(copy, in: next)
+    }
+
+    private func remove(_ id: UUID) {
+        guard let index = edit.steps.firstIndex(where: { $0.id == id }) else { return }
+        selection = edit.neighbor(ofRemoved: id)
+        edit.remove(id)
+        Spoken.say("\(index + 1)번 단계를 삭제했습니다.")
+    }
+
+    private func announce(_ id: UUID, in edit: MultiListEdit) {
+        guard let step = edit.steps.first(where: { $0.id == id }) else { return }
+        let title = step.command.multiDetail(in: model.layout, home: home)
+        if let text = edit.placement(of: id, title: title, in: model.layout) { Spoken.say(text) }
+    }
+
+    /// Keys for the selected row, whose own buttons need the mouse without full keyboard access.
+    private func press(_ key: KeyPress) -> KeyPress.Result {
+        guard let step = edit.steps.first(where: { $0.id == selection }) else { return .ignored }
+        if key.key == .return { request = StepRequest(step: step) } else { remove(step.id) }
+        return .handled
     }
 
     @ViewBuilder private var steps: some View {
@@ -613,12 +683,16 @@ private struct MultiListEditor: View {
             ContentUnavailableView("단계 없음", systemImage: "list.number",
                                    description: Text("앱 열기, 단축키, 기다리기 등을 순서대로 추가하세요."))
         } else {
-            List {
+            List(selection: $selection) {
                 ForEach(Array(edit.steps.enumerated()), id: \.element.id) { index, step in
-                    row(step, at: index)
+                    row(step, at: index).tag(step.id)
                 }
                 .onMove { edit.move(from: $0, to: $1) }
             }
+            // Not repeated while held, so that one press never removes several steps.
+            .onKeyPress(keys: [.return, .delete, KeyEquivalent("\u{7F}")], phases: .down) { press($0) }
+            .accessibilityLabel("단계 순서")
+            .accessibilityHint("Return으로 편집, Delete로 삭제합니다.")
         }
     }
 
@@ -627,14 +701,18 @@ private struct MultiListEditor: View {
                      problem: edit.stepProblem(at: index, in: model.layout)?.text, tester: tester,
                      canDuplicate: edit.canDuplicate(step),
                      onEdit: { request = StepRequest(step: step) },
-                     onDuplicate: { edit.duplicate(step.id) },
-                     onDelete: { edit.remove(step.id) })
+                     onDuplicate: { duplicate(step.id) },
+                     onDelete: { remove(step.id) })
             .contextMenu {
-                Button("위로 이동") { edit.shift(step.id, by: -1) }.disabled(!edit.canShift(step.id, by: -1))
-                Button("아래로 이동") { edit.shift(step.id, by: 1) }.disabled(!edit.canShift(step.id, by: 1))
+                Button("위로 이동") { shift(step.id, by: -1) }.disabled(!edit.canShift(step.id, by: -1))
+                Button("아래로 이동") { shift(step.id, by: 1) }.disabled(!edit.canShift(step.id, by: 1))
             }
-            .accessibilityAction(named: "위로 이동") { edit.shift(step.id, by: -1) }
-            .accessibilityAction(named: "아래로 이동") { edit.shift(step.id, by: 1) }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("\(index + 1)번 단계")
+            .accessibilityActions {
+                if edit.canShift(step.id, by: -1) { Button("위로 이동") { shift(step.id, by: -1) } }
+                if edit.canShift(step.id, by: 1) { Button("아래로 이동") { shift(step.id, by: 1) } }
+            }
     }
 
     /// Which step opens the app that gets a shortcut. Only the list can tell.
@@ -675,6 +753,8 @@ private struct MultiListEditor: View {
             Button("저장", action: save)
                 .buttonStyle(.borderedProminent)
                 .disabled(problem != nil || !edit.isChanged || model.readOnly)
+                .help(model.readOnly ? "지금은 편집할 수 없습니다."
+                      : problem?.text ?? (edit.isChanged ? "다중 동작을 저장합니다." : "바뀐 내용이 없습니다."))
         }
     }
 
@@ -682,8 +762,9 @@ private struct MultiListEditor: View {
         let list = edit.result
         guard model.saveMulti(list, replacing: edit.original) else {
             failure = model.status.text
-            return
+            return Spoken.status(of: model)
         }
+        Spoken.status(of: model)
         onSaved(list.id)
         close()
     }

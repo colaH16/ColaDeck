@@ -173,6 +173,16 @@ struct LockPreviewSession {
         }
     }
 
+    /// What VoiceOver hears after the selection or the panel changed. Made of the drawn faces only, so
+    /// nothing hidden can be spoken. Nil if there is nothing to tell.
+    func announcement(moved: Bool, faces: [DeviceFace?]) -> String? {
+        var parts = moved ? [place] : []
+        if let selection, entry(at: selection) != nil, faces.indices.contains(selection), let face = faces[selection] {
+            parts += ["\(selection + 1)번 키", face.spokenText]
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
     private func entry(at index: Int) -> Entry? {
         screen.entries.indices.contains(index) ? screen.entries[index] : nil
     }
@@ -374,7 +384,7 @@ private struct LockPreviewDeck: View {
         .background {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(Color(red: 0.08, green: 0.084, blue: 0.092))
-                .strokeBorder(.white.opacity(isFocused ? 0.24 : 0.1), lineWidth: 1)
+                .strokeBorder(.white.opacity(isFocused ? 0.6 : 0.1), lineWidth: isFocused ? 2 : 1)
         }
         .focusable()
         .focusEffectDisabled()
@@ -385,8 +395,25 @@ private struct LockPreviewDeck: View {
             session.press(index)
             return .handled
         }
+        // Covers arrow keys, presses, the inspector and the way back to the start.
+        .onChange(of: Spot(session)) { old, new in
+            let moved = old.page != new.page || old.path != new.path
+            if let text = session.announcement(moved: moved, faces: currentFaces) { Spoken.say(text) }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("잠금 화면, \(session.place)")
+    }
+
+    private struct Spot: Equatable {
+        let page: UUID?
+        let path: [DeviceScreen.Step]
+        let selection: Int?
+
+        init(_ session: LockPreviewSession) {
+            page = session.screen.page
+            path = session.screen.path
+            selection = session.selection
+        }
     }
 
     /// All keys are read at the same time.
@@ -497,7 +524,7 @@ private struct LockPreviewInspector: View {
             note("키를 눌러 보세요", """
             이동 키는 기기에서처럼 이동합니다. 다른 키는 잠금 중에 되는 입력을 보여 줍니다.
 
-            길게 눌러 이동하거나 이동 키의 정보를 보려면 오른쪽 클릭하세요.
+            길게 눌러 이동하거나 이동 키의 정보를 보려면 오른쪽 클릭하거나 방향키로 고르세요. Return은 짧게 누르기입니다.
             """)
         }
     }

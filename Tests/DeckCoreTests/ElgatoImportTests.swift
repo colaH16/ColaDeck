@@ -2,6 +2,11 @@ import Foundation
 import XCTest
 @testable import DeckCore
 
+private extension ElgatoImport.Row {
+    /// Everything the review says about the key.
+    var detail: String { [before, after, difference, missing].joined(separator: " ") }
+}
+
 /// Uses made-up profiles only.
 final class ElgatoImportTests: XCTestCase {
     private typealias Keys = [String: [String: Any]]
@@ -410,6 +415,39 @@ final class ElgatoImportTests: XCTestCase {
         XCTAssertEqual(slots.indices.filter { slots[$0] != nil }, Array(0..<7))
         XCTAssertEqual(slots[0]?.tile.subtitle, "미지원: 다중 동작")
         XCTAssertTrue(slots.compactMap { $0 }.allSatisfy { $0.action == nil && $0.longAction == nil })
+    }
+
+    // MARK: - Comparison
+
+    func testRowsCompareTheOriginalWithTheResult() throws {
+        let app: [String: Any] = ["bundle_path": appPath, "is_bundle": true, "long_press": "quit"]
+        var pictured = system("page.previous", title: "Back")
+        pictured["States"] = [["Title": "Back", "Image": "Images/private.png"]]
+        let value = try load(files([first, second], [
+            first: ["0,0": system("page.next"), "1,0": system("system.openapp", app),
+                    "2,0": system("system.multimedia", ["actionIdx": 5])],
+            second: ["0,0": pictured, "1,0": system("system.text", ["pastedText": "private"])],
+        ]), targets: [appPath: .app], media: [5: .volumeUp])
+        let rows = value.rows
+        XCTAssertEqual(rows.map(\.before),
+                       ["다음 페이지로 이동", "앱 열기", "미디어 · 음량 높이기", "이전 페이지로 이동", "텍스트 입력"])
+        XCTAssertTrue(rows.allSatisfy { !$0.after.isEmpty })
+        XCTAssertEqual(rows.map { $0.difference.isEmpty }, [true, true, false, true, true])
+        XCTAssertEqual(rows.map { $0.missing.isEmpty }, [true, false, true, false, false])
+        XCTAssertTrue(rows[1].after.contains(appPath), "Approval names its exact target")
+        XCTAssertFalse(rows.contains { $0.detail.contains("private") })
+    }
+
+    func testFingerprintFollowsEveryFile() throws {
+        let profile = try files([first], [first: ["0,0": system("system.hotkey", ["key": 1])]])
+        let original = try load(profile).fingerprint
+        XCTAssertEqual(try load(profile).fingerprint, original)
+        var changed = profile
+        changed[path(first)] = try panel(["0,0": system("system.hotkey", ["key": 2])])
+        XCTAssertNotEqual(try load(changed).fingerprint, original, "Even if every row looks the same")
+        changed = profile
+        changed[path(second)] = try panel([:])
+        XCTAssertNotEqual(try load(changed).fingerprint, original)
     }
 
     // MARK: - Import issues and page settings

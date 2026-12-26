@@ -582,6 +582,14 @@ public struct Board: Codable, Equatable, Sendable {
                     new?.child = folder.id
                 }
             }
+            if entry.kind == .folder {
+                // `validated()` ends the permission of a key that was shown and is not anymore. The caller's
+                // value says nothing about that: a permission given to a hidden key is kept, but one that was
+                // given while the key was shown does not follow it to a folder that hides it.
+                let isShown = new?.child.flatMap { draft.panel($0) }.map { $0.source == nil && $0.hasVisibleKey } ?? false
+                let keepsDisplay = old?.kind == .folder && old?.visible == true && old?.display == entry.display
+                new?.visible = isShown || keepsDisplay
+            }
             if entry.kind != .regular || entry.action != nil || entry.longAction != nil { new?.importIssue = nil }
         }
         draft.panels[position].slots[index] = new
@@ -802,6 +810,7 @@ public struct Board: Codable, Equatable, Sendable {
                 entry.tile = try entry.tile.validated()
                 try Self.validateActions(of: &entry, in: panel.source)
                 guard entry.display?.isValid ?? true else { throw BoardError.invalidStructure }
+                let wasVisible = entry.visible
                 if entry.kind != .regular { entry.visible = entry.kind != .folder }
                 guard entry.hasValidService else { throw BoardError.invalidStructure }
                 // The folder at the end of a multi-action counts like a direct link.
@@ -829,6 +838,8 @@ public struct Board: Codable, Equatable, Sendable {
                 }
                 // An edit inside the folder can hide its key. That must not fail, but ends the permission.
                 if entry.serviceLocked == true, !entry.visible { entry.serviceLocked = false }
+                // A value may be permitted before the folder has visible keys, so only hiding the key ends that.
+                if wasVisible, !entry.visible { entry.display?.showLocked = false }
                 entry.dropUnusedHomeStatus()
                 panel.slots[index] = entry
             }

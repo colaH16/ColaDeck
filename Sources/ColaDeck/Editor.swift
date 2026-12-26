@@ -98,6 +98,14 @@ private struct IconChoice: Identifiable {
     ]
 }
 
+/// Identifies keys that show nothing but an icon.
+enum KeyIconName {
+    /// Nil for icons that the editor does not offer.
+    static func name(of symbol: String) -> String? {
+        IconChoice.all.first { $0.symbol == symbol }?.name
+    }
+}
+
 // MARK: - Editor
 
 struct Editor: View {
@@ -106,6 +114,8 @@ struct Editor: View {
     @ObservedObject var device: DeckController
 
     @ObservedObject var session: EditorSession
+
+    @State var grid = GridLink()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,12 +137,16 @@ struct Editor: View {
         }
         .background(Palette.window)
         .preferredColorScheme(.dark)
-        .sheet(item: sheet) { sheet in
+        .sheet(item: sheet, onDismiss: { grid.returnToGrid() }) { sheet in
             Group {
                 switch sheet {
                 case .review(let purpose): UnsavedReviewSheet(model: model, session: session, purpose: purpose)
                 case .history: HistoryWarningSheet(model: model)
-                case .timing: TimingComparisonSheet(model: model) { model.confirmTimingChange() }
+                case .timing:
+                    TimingComparisonSheet(model: model) {
+                        model.confirmTimingChange()
+                        GridVoice.say(model.status.text)
+                    }
                 }
             }
             .interactiveDismissDisabled()
@@ -158,10 +172,11 @@ struct Editor: View {
         EditBar(model: model, session: session)
         Divider()
         HStack(spacing: 0) {
-            DeckPreview(sources: sources, model: model)
+            DeckPreview(sources: sources, model: model, link: $grid)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            InspectorView(home: device.home, sources: sources, model: model, modeSwitch: $session.modeSwitch)
+            InspectorView(home: device.home, sources: sources, model: model, modeSwitch: $session.modeSwitch,
+                          link: $grid)
                 .frame(width: 288)
                 .frame(maxHeight: .infinity)
         }
@@ -189,8 +204,11 @@ struct TimingComparisonSheet: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(Palette.well))
             HStack {
                 Spacer()
-                Button("취소", role: .cancel) { model.cancelTimingChange() }
-                    .keyboardShortcut(.cancelAction)
+                Button("취소", role: .cancel) {
+                    model.cancelTimingChange()
+                    GridVoice.say(model.status.text)
+                }
+                .keyboardShortcut(.cancelAction)
                 Button("시간을 바꾸고 저장", action: onConfirm)
                     .buttonStyle(.borderedProminent)
             }
@@ -365,8 +383,12 @@ private struct DeckPreview: View {
     /// Observed only by the keys that show something live.
     let sources: PreviewSources
     @ObservedObject var model: EditorModel
+    @Binding var link: GridLink
     @State private var dropTarget: Int?
+    /// Aimed with the keyboard. May be outdated; see `activeMove`.
+    @State private var move: GridMove?
     @FocusState private var isGridFocused: Bool
+    @AccessibilityFocusState private var voiceFocus: Int?
 
     var body: some View {
         VStack(spacing: 12) {
@@ -377,13 +399,23 @@ private struct DeckPreview: View {
             Text(hint)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .multilineTextAlignment(.center)
+                .lineLimit(2, reservesSpace: true)
                 .minimumScaleFactor(0.8)
         }
         .padding(22)
+        .onChange(of: isGridFocused) { if !isGridFocused { move = nil } }
+        .onChange(of: link.returns) {
+            isGridFocused = true
+            voiceFocus = model.selection
+        }
     }
 
+    private var activeMove: GridMove? { move.flatMap { $0.isCurrent(in: model) ? $0 : nil } }
+
     private var hint: String {
+        if let activeMove { return model.moveText(activeMove) }
+        if let dropTarget, !model.readOnly { return model.dropText(at: dropTarget) }
         if model.isBlackout {
             return "잠금 시작 페이지가 없어 잠금 중 모든 키가 꺼집니다."
         }
@@ -391,32 +423,105 @@ private struct DeckPreview: View {
             return "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요. 길게 누르기는 오른쪽 클릭으로 엽니다."
         }
         let fixed = model.slots.contains { $0?.kind == .back } ? " 뒤로 키는 움직이지 않습니다." : ""
-        return "키를 끌거나 ⌥방향키로 옮기고, 다른 키에 놓아 자리를 바꾸세요.\(fixed)"
+        return "키를 끌거나 ⌥방향키로 위치를 고른 뒤 Return으로 이동·교환하세요.\(fixed)\n"
+            + "방향키 선택 · Return 편집 · Esc 격자로 · Delete 비우기 · ⌘↓ 열기 · ⌘↑ 돌아가기"
     }
 
-    /// Moves the selected key with ⌥ and an arrow key. Plain arrows only move the selection.
-    private func moveKey(_ press: KeyPress) -> KeyPress.Result {
-        let modifiers = press.modifiers.intersection([.command, .option, .control, .shift])
-        guard modifiers == .option, !model.readOnly else { return .ignored }
-        let direction: MoveCommandDirection
-        switch press.key {
-        case .leftArrow: direction = .left
-        case .rightArrow: direction = .right
-        case .upArrow: direction = .up
-        case .downArrow: direction = .down
-        default: return .ignored
+    // MARK: Keyboard
+
+    private func handle(_ press: KeyPress) -> KeyPress.Result {
+        guard let command = GridCommand(press.key, modifiers: press.modifiers,
+                                        isRepeat: press.phase.contains(.repeat)) else { return .ignored }
+        switch command {
+        case .held: break
+        case .select(let direction):
+            if activeMove == nil { select(direction) } else { aim(direction) }
+        case .move(let direction): aim(direction)
+        case .activate: activate()
+        case .cancel:
+            guard activeMove != nil else { return .ignored }
+            cancelMove()
+        case .clear:
+            guard activeMove == nil else { break }
+            if let block = model.clearBlock { GridVoice.refuse(block) } else { link.request = .clear }
+        case .save: link.request = .save
+        case .open: openLink()
+        case .back:
+            guard model.canGoBack else {
+                GridVoice.refuse("돌아갈 곳이 없습니다. 페이지 메뉴에서 이동하세요.")
+                break
+            }
+            model.goBack()
+            announcePlace()
         }
-        model.moveKeyAndAnnounce(from: model.selection,
-                                 to: DeckSpec.neighbor(of: model.selection, toward: direction))
         return .handled
     }
 
+    private func select(_ direction: MoveCommandDirection) {
+        let old = model.selection
+        model.moveSelection(direction)
+        if model.selection != old { GridVoice.say(model.selectionText, isResult: false) }
+    }
+
+    /// Starts a move or changes its target. Only `activate` moves the key.
+    private func aim(_ direction: MoveCommandDirection) {
+        guard var next = activeMove else {
+            let target = DeckSpec.neighbor(of: model.selection, toward: direction)
+            guard let started = GridMove(model, toward: direction) else {
+                if let block = model.moveBlock(from: model.selection, to: target) { GridVoice.refuse(block) }
+                return
+            }
+            move = started
+            GridVoice.say(model.moveText(started), isResult: false)
+            return
+        }
+        guard next.step(direction) else { return }
+        move = next
+        GridVoice.say(model.moveText(next), isResult: false)
+    }
+
+    private func cancelMove() {
+        move = nil
+        GridVoice.say("옮기기를 취소했습니다.")
+    }
+
+    private func activate() {
+        if let current = activeMove {
+            guard current.target != current.source else { return cancelMove() }
+            if let block = model.moveBlock(from: current.source, to: current.target) { return GridVoice.refuse(block) }
+            move = nil
+            if model.moveKeyAndAnnounce(from: current.source, to: current.target) { voiceFocus = model.selection }
+        } else if model.preview {
+            openLink()
+        } else if let block = model.editBlock {
+            GridVoice.refuse(block)
+        } else {
+            link.request = .edit
+        }
+    }
+
+    /// Only shows the page or folder in the editor. Actions never run from here.
+    private func openLink() {
+        guard model.linkOpens(model.selection, longPress: false) else {
+            return GridVoice.refuse("이 키로 여는 페이지나 폴더가 없습니다.")
+        }
+        model.follow(model.selection)
+        announcePlace()
+    }
+
+    private func announcePlace() {
+        GridVoice.say("\(model.pageMenuTitle). \(model.selectionText)")
+    }
+
+    // MARK: Slots
+
     private func panel(_ metrics: DeckMetrics) -> some View {
-        VStack(spacing: metrics.gap) {
+        let lockedSlots = model.layout.slots(model.page, locked: true)
+        return VStack(spacing: metrics.gap) {
             ForEach(0..<DeckSpec.rows, id: \.self) { row in
                 HStack(spacing: metrics.gap) {
                     ForEach(0..<DeckSpec.columns, id: \.self) { column in
-                        slot(row * DeckSpec.columns + column, size: metrics.key)
+                        slot(row * DeckSpec.columns + column, size: metrics.key, lockedSlots: lockedSlots)
                     }
                 }
             }
@@ -426,17 +531,22 @@ private struct DeckPreview: View {
         .focusable()
         .focusEffectDisabled()
         .focused($isGridFocused)
-        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: .down) { moveKey($0) }
-        .onMoveCommand { direction in
-            model.moveSelection(direction)
-        }
+        .onKeyPress(phases: [.down, .repeat]) { handle($0) }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("키 배치 미리보기")
+        .accessibilityLabel("키 배치, \(model.pageMenuTitle)")
     }
 
-    private func slot(_ index: Int, size: CGFloat) -> some View {
+    private func drop(at index: Int) -> SlotDrop? {
+        let isAimed = activeMove.map { $0.target == index && $0.source != index } ?? false
+        guard isAimed || (dropTarget == index && !model.readOnly) else { return nil }
+        guard let result = model.keyDrop(at: index) else { return .blocked }
+        return .allowed(result)
+    }
+
+    private func slot(_ index: Int, size: CGFloat, lockedSlots: [Entry?]) -> some View {
         let entry = model.slots[index]
-        let drop = dropTarget == index && !model.readOnly ? model.acceptsKey(at: index) : nil
+        let slotDrop = drop(at: index)
+        let status = GridSlotStatus(model, at: index, lockedSlots: lockedSlots)
         return LiveKey(sources: sources, entry: entry, locked: model.preview) { key in
             SlotView(
                 index: index,
@@ -444,18 +554,27 @@ private struct DeckPreview: View {
                 size: size,
                 isSelected: model.selection == index && !model.preview,
                 blank: model.preview && entry == nil,
-                acceptsDrop: drop,
-                hasDraft: model.hasDraft(at: index),
+                drop: slotDrop,
+                status: status,
                 canDrag: model.canMoveKey(at: index),
                 payload: model.dragPayload(for: index),
                 onSelect: {
                     isGridFocused = true
+                    move = nil
                     model.select(index)
                     if model.preview { model.follow(index) }
                 }
             )
         }
-        .accessibilityActions { KeyMoveActions(model: model, source: index) }
+        .accessibilityActions {
+            GridSlotActions(model: model, index: index) { request in
+                model.select(index)
+                link.request = request
+            }
+            SlotLinks(model: model, index: index)
+            KeyMoveActions(model: model, source: index) { voiceFocus = model.selection }
+        }
+        .accessibilityFocused($voiceFocus, equals: index)
         .contextMenu {
             SlotLinks(model: model, index: index)
             if model.canMoveKey(at: index) {
@@ -677,9 +796,9 @@ private struct SlotView: View {
     let size: CGFloat
     let isSelected: Bool
     let blank: Bool
-    /// Whether the key dragged over this slot may be dropped. Nil without one.
-    let acceptsDrop: Bool?
-    let hasDraft: Bool
+    /// What dropping the key that is dragged or aimed here would do. Nil without one.
+    let drop: SlotDrop?
+    let status: GridSlotStatus
     let canDrag: Bool
     let payload: String
     let onSelect: () -> Void
@@ -688,14 +807,28 @@ private struct SlotView: View {
         draggableFace
             .overlay(ring)
             .overlay(alignment: .topTrailing) { draftDot }
+            .overlay { dropBadge }
             .contentShape(Rectangle())
             .onTapGesture(perform: onSelect)
             .help(helpText)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(index + 1)번 키")
-            .accessibilityValue(accessibilityText)
+            .accessibilityValue(status.text(for: key))
+            .accessibilityHint(status.hint)
             .accessibilityAddTraits(traits)
             .accessibilityAction { onSelect() }
+    }
+
+    @ViewBuilder
+    private var dropBadge: some View {
+        if let drop {
+            Image(systemName: drop.symbol)
+                .font(.system(size: size * 0.2, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(size * 0.1)
+                .background(Circle().fill(.black.opacity(0.8)))
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder
@@ -724,13 +857,13 @@ private struct SlotView: View {
     }
 
     private var ringColor: Color {
-        if let acceptsDrop { return acceptsDrop ? Color.green : Color.red }
+        if let drop { return drop == .blocked ? Color.red : Color.green }
         return isSelected ? Color.white.opacity(0.9) : Color.clear
     }
 
     @ViewBuilder
     private var draftDot: some View {
-        if hasDraft {
+        if status.hasDraft {
             Circle()
                 .fill(Color.orange)
                 .frame(width: 7, height: 7)
@@ -744,12 +877,7 @@ private struct SlotView: View {
     }
 
     private var helpText: String {
-        key?.helpText ?? "빈 칸"
-    }
-
-    private var accessibilityText: String {
-        let base = key?.accessibilityText ?? helpText
-        return hasDraft ? "\(base), 저장 안 된 변경 있음" : base
+        key?.helpText ?? (blank ? "꺼짐" : "빈 칸")
     }
 }
 
@@ -947,7 +1075,11 @@ private struct CaptionField: View {
     let scope: ModeScope
     let trimmed: String
     let isOneOfTwo: Bool
+    /// Takes the focus whenever this changes.
+    var focusRequest = 0
     let onSubmit: () -> Void
+    /// The key was replaced while its text was edited.
+    let onLeave: () -> Void
     @FocusState private var isFocused: Bool
     /// Lasts until the field loses the focus.
     @State private var typingSession = UUID()
@@ -977,7 +1109,13 @@ private struct CaptionField: View {
                     if !focused { typingSession = UUID() }
                 }
                 // The field's own undo must not bring back text from before an undo here, or of another key.
-                .onChange(of: scope) { isFocused = false }
+                .onChange(of: scope) {
+                    guard isFocused else { return }
+                    isFocused = false
+                    onLeave()
+                }
+                // The tab of this field may have been enabled just now.
+                .onChange(of: focusRequest) { Task { @MainActor in isFocused = true } }
                 .onSubmit(onSubmit)
                 .accessibilityLabel(accessibilityLabel)
             if check.isTooLong {
@@ -999,7 +1137,9 @@ private struct InspectorView: View {
     let sources: PreviewSources
     @ObservedObject var model: EditorModel
     @Binding var modeSwitch: InputModeSwitch
+    @Binding var link: GridLink
     @State private var tab = InspectorTab.display
+    @State private var nameFocus = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1013,9 +1153,20 @@ private struct InspectorView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
-            InspectorActions(model: model, modeSwitch: $modeSwitch)
+            InspectorActions(model: model, modeSwitch: $modeSwitch, link: $link)
         }
         .background(Palette.sidebar)
+        // Input methods and recorders take Esc first.
+        .onExitCommand { link.returnToGrid() }
+        .onChange(of: link.request) {
+            guard link.request == .edit else { return }
+            link.request = nil
+            // Another key may have been selected with the request, which settles the tab first.
+            Task { @MainActor in
+                tab = .display
+                nameFocus += 1
+            }
+        }
         .onChange(of: inputState, initial: true) { old, new in
             var next = modeSwitch, nextTab = tab
             model.followInput(from: old, to: new, with: &next, showing: &nextTab)
@@ -1104,17 +1255,18 @@ private struct InspectorView: View {
             CaptionField(label: "이름 (선택)", subject: "이름은", prompt: "비우면 이름 없이 표시",
                          accessibilityLabel: "키 이름, 선택 사항",
                          model: model, caption: \.title, scope: modeScope, trimmed: model.draft.trimmedTitle,
-                         isOneOfTwo: !model.draft.trimmedSubtitle.isEmpty, onSubmit: submitCaption)
+                         isOneOfTwo: !model.draft.trimmedSubtitle.isEmpty, focusRequest: nameFocus,
+                         onSubmit: submitCaption, onLeave: { link.returnToGrid() })
             CaptionField(label: "둘째 줄 (선택)", subject: "둘째 줄은", prompt: "비우면 한 줄만 표시",
                          accessibilityLabel: "키 이름 둘째 줄, 선택 사항",
                          model: model, caption: \.subtitle, scope: modeScope, trimmed: model.draft.trimmedSubtitle,
-                         isOneOfTwo: !model.draft.trimmedTitle.isEmpty, onSubmit: submitCaption)
+                         isOneOfTwo: !model.draft.trimmedTitle.isEmpty,
+                         onSubmit: submitCaption, onLeave: { link.returnToGrid() })
         }
     }
 
-    private func submitCaption() {
-        if !modeSwitch.isUnfinished(for: model.draft) { model.saveDraft() }
-    }
+    /// Reports like the save button, which also tells why nothing was saved.
+    private func submitCaption() { link.request = .save }
 
     private var iconSection: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1713,7 +1865,7 @@ private struct InspectorSummary: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .disabled(!model.canMoveKey(at: model.selection))
-                .help("이 키를 다른 칸으로 옮기거나 자리를 바꿉니다. (⌥방향키)")
+                .help("이 키를 다른 칸으로 옮기거나 자리를 바꿉니다. (격자에서 ⌥방향키, Return으로 확정)")
                 .accessibilityLabel("키 옮기기")
             }
         }
@@ -1817,61 +1969,107 @@ private struct AccentRow: View {
 private struct InspectorActions: View {
     @ObservedObject var model: EditorModel
     @Binding var modeSwitch: InputModeSwitch
+    @Binding var link: GridLink
     @State private var confirmingClear = false
+    /// The grid asked, so it gets the focus back even if nothing is cleared.
+    @State private var clearsFromGrid = false
+    @FocusState private var focusedButton: GridLink.Request?
+
+    private static let targetText = "‘입력’ 탭 · 고르던 동작의 대상을 정하거나 ‘고르던 동작 취소’를 눌러야 저장할 수 있습니다."
 
     private var awaitsAction: Bool { modeSwitch.isPending(for: model.draft) }
     private var isUnfinished: Bool { modeSwitch.isUnfinished(for: model.draft) }
+    /// Saving the other changes would silently drop the selection.
+    private var needsTarget: Bool { isUnfinished && !awaitsAction && model.isDirty }
+    private var block: SaveBlock? { model.saveBlock(awaitsAction: awaitsAction, awaitsTarget: isUnfinished) }
 
     var body: some View {
-        let block = model.saveBlock(awaitsAction: awaitsAction, awaitsTarget: isUnfinished)
-        // Saving the other changes would silently drop the selection.
-        let needsTarget = isUnfinished && !awaitsAction && model.isDirty
-        let targetText = "‘입력’ 탭 · 고르던 동작의 대상을 정하거나 ‘고르던 동작 취소’를 눌러야 저장할 수 있습니다."
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             Group {
                 if needsTarget {
-                    ActionNote(text: targetText, color: .orange).frame(maxWidth: .infinity, alignment: .leading)
+                    ActionNote(text: Self.targetText, color: .orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else if let block {
                     SaveBlockNote(block: block)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
-            buttons(needsTarget ? targetText : block?.text)
+            buttons(needsTarget ? Self.targetText : block?.text)
         }
+        .onChange(of: link.request) {
+            guard let request = link.request, request != .edit else { return }
+            link.request = nil
+            // Another key may have been selected with the request, which settles the mode switch first.
+            Task { @MainActor in
+                clearsFromGrid = request == .clear && model.canClear
+                perform(request)
+            }
+        }
+        .onChange(of: confirmingClear) {
+            guard !confirmingClear, clearsFromGrid else { return }
+            clearsFromGrid = false
+            link.returnToGrid()
+        }
+    }
+
+    /// Does the same for the buttons, the grid and VoiceOver, and says once what came of it.
+    private func perform(_ request: GridLink.Request) {
+        // The button is about to be disabled, which would leave the focus nowhere.
+        let hadFocus = focusedButton != nil
+        switch request {
+        case .edit:
+            return
+        case .clear:
+            if let reason = model.clearBlock { GridVoice.refuse(reason) } else { confirmingClear = true }
+            return
+        case .save:
+            guard model.canSave, !isUnfinished else {
+                if needsTarget { return GridVoice.refuse(Self.targetText) }
+                let reason = block ?? .unchanged
+                // Return in an unchanged text field is no mistake.
+                return reason.isNeutral ? GridVoice.say(reason.text) : GridVoice.refuse(reason.text)
+            }
+            if let result = model.saveReport() { GridVoice.say(result) }
+        case .revert:
+            guard model.isDirty || isUnfinished else { return GridVoice.refuse("되돌릴 변경이 없습니다.") }
+            modeSwitch.reset()
+            model.setIncomplete(false)
+            let result = model.revertReport()
+            modeSwitch = model.openingSwitch
+            GridVoice.say(result)
+        }
+        if hadFocus { link.returnToGrid() }
     }
 
     private func buttons(_ reason: String?) -> some View {
         HStack(spacing: 8) {
-            Button("비우기", role: .destructive) {
-                confirmingClear = true
-            }
-            .confirmationDialog("선택한 키와 저장하지 않은 편집 내용을 지울까요?",
+            Button("비우기", role: .destructive) { perform(.clear) }
+            .focused($focusedButton, equals: .clear)
+            .confirmationDialog("\(model.selection + 1)번 키와 저장하지 않은 편집 내용을 지울까요?",
                                 isPresented: $confirmingClear, titleVisibility: .visible) {
                 Button("키 비우기", role: .destructive) {
                     modeSwitch.reset()
                     model.setIncomplete(false)
-                    model.clearSelection()
+                    GridVoice.say(model.clearReport())
+                    link.returnToGrid()
                 }
                 Button("취소", role: .cancel) {}
             }
             .disabled(!model.canClear)
-            .help("이 키를 배치에서 지웁니다.")
+            .help("이 키를 배치에서 지웁니다. (격자에서 Delete)")
+            .accessibilityHint(model.clearBlock ?? "")
 
-            Button("되돌리기") {
-                modeSwitch.reset()
-                model.setIncomplete(false)
-                model.revertDraft()
-                modeSwitch = model.openingSwitch
-            }
+            Button("되돌리기") { perform(.revert) }
+            .focused($focusedButton, equals: .revert)
+            .keyboardShortcut("r", modifiers: [.command, .option])
             .disabled(!model.isDirty && !isUnfinished)
-            .help("저장하지 않은 변경을 취소합니다.")
+            .help("저장하지 않은 변경을 취소합니다. (⌥⌘R)")
 
             Spacer(minLength: 0)
 
-            Button(model.isSelectionOccupied ? "저장" : "추가") {
-                model.saveDraft()
-            }
+            Button(model.isSelectionOccupied ? "저장" : "추가") { perform(.save) }
+            .focused($focusedButton, equals: .save)
             .buttonStyle(.borderedProminent)
             .keyboardShortcut("s", modifiers: .command)
             .disabled(!model.canSave || isUnfinished)

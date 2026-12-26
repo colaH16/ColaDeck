@@ -35,25 +35,31 @@ extension ElgatoImport {
         let plan: Plan
         /// The second caption of a key that does nothing. At most 16 characters.
         let caption: String
-        let detail: String
+        /// What the key does here, how that differs from the original, and what is left behind.
+        let after: String
+        let difference: String
+        let missing: String
         /// Names a key without a title.
         let label: String?
         let symbol: String
 
-        private static func ready(_ plan: Plan, _ detail: String, label: String, symbol: String) -> Mapping {
-            Mapping(status: .ready, plan: plan, caption: "", detail: detail, label: label, symbol: symbol)
+        private static func ready(_ plan: Plan, _ after: String, label: String, symbol: String) -> Mapping {
+            Mapping(status: .ready, plan: plan, caption: "", after: after, difference: "", missing: "",
+                    label: label, symbol: symbol)
         }
 
         private static func review(
-            _ action: KeyAction, suppressesLong: Bool = false, caption: String, _ detail: String,
-            label: String, symbol: String
+            _ action: KeyAction, suppressesLong: Bool = false, caption: String, _ after: String,
+            difference: String = "", missing: String = "", label: String, symbol: String
         ) -> Mapping {
             Mapping(status: .review, plan: .action(action, suppressesLong: suppressesLong),
-                    caption: "미승인: " + caption, detail: detail, label: label, symbol: symbol)
+                    caption: "미승인: " + caption, after: after, difference: difference, missing: missing,
+                    label: label, symbol: symbol)
         }
 
-        private static func unsupported(_ caption: String, _ detail: String) -> Mapping {
-            Mapping(status: .unsupported, plan: .nothing, caption: "미지원: " + caption, detail: detail,
+        private static func unsupported(_ caption: String, _ reason: String) -> Mapping {
+            Mapping(status: .unsupported, plan: .nothing, caption: "미지원: " + caption,
+                    after: "동작 없이 자리와 제목만 남습니다.", difference: "", missing: reason,
                     label: nil, symbol: "nosign")
         }
     }
@@ -103,18 +109,54 @@ extension ElgatoImport.Mapping {
         case "com.elgato.obsstudio.replaybuffer":
             self = Self.replay(
                 savesOnly: false,
-                "원본은 리플레이 버퍼를 켜고 끕니다. ColaDeck에서는 짧게 누르면 버퍼를 시작하고, 이미 켜져 있으면 저장합니다. "
-                    + "길게 누르면 저장 없이 종료하며, 누르기 시간은 ColaDeck 설정을 따릅니다."
+                "짧게 누르면 버퍼를 시작하고, 이미 켜져 있으면 저장합니다. 길게 누르면 저장 없이 종료합니다.",
+                difference: "원본은 짧게 눌러 끄지만, 여기서는 저장합니다. 누르기 시간은 ColaDeck 설정을 따릅니다."
             )
         case "com.elgato.obsstudio.replaybuffer.save":
             self = Self.replay(
                 savesOnly: true,
-                "원본은 리플레이 저장만 합니다. ColaDeck에서는 버퍼가 꺼져 있으면 저장 대신 버퍼를 시작합니다. "
-                    + "길게 눌러 종료하는 기능은 끈 채로 가져옵니다."
+                "리플레이를 저장합니다. 버퍼가 꺼져 있으면 저장 대신 버퍼를 시작합니다.",
+                difference: "원본은 저장만 합니다. 길게 눌러 종료하는 기능은 끈 채로 가져옵니다."
             )
         default:
             self = Self.unknown(key)
         }
+    }
+
+    // MARK: - Original
+
+    /// Says what the key was for. Uses only its type, a confirmed media number and the name of a plugin action,
+    /// so no path, address, text or account from the profile can appear.
+    static func original(_ key: ElgatoImport.Source.RawKey, environment: ElgatoImport.Environment) -> String {
+        let id = key.action
+        switch id {
+        case ElgatoImport.Source.openFolder: return "폴더 열기"
+        case ElgatoImport.Source.back: return "상위 폴더로 돌아가기"
+        case "com.elgato.streamdeck.page.next": return "다음 페이지로 이동"
+        case "com.elgato.streamdeck.page.previous": return "이전 페이지로 이동"
+        case "com.elgato.streamdeck.system.openapp": return "앱 열기"
+        case "com.elgato.streamdeck.system.open": return "파일, 폴더, 앱 또는 주소 열기"
+        case "com.elgato.streamdeck.system.website": return "웹사이트 열기"
+        case "com.elgato.streamdeck.system.multimedia":
+            return mediaAction(key.settings, environment).map { "미디어 · \(face(of: $0).label)" } ?? "미디어 키"
+        case "com.elgato.streamdeck.system.text": return "텍스트 입력"
+        case "com.elgato.discord.mute": return "Discord · 음소거"
+        case "com.elgato.discord.deafen": return "Discord · 듣기 차단"
+        case "com.elgato.discord.pushto.talk": return "Discord · 눌러서 말하기"
+        case "com.elgato.discord.pushto.mute": return "Discord · 눌러서 음소거"
+        case "com.elgato.obsstudio.replaybuffer": return "OBS · 리플레이 버퍼 켜고 끄기"
+        case "com.elgato.obsstudio.replaybuffer.save": return "OBS · 리플레이 저장"
+        default: break
+        }
+        if id.hasPrefix("com.elgato.streamdeck.multiactions") { return "다중 동작" }
+        if id.hasPrefix("com.elgato.streamdeck.system.hotkey") { return "단축키" }
+        if id.hasPrefix("com.elgato.streamdeck.page.") || id.hasPrefix("com.elgato.streamdeck.profile.") {
+            return "페이지·프로필 이동"
+        }
+        if id.hasPrefix("com.elgato.discord.") { return "Discord 동작" }
+        if id.hasPrefix("com.elgato.obsstudio.") { return "OBS 동작" }
+        let name = ElgatoImport.Text.clean(key.name, limit: 40)
+        return name.isEmpty ? "플러그인 동작" : "플러그인 동작 · \(name)"
     }
 
     // MARK: - Navigation
@@ -141,7 +183,8 @@ extension ElgatoImport.Mapping {
         case .folder:
             warning = "폴더를 나가 \(label) 페이지로 이동하며, 기존 보드의 페이지일 수 있습니다."
         }
-        return .review(action, caption: "페이지 이동", warning, label: label, symbol: symbol)
+        return .review(action, caption: "페이지 이동", "보드의 \(label) 페이지로 이동합니다.", difference: warning,
+                       label: label, symbol: symbol)
     }
 
     // MARK: - Targets on this Mac
@@ -168,7 +211,7 @@ extension ElgatoImport.Mapping {
         case .app? where LocalAction.app(target).isValid:
             return launch(target, note: "")
         case .file? where LocalAction.file(target).isValid:
-            return .review(.local(.file(target)), caption: "파일 열기", "승인하면 기본 앱으로 파일을 엽니다: \(target)",
+            return .review(.local(.file(target)), caption: "파일 열기", "기본 앱으로 파일 열기 · \(target)",
                            label: name, symbol: "doc.fill")
         case .folder?:
             return .review(.local(.folder(target)), caption: "폴더 열기", "Finder 폴더 열기 · \(target)",
@@ -199,46 +242,52 @@ extension ElgatoImport.Mapping {
               !address.unicodeScalars.contains(where: { "?#%@\\".unicodeScalars.contains($0) }), address.count <= 200 else {
             return .unsupported("주소 재지정", "경로나 추가 값이 있거나 긴 주소입니다. 비밀 값이 없는지 확인한 뒤 직접 지정하세요.")
         }
-        let detail = "승인하면 기본 브라우저에서 다음 주소를 엽니다. \(address)"
-        return .review(.local(.url(address)), caption: "웹사이트", detail,
+        return .review(.local(.url(address)), caption: "웹사이트", "기본 브라우저로 열기 · \(address)",
                        label: URL(string: address)?.host() ?? "웹사이트", symbol: "globe")
     }
 
     private static func media(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
-        guard let value = settings["actionIdx"], !isBoolean(value), let index = value as? Int,
-              let action = environment.media[index] else {
+        guard let action = mediaAction(settings, environment) else {
             return .unsupported("미디어 키", "어떤 미디어 동작인지 확실하지 않아 가져오지 않습니다. ColaDeck에서 직접 지정하세요.")
         }
-        let face: (label: String, symbol: String)
-        switch action {
-        case .playPause: face = ("재생·일시정지", "playpause.fill")
-        case .previous: face = ("이전 곡", "backward.fill")
-        case .next: face = ("다음 곡", "forward.fill")
-        case .volumeUp: face = ("음량 높이기", "speaker.wave.3.fill")
-        case .volumeDown: face = ("음량 낮추기", "speaker.wave.1.fill")
-        case .mute: face = ("음소거", "speaker.slash.fill")
-        }
+        let face = Self.face(of: action)
         if action == .volumeUp || action == .volumeDown {
-            return .review(.local(.media(action)), caption: "음량 조절",
-                           "시스템 \(face.label) · 한 번에 5%p씩 조절합니다. 원래 키와 조절 폭이 다를 수 있습니다.",
-                           label: face.label, symbol: face.symbol)
+            return .review(.local(.media(action)), caption: "음량 조절", "시스템 \(face.label) · 한 번에 5%p씩",
+                           difference: "원래 키와 조절 폭이 다를 수 있습니다.", label: face.label, symbol: face.symbol)
         }
         return .ready(.action(.local(.media(action)), suppressesLong: false), "미디어 · \(face.label)",
                       label: face.label, symbol: face.symbol)
     }
 
+    private static func mediaAction(_ settings: [String: Any],
+                                    _ environment: ElgatoImport.Environment) -> MediaAction? {
+        guard let value = settings["actionIdx"], !isBoolean(value), let index = value as? Int else { return nil }
+        return environment.media[index]
+    }
+
+    private static func face(of action: MediaAction) -> (label: String, symbol: String) {
+        switch action {
+        case .playPause: ("재생·일시정지", "playpause.fill")
+        case .previous: ("이전 곡", "backward.fill")
+        case .next: ("다음 곡", "forward.fill")
+        case .volumeUp: ("음량 높이기", "speaker.wave.3.fill")
+        case .volumeDown: ("음량 낮추기", "speaker.wave.1.fill")
+        case .mute: ("음소거", "speaker.slash.fill")
+        }
+    }
+
     private static func launch(_ path: String, note: String) -> Self {
         let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-        return .review(.local(.app(path)), caption: "앱 실행", "앱 열기 · \(path)" + note,
+        return .review(.local(.app(path)), caption: "앱 실행", "앱 열기 · \(path)", missing: note,
                        label: name, symbol: "app.fill")
     }
 
     private static func longPressNote(_ value: Any?) -> String {
         switch value as? String {
-        case "quit"?: return " 원본의 길게 눌러 종료하는 기능은 가져오지 않습니다."
+        case "quit"?: return "길게 눌러 앱을 종료하는 기능은 가져오지 않습니다."
         case ""?, "none"?: return ""
         case nil where value == nil || value is NSNull: return ""
-        default: return " 원본의 길게 누르기 설정은 가져오지 않습니다."
+        default: return "길게 누르기 설정은 가져오지 않습니다."
         }
     }
 
@@ -253,16 +302,16 @@ extension ElgatoImport.Mapping {
     // MARK: - Services
 
     private static func discord(_ action: DiscordAction, _ label: String, _ effect: String, symbol: String) -> Self {
-        .review(.discord(DiscordBinding(action)), caption: "Discord",
-                "승인하면 ColaDeck의 Discord 기능으로 바꿉니다. \(effect) "
-                    + "Discord PTB만 지원하며 꺼져 있으면 첫 누름에는 앱만 엽니다. 계정과 설정은 가져오지 않으므로 ColaDeck에서 따로 연결하세요.",
+        .review(.discord(DiscordBinding(action)), caption: "Discord", effect,
+                difference: "ColaDeck의 Discord 기능으로 바꿉니다. Discord PTB만 지원하며 꺼져 있으면 첫 누름에는 앱만 엽니다.",
+                missing: "계정과 설정은 가져오지 않습니다. ColaDeck에서 따로 연결하세요.",
                 label: label, symbol: symbol)
     }
 
-    private static func replay(savesOnly: Bool, _ difference: String) -> Self {
-        .review(.obs(.buffer), suppressesLong: savesOnly, caption: "OBS 리플레이",
-                "승인하면 ColaDeck의 OBS 기능으로 바꿉니다. \(difference) "
-                    + "OBS가 꺼져 있으면 첫 누름은 OBS를 실행합니다. ColaDeck에서 OBS를 따로 연결해야 합니다.",
+    private static func replay(savesOnly: Bool, _ effect: String, difference: String) -> Self {
+        .review(.obs(.buffer), suppressesLong: savesOnly, caption: "OBS 리플레이", effect,
+                difference: "\(difference) OBS가 꺼져 있으면 첫 누름은 OBS를 실행합니다.",
+                missing: "OBS 연결 정보는 가져오지 않습니다. ColaDeck에서 따로 연결하세요.",
                 label: savesOnly ? "리플레이 저장" : "리플레이 버퍼", symbol: "arrow.triangle.2.circlepath")
     }
 
@@ -288,8 +337,7 @@ extension ElgatoImport.Mapping {
         if id.hasPrefix("com.elgato.obsstudio.") {
             return .unsupported("OBS 동작", "이 OBS 동작은 자동으로 옮기지 않습니다.")
         }
-        let name = ElgatoImport.Text.clean(key.name, limit: 40)
-        return .unsupported("플러그인", "지원하지 않는 동작입니다" + (name.isEmpty ? "." : ": \(name)"))
+        return .unsupported("플러그인", "지원하지 않는 동작입니다.")
     }
 
     // MARK: - Settings

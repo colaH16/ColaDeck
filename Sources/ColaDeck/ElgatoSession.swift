@@ -103,20 +103,65 @@ struct ElgatoPreview: Sendable {
         let id: Int
         let location: String
         let title: String
-        let detail: String
+        /// What the key does in Stream Deck, and here once it is imported and approved.
+        let before: String
+        let after: String
+        var difference = ""
+        var missing = ""
         let status: Status
         let canApprove: Bool
+
+        var isChanged: Bool { !difference.isEmpty || !missing.isEmpty }
+    }
+
+    /// Narrows the list only. What is approved and imported never depends on it.
+    enum Filter: CaseIterable, Sendable {
+        case all, review, changed, unsupported
+
+        func includes(_ row: Row) -> Bool {
+            switch self {
+            case .all: true
+            case .review: row.status == .review
+            case .changed: row.isChanged
+            case .unsupported: row.status == .unsupported
+            }
+        }
+    }
+
+    /// What applying would add, given the approvals so far.
+    struct Totals: Equatable, Sendable {
+        let pages: Int
+        let folders: Int
+        /// Keys that will do something.
+        let linked: Int
+        /// Keys that only keep their place and title.
+        let disabled: Int
     }
 
     let rows: [Row]
     let pageCount: Int
     let folderCount: Int
+    /// Identifies the exact source, so that approvals never carry over to a changed one.
+    var fingerprint = Data()
     /// Returns the board with the new pages, given the approved rows.
     let applying: @Sendable (Board, Set<Int>) throws -> Board
 
     var approvable: Set<Int> { Set(rows.filter(\.canApprove).map(\.id)) }
 
     func count(_ status: Status) -> Int { rows.filter { $0.status == status }.count }
+
+    func rows(in filter: Filter) -> [Row] { rows.filter(filter.includes) }
+
+    func totals(approved: Set<Int>) -> Totals {
+        let linked = count(.ready) + approved.intersection(approvable).count
+        return Totals(pages: pageCount, folders: folderCount, linked: linked, disabled: rows.count - linked)
+    }
+
+    /// The rows are compared too, since they also depend on which targets exist on this Mac.
+    func isSame(as other: ElgatoPreview) -> Bool {
+        fingerprint == other.fingerprint && rows == other.rows
+            && pageCount == other.pageCount && folderCount == other.folderCount
+    }
 }
 
 extension ElgatoPreview {
@@ -128,10 +173,14 @@ extension ElgatoPreview {
             case .unsupported: .unsupported
             }
             return Row(id: row.id, location: ElgatoText.clean(row.location, limit: 120),
-                       title: ElgatoText.clean(row.title, limit: 80), detail: ElgatoText.clean(row.detail, limit: 1200),
+                       title: ElgatoText.clean(row.title, limit: 80),
+                       before: ElgatoText.clean(row.before, limit: 120), after: ElgatoText.clean(row.after, limit: 1200),
+                       difference: ElgatoText.clean(row.difference, limit: 400),
+                       missing: ElgatoText.clean(row.missing, limit: 400),
                        status: status, canApprove: row.canApprove)
         }
         self.init(rows: rows, pageCount: source.pageCount, folderCount: source.folderCount,
+                  fingerprint: source.fingerprint,
                   applying: { try source.applying(to: $0, approved: $1) })
     }
 }
@@ -201,9 +250,10 @@ enum ElgatoAppend {
 final class ElgatoSession: ObservableObject {
     struct Review {
         let name: String
+        fileprivate let url: URL
         let preview: ElgatoPreview
         /// The board the user is looking at. The import is only applied to this one.
-        fileprivate(set) var board: Board
+        fileprivate let board: Board
     }
 
     enum Phase {
@@ -218,12 +268,19 @@ final class ElgatoSession: ObservableObject {
     @Published private(set) var listFailure: String?
     /// The rows whose actions the user allowed. Always starts empty.
     @Published private(set) var approved: Set<Int> = []
+    /// Which rows are listed. Approvals of hidden rows stay, and so does what will be imported.
+    @Published var filter = ElgatoPreview.Filter.all
     @Published private(set) var notice: EditorStatus?
+    /// Set while the source is read again before saving. Approvals cannot change meanwhile.
+    @Published private(set) var isChecking = false
     @Published private(set) var isFinished = false
+
+    static let changedText = "원본 프로필이나 열 대상이 바뀌어 승인을 모두 해제했습니다. 아직 저장하지 않았으니 다시 확인하세요."
 
     /// A result counts only while its task is not cancelled. Both are checked on the main actor.
     private(set) var listing: Task<Void, Never>?
     private(set) var reading: Task<Void, Never>?
+    private(set) var checking: Task<Void, Never>?
 
     private let model: EditorModel
     private let reader: ElgatoReader
@@ -250,11 +307,14 @@ final class ElgatoSession: ObservableObject {
         if model.isProtected { return "지금은 배치를 저장할 수 없습니다." }
         if model.preview { return "잠금 미리보기에서는 가져올 수 없습니다. ‘배치 편집’으로 돌아가세요." }
         if model.hasUnsavedInput { return "저장하지 않은 키가 있습니다. 이 창을 닫고 먼저 저장하거나 되돌리세요." }
+        if model.hasIncompleteInput { return "고르던 동작이 있습니다. 이 창을 닫고 먼저 정하거나 되돌리세요." }
+        if model.historyWarning != nil { return "답하지 않은 확인이 있습니다. 이 창을 닫고 먼저 답하세요." }
         if review?.preview.pageCount == 0 { return "가져올 페이지가 없습니다." }
         return nil
     }
 
-    var canApply: Bool { review != nil && !isStale && blocker == nil && !isFinished && !isClosed }
+    var canApply: Bool { canSave && !isChecking }
+    private var canSave: Bool { review != nil && !isStale && blocker == nil && !isFinished && !isClosed }
 
     // MARK: Choosing
 
@@ -280,10 +340,14 @@ final class ElgatoSession: ObservableObject {
 
     /// Reads a profile for review. A read that is still running is dropped.
     func open(_ url: URL, name: String) {
+        filter = .all
+        read(url, name: name, replacing: nil)
+    }
+
+    /// Always ends in a review without approvals, or back at the list.
+    private func read(_ url: URL, name: String, replacing old: ElgatoPreview?) {
         guard !isClosed, !isFinished else { return }
-        reading?.cancel()
-        approved = []
-        notice = nil
+        cancelReview()
         phase = .reading(name)
         let preview = reader.preview
         reading = Task { [weak self] in
@@ -291,7 +355,7 @@ final class ElgatoSession: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             switch result {
             case .success(let preview):
-                phase = .review(Review(name: name, preview: preview, board: model.layout))
+                show(preview, of: url, name: name, isChanged: old.map { !preview.isSame(as: $0) } ?? false)
             case .failure(let error):
                 phase = .choosing
                 notice = EditorStatus(kind: .failure, text: ElgatoText.message(for: error))
@@ -299,11 +363,28 @@ final class ElgatoSession: ObservableObject {
         }
     }
 
-    func chooseAnother() {
-        guard !isFinished else { return }
+    private func show(_ preview: ElgatoPreview, of url: URL, name: String, isChanged: Bool) {
+        approved = []
+        if isChanged {
+            // A filter could hide what is new.
+            filter = .all
+            notice = EditorStatus(kind: .warning, text: Self.changedText)
+        }
+        phase = .review(Review(name: name, url: url, preview: preview, board: model.layout))
+    }
+
+    /// Stops reading and saving, and forgets the approvals.
+    private func cancelReview() {
         reading?.cancel()
+        checking?.cancel()
+        isChecking = false
         approved = []
         notice = nil
+    }
+
+    func chooseAnother() {
+        guard !isFinished else { return }
+        cancelReview()
         phase = .choosing
     }
 
@@ -312,30 +393,49 @@ final class ElgatoSession: ObservableObject {
         isClosed = true
         listing?.cancel()
         reading?.cancel()
+        checking?.cancel()
     }
 
     // MARK: Reviewing
 
     func setApproved(_ isOn: Bool, row id: Int) {
-        guard let review, !isFinished, review.preview.approvable.contains(id) else { return }
+        guard let review, !isFinished, !isChecking, review.preview.approvable.contains(id) else { return }
         notice = nil
         if isOn { approved.insert(id) } else { approved.remove(id) }
     }
 
-    /// Continues with the current board. Approvals have to be given again.
+    /// Continues with the current board and source. Approvals have to be given again.
     func reviewAgain() {
-        guard var review, !isFinished else { return }
-        review.board = model.layout
-        approved = []
-        notice = nil
-        phase = .review(review)
+        guard let review else { return }
+        read(review.url, name: review.name, replacing: review.preview)
     }
 
+    /// Reads the source again, and saves only if it is still exactly what was reviewed.
     func apply() {
         guard canApply, let review else { return }
         let allowed = approved.intersection(review.preview.approvable)
-        let isApplied = model.applyElgatoImport(expected: review.board) { try review.preview.applying($0, allowed) }
-        if isApplied {
+        let url = review.url, preview = reader.preview
+        notice = nil
+        isChecking = true
+        checking = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { Result { try preview(url) } }.value
+            guard !Task.isCancelled, let self else { return }
+            isChecking = false
+            switch result {
+            case .success(let current) where current.isSame(as: review.preview):
+                save(current, for: review, approved: allowed)
+            case .success(let current):
+                show(current, of: url, name: review.name, isChanged: true)
+            case .failure(let error):
+                notice = EditorStatus(kind: .failure, text: ElgatoText.message(for: error))
+            }
+        }
+    }
+
+    private func save(_ preview: ElgatoPreview, for review: Review, approved allowed: Set<Int>) {
+        // The board or its input may have changed while the source was read. The view says which.
+        guard canSave else { return }
+        if model.applyElgatoImport(expected: review.board, change: { try preview.applying($0, allowed) }) {
             isFinished = true
         } else {
             notice = model.status
