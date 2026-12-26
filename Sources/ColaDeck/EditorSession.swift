@@ -172,7 +172,13 @@ final class EditorSession: ObservableObject {
         switch command {
         case .undo:
             guard undoTarget(in: model) != nil else { return false }
-            if isUnfinished(in: model) { cancelSelection(in: model) } else { model.undo() }
+            if isUnfinished(in: model) {
+                cancelSelection(in: model)
+                // Undo also works from the display tab, where no input picker can restore this mode.
+                modeSwitch = model.openingSwitch
+            } else {
+                model.undo()
+            }
         case .redo:
             guard redoTarget(in: model) != nil else { return false }
             model.redo()

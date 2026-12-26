@@ -44,15 +44,16 @@ extension TileDraft {
         return kind != .regular || visible
     }
 
-    /// Whether a new tap action may replace the title and icon suggested for the previous one.
-    /// A state that stays on the key also keeps its title and icon.
-    func followsTap(_ action: KeyAction) -> Bool {
+    /// Whether the state on the key leaves the title and icon to a new action. A state that stays on the
+    /// key also keeps its title and icon.
+    func followsState(of action: KeyAction) -> Bool {
         guard let service = effectiveService, serviceBasis.origin != .defaulted else { return true }
         return service == ServiceDisplay.suggested(for: action)
     }
 
     /// Completes an edit of `old`: input edits keep what the key shows, except that the first Discord
-    /// or OBS action also brings its state. Permission to show a state while locked ends with the state.
+    /// or OBS action of a new key also brings its state. Permission to show a state while locked ends
+    /// with the state.
     mutating func settleService(replacing old: TileDraft) {
         if display != nil {
             serviceDisplay = nil
@@ -88,7 +89,7 @@ extension TileDraft {
             if serviceDisplay == nil { serviceBasis.origin = nil }
         case .kept?:
             // Kept static only because of the long press; nobody chose that for a tap with a state.
-            if serviceDisplay == .fixed, let tapService {
+            if !faceBasis.isSaved, serviceDisplay == .fixed, let tapService {
                 serviceBasis.staysStatic = true
                 return showByDefault(tapService)
             }
@@ -98,6 +99,13 @@ extension TileDraft {
             serviceBasis.origin = nil
         case nil:
             guard serviceDisplay == nil else { return }
+            if faceBasis.isSaved {
+                // A saved key goes on showing what it did, also if that was only its static icon.
+                guard inputService != old.inputService else { return }
+                serviceDisplay = old.inputService ?? .fixed
+                serviceBasis.origin = .kept
+                return
+            }
             guard inputService != old.inputService else { return followLongPress(replacing: old) }
             if old.boundServices.isEmpty || (old.inputService == nil && tapService != nil) {
                 serviceBasis.staysStatic = tapService != nil

@@ -37,6 +37,8 @@ extension OBSAction {
         }
     }
 
+    var face: FaceSuggestion { FaceSuggestion(title: title, symbol: symbol) }
+
     var singleHelp: String {
         switch self {
         case .launch: "OBS가 꺼져 있을 때 실행만 합니다."
@@ -63,11 +65,9 @@ extension TileDraft {
     /// Names and icons follow the same rules as in `chooseDiscord`.
     mutating func chooseOBS(_ action: OBSAction, longPress: Bool) -> Bool {
         guard kind != .back, boundAction(longPress: longPress) != .obs(action) else { return false }
-        if !longPress, let old = obs, followsTap(.obs(action)) {
-            if title == old.title { title = action.title }
-            if symbol == old.symbol { symbol = action.symbol }
-        }
-        suggest(title: action.title, symbol: action.symbol)
+        var old: FaceSuggestion?
+        if case .obs(let current)? = boundAction(longPress: longPress) { old = current.face }
+        suggest(action.face, for: .obs(action), replacing: old, longPress: longPress)
         bind(.obs(action), longPress: longPress)
         return true
     }

@@ -75,7 +75,7 @@ struct TileDraft: Equatable, Sendable {
         serviceDisplay = entry.serviceDisplay
         serviceLocked = entry.serviceLocked == true
         showStatus = entry.showStatus ?? true
-        faceBasis.keepsBlankTitle = trimmedTitle.isEmpty
+        faceBasis.isSaved = true
         faceBasis.presetName = preset?.item.title ?? ""
     }
 
@@ -266,6 +266,14 @@ final class EditorModel: ObservableObject {
     /// The selected key while an input is opened but not chosen yet. Ends with the selection.
     @Published private var incompleteSlot: SlotKey?
 
+    private struct EntityKey: Hashable {
+        var server: UUID
+        var id: String
+    }
+
+    /// Names of Home Assistant entities the editor has shown. Kept in memory only, to suggest titles.
+    @Published private var entityTitles: [EntityKey: String] = [:]
+
     private var pendingHistory: PendingHistory?
     private var pendingSave: PendingSave?
     /// Dropped with every commit, revert, selection, navigation and profile change.
@@ -323,6 +331,9 @@ final class EditorModel: ObservableObject {
     func typeCaption(_ text: String, into caption: WritableKeyPath<TileDraft, String>, session: UUID?) {
         var updated = draft
         updated[keyPath: caption] = text
+        if caption == \.title, selectedEntry == nil {
+            updated.faceBasis.ownsTitle = true
+        }
         editDraft(updated, typing: session)
     }
 
@@ -350,7 +361,10 @@ final class EditorModel: ObservableObject {
     private func setDraft(_ updated: TileDraft?, at slot: SlotKey, title: String, typing: UUID? = nil) {
         let old = drafts[slot]
         drafts[slot] = updated
-        guard updated != old else { return }
+        // Picking the icon a new key has already changes nothing to see, but redo has to bring it back too.
+        var changesOwner = false
+        if let updated, let old { changesOwner = !updated.faceBasis.hasSameOwner(as: old.faceBasis) }
+        guard updated != old || changesOwner else { return }
         dropPendingHistory()
         history.record(title, .draft(slot, EditorHistory.DraftChange(before: old, after: updated)), typing: typing)
     }
@@ -424,6 +438,16 @@ final class EditorModel: ObservableObject {
 
     func hasDraft(at index: Int) -> Bool {
         !preview && drafts[key(index)] != nil
+    }
+
+    /// Nil until `rememberTitle` was called for the entity.
+    func entityTitle(of id: String, on server: UUID) -> String? {
+        entityTitles[EntityKey(server: server, id: id)]
+    }
+
+    func rememberTitle(_ title: String, of id: String, on server: UUID) {
+        let key = EntityKey(server: server, id: id)
+        if entityTitles[key] != title { entityTitles[key] = title }
     }
 
     // MARK: Selection
@@ -804,10 +828,12 @@ final class EditorModel: ObservableObject {
         updated.suppressDefaultLong = false
         updated.cancelOverride = nil
         updated.visible = false
-        // A title or icon the user removed stays away. A borrowed icon only stands in for a removed one.
+        // Only a new key is named, and only where the user has not chosen anything.
         func name(_ title: String, _ symbol: String) {
-            if !updated.faceBasis.keepsBlankTitle { updated.title = title }
-            if !updated.symbol.isEmpty, updated.symbol != updated.faceBasis.filledSymbol { updated.symbol = symbol }
+            guard selectedEntry == nil else { return }
+            if !updated.faceBasis.ownsTitle { updated.title = title }
+            if !updated.faceBasis.ownsSymbol, !updated.symbol.isEmpty,
+               updated.symbol != updated.faceBasis.filledSymbol { updated.symbol = symbol }
         }
         switch kind {
         case .regular: break
@@ -861,10 +887,11 @@ final class EditorModel: ObservableObject {
     /// Never lets an edit carry a permission over to another target or to a hidden key.
     private func normalized(_ value: TileDraft, replacing old: TileDraft) -> TileDraft {
         var new = value
+        new.settleFace(replacing: old, isSaved: selectedEntry != nil)
         new.action = Self.restricted(value.action, replacing: old.action, visible: value.visible)
         new.longAction = Self.restricted(value.longAction, replacing: old.longAction, visible: value.visible)
         new.display = restrictedDisplay(value, replacing: old)
-        new.settleTitle(replacing: old, isSaved: selectedEntry != nil)
+        renewSuggestions(in: &new, replacing: old)
         if var preset = new.preset {
             if !Self.sameTarget(new.action, old.action) {
                 new.suggestTitle(preset.item.title)

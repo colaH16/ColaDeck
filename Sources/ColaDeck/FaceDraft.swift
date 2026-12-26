@@ -1,16 +1,36 @@
 import DeckCore
 
+/// The title and icon that describe an action. The title is nil if its target has no known name.
+struct FaceSuggestion: Equatable, Sendable {
+    let title: String?
+    let symbol: String
+
+    init(title: String?, symbol: String) {
+        let text = title.map { String($0.prefix(DeckSpec.maxTitleLength)) }
+        self.title = text?.contains { !$0.isWhitespace } == true ? text : nil
+        self.symbol = symbol
+    }
+}
+
 /// How an unsaved key came to its title and icon. Only decides what a later edit may fill in,
 /// so it never makes two drafts different.
 struct FaceBasis: Equatable, Sendable {
-    /// The saved key has no title, or the user cleared it. Picking an action must not name the key again.
-    var keepsBlankTitle = false
+    /// The key is on the board already. Its title and icon change only by hand.
+    var isSaved = false
+    /// The user typed, applied or cleared the title of a new key, so no action names it anymore.
+    var ownsTitle = false
+    /// The user picked the icon of a new key, or none.
+    var ownsSymbol = false
     /// The icon given to a key without one while it shows dynamic information.
     var filledSymbol: String?
     /// The name a preset keeps while its key has no title.
     var presetName = ""
 
     static func == (_: FaceBasis, _: FaceBasis) -> Bool { true }
+
+    func hasSameOwner(as other: FaceBasis) -> Bool {
+        ownsTitle == other.ownsTitle && ownsSymbol == other.ownsSymbol
+    }
 }
 
 extension Tile {
@@ -19,10 +39,11 @@ extension Tile {
 }
 
 extension TileDraft {
-    /// Makes the icon the user's own, even if it is the one the key had only borrowed.
+    /// Makes the icon the user's own, even if it is the one the key had only borrowed or was suggested.
     mutating func chooseIcon(_ icon: String, isNew: Bool) {
         symbol = icon
         faceBasis.filledSymbol = nil
+        faceBasis.ownsSymbol = isNew
         pickedDefaultIcon = isNew && icon == Self.blank.symbol
     }
 
@@ -33,19 +54,61 @@ extension TileDraft {
         return symbol.isEmpty || (isNew && !pickedDefaultIcon && symbol == Self.blank.symbol && displayInformation == nil)
     }
 
-    /// Fills in a blank title, unless the user wants none.
+    // MARK: Suggestions
+
+    private var acceptsTitle: Bool { !faceBasis.isSaved && !faceBasis.ownsTitle }
+    private var acceptsSymbol: Bool { !faceBasis.isSaved && !faceBasis.ownsSymbol }
+
+    /// Fills in the blank title of a new key, unless the user wants none.
     mutating func suggestTitle(_ newTitle: String) {
-        guard trimmedTitle.isEmpty, !faceBasis.keepsBlankTitle else { return }
+        guard acceptsTitle, trimmedTitle.isEmpty else { return }
         title = String(newTitle.prefix(DeckSpec.maxTitleLength))
     }
 
-    /// Completes an edit of `old`. Only the title of a saved key can be cleared for good: a new key is
-    /// still being named, and a title that disappears together with a new action was only a suggestion.
-    mutating func settleTitle(replacing old: TileDraft, isSaved: Bool) {
-        let isCleared = !old.trimmedTitle.isEmpty && action == old.action && longAction == old.longAction
-        faceBasis.keepsBlankTitle = isSaved && trimmedTitle.isEmpty
-            && (old.faceBasis.keepsBlankTitle || isCleared)
+    /// Fills in what a new key does not have yet. Everything else is the user's, and so is the lack of it.
+    mutating func suggest(title newTitle: String, symbol newSymbol: String) {
+        suggestTitle(newTitle)
+        if acceptsSymbol, symbol == Self.blank.symbol { symbol = newSymbol }
     }
+
+    /// Describes `action`, before it is bound. Also renews what was suggested for the action it replaces,
+    /// where a long press counts only if there is no tap.
+    mutating func suggest(_ new: FaceSuggestion, for action: KeyAction, replacing old: FaceSuggestion?,
+                          longPress: Bool) {
+        if let old, !longPress || shownAction(longPress: false) == nil, followsState(of: action) {
+            renew(from: old, to: new)
+        }
+        suggest(title: new.title ?? "", symbol: new.symbol)
+    }
+
+    /// Replaces only what is still `old`, unless it also describes the `other` gesture.
+    mutating func renew(from old: FaceSuggestion, to new: FaceSuggestion, besides other: FaceSuggestion? = nil) {
+        if acceptsTitle, let next = new.title, title == old.title, title != other?.title { title = next }
+        if acceptsSymbol, symbol == old.symbol, symbol != other?.symbol { symbol = new.symbol }
+    }
+
+    /// Whether an action helper may replace the title it suggested for the previous tap.
+    func followsTap(_ action: KeyAction) -> Bool { acceptsTitle && followsState(of: action) }
+
+    /// Completes an edit of `old`. An edit of nothing but the title or icon is the user's own choice,
+    /// while a title or icon that arrives together with another input or display is a suggestion.
+    mutating func settleFace(replacing old: TileDraft, isSaved: Bool) {
+        faceBasis.isSaved = isSaved
+        guard !isSaved else {
+            faceBasis.ownsTitle = false
+            faceBasis.ownsSymbol = false
+            return
+        }
+        guard kind == old.kind, child == old.child, action == old.action, longAction == old.longAction,
+              display == old.display, serviceDisplay == old.serviceDisplay else { return }
+        if title != old.title {
+            // An entirely empty draft goes away in storeDraft. A remaining icon or subtitle still owns its blank.
+            faceBasis.ownsTitle = true
+        }
+        if symbol != old.symbol { faceBasis.ownsSymbol = symbol != Self.blank.symbol || pickedDefaultIcon }
+    }
+
+    // MARK: Fallbacks
 
     /// The name to store in `preset`. Never blank, even if the key has no title.
     func presetName(for preset: ClimatePreset) -> String {

@@ -195,11 +195,10 @@ extension EditorModel {
               let server = server ?? draft.display?.serverID ?? layout.climateSource(page)?.serverID else { return }
         var updated = draft
         if selectedEntry == nil, kind != .sensor {
-            // Replaces a title and icon only while both are still the ones suggested here.
-            if let previous = updated.display?.kind, previous != .sensor,
-               updated.title == previous.readoutTitle, updated.symbol == previous.readoutSymbol {
-                updated.title = kind.readoutTitle
-                updated.symbol = kind.readoutSymbol
+            // Replaces a title or icon only while it is still the one suggested here.
+            if let previous = updated.display?.kind, previous != .sensor {
+                updated.renew(from: FaceSuggestion(title: previous.readoutTitle, symbol: previous.readoutSymbol),
+                              to: FaceSuggestion(title: kind.readoutTitle, symbol: kind.readoutSymbol))
             }
             updated.suggest(title: kind.readoutTitle, symbol: kind.readoutSymbol)
         }

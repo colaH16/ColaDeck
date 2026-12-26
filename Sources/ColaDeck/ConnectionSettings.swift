@@ -212,8 +212,16 @@ struct ConnectionSettings: View {
     let home: HomeAssistant
     let discord: DiscordClient
     let obs: OBSClient
-    @State private var selection = LinkedService.home
+    @State private(set) var selection: LinkedService
     @Environment(\.dismiss) private var dismiss
+
+    /// `selection` is the service shown first. Showing one never connects it.
+    init(home: HomeAssistant, discord: DiscordClient, obs: OBSClient, selection: LinkedService = .home) {
+        self.home = home
+        self.discord = discord
+        self.obs = obs
+        _selection = State(initialValue: selection)
+    }
 
     var body: some View {
         VStack(spacing: 0) {

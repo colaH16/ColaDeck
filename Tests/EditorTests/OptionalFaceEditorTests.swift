@@ -80,13 +80,14 @@ struct OptionalFaceEditorTests {
             #expect(saved.tile.title.isEmpty)
 
             model.chooseKind(.next)
-            #expect(model.draft.title.isEmpty && model.draft.symbol == "chevron.right")
+            #expect(model.draft.title.isEmpty && model.draft.symbol == "heart.fill") // AC-047
             model.draft.title = "다시"
             #expect(model.draft.title == "다시")
         }
     }
 
-    @Test func suggestedTitlesOfSavedKeysAreStillRenewed() throws {
+    // AC-047
+    @Test func suggestedTitlesStayOnceTheyAreSaved() throws {
         try usingStore { model, _ in
             var draft = model.draft
             draft.setLocal(.media(.playPause), longPress: false)
@@ -96,7 +97,9 @@ struct OptionalFaceEditorTests {
             draft = model.draft
             draft.setLocal(.media(.next), longPress: false)
             model.draft = draft
-            #expect(model.draft.title == MediaAction.next.title)
+            #expect(model.draft.action == .local(.media(.next)))
+            #expect(model.draft.title == MediaAction.playPause.title)
+            #expect(model.draft.symbol == MediaAction.playPause.symbol)
         }
     }
 
@@ -201,12 +204,13 @@ struct OptionalFaceEditorTests {
     @Test func iconlessKeyStaysIconlessWhenItsKindChangesWhileDynamic() throws {
         try usingStore { model, store in
             save(model, "이름", "")
-            for (kind, title) in [(KeyKind.folder, "폴더"), (.previous, "이전"), (.next, "다음")] {
+            for kind in [KeyKind.folder, .previous, .next] {
                 model.chooseServiceDisplay(.codex)
                 model.chooseKind(kind)
-                #expect(model.draft.title == title && model.draft.symbol == ServiceDisplay.codex.editorSymbol)
+                // AC-047. A saved key also keeps its name.
+                #expect(model.draft.title == "이름" && model.draft.symbol == ServiceDisplay.codex.editorSymbol)
                 model.chooseStaticDisplay()
-                #expect(model.draft.title == title && model.draft.symbol.isEmpty)
+                #expect(model.draft.title == "이름" && model.draft.symbol.isEmpty)
                 model.revertDraft()
             }
 
@@ -219,19 +223,20 @@ struct OptionalFaceEditorTests {
             #expect(model.draft.symbol.isEmpty)
             model.saveDraft()
             let entry = try stored(store, model)
-            #expect(entry.kind == .next && entry.tile.title == "다음" && entry.tile.symbol.isEmpty)
+            #expect(entry.kind == .next && entry.tile.title == "이름" && entry.tile.symbol.isEmpty)
         }
     }
 
-    @Test func iconsThatWereNotBorrowedStillFollowTheKind() throws {
+    // AC-047
+    @Test func savedIconsNeverFollowTheKind() throws {
         try usingStore { model, _ in
             save(model, "이름")
             model.chooseServiceDisplay(.codex)
             #expect(model.draft.symbol == "heart.fill")
             model.chooseKind(.next)
-            #expect(model.draft.symbol == "chevron.right")
+            #expect(model.draft.kind == .next && model.draft.symbol == "heart.fill")
             model.chooseStaticDisplay()
-            #expect(model.draft.symbol == "chevron.right")
+            #expect(model.draft.symbol == "heart.fill")
         }
     }
 

@@ -77,10 +77,11 @@ struct ServiceDraftTests {
         }
     }
 
-    @Test func firstLiveActionOfASavedKeyAlsoCounts() throws {
+    // AC-047
+    @Test func firstLiveActionOfASavedKeyLeavesItStatic() throws {
         try using(tap: .nextPage) { model, _ in
             bind(model, mute)
-            #expect(model.draft.serviceDisplay == .microphone && !model.draft.showStatus)
+            #expect(model.draft.serviceDisplay == .fixed && model.draft.effectiveService == nil)
             bind(model, .nextPage)
             #expect(model.draft.showStatus && !model.isDirty)
         }
@@ -110,7 +111,10 @@ struct ServiceDraftTests {
 
     @Test func firstLiveLongPressNextToAStaticTapBringsItsState() throws {
         for tap in [KeyAction.nextPage, .obs(.launch), .ha(HABinding(serverID: server, entityID: "light.a"))] {
-            try using(tap: tap, visible: true) { model, store in
+            // AC-047. Only a new key takes a state from its input.
+            try using { model, store in
+                bind(model, tap)
+                model.draft.visible = true
                 bind(model, mute, long: true)
                 #expect(model.draft.serviceDisplay == .microphone && !model.draft.showStatus)
                 #expect(!model.draft.serviceLocked && model.draft.visible)
@@ -293,7 +297,8 @@ struct ServiceDraftTests {
         }
     }
 
-    @Test func firstLiveTapOfAStaticOlderKeyBringsItsState() throws {
+    // AC-047
+    @Test func firstLiveTapOfAStaticOlderKeyLeavesItStatic() throws {
         let light = KeyAction.ha(HABinding(serverID: server, entityID: "light.a"))
         for tap in [KeyAction.nextPage, light] {
             for long in [mute, .obs(.record)] {
@@ -303,27 +308,21 @@ struct ServiceDraftTests {
                             bind(model, nil)
                             #expect(model.draft.serviceDisplay == .fixed)
                         }
-                        bind(model, .obs(.record))
-                        #expect(model.draft.serviceDisplay == .recording && !model.draft.showStatus)
+                        for action in [KeyAction.obs(.record), deafen, nil, .obs(.record)] {
+                            bind(model, action)
+                            #expect(model.draft.serviceDisplay == .fixed && model.draft.showStatus)
+                        }
                         model.draft.title = "새 이름"
-                        #expect(model.draft.serviceDisplay == .recording)
-                        bind(model, deafen) // Still only a default.
-                        #expect(model.draft.serviceDisplay == .deafen)
-
-                        // Without a live tap, the key is as static as before.
-                        bind(model, nil)
-                        #expect(model.draft.serviceDisplay == .fixed && model.draft.showStatus)
-                        bind(model, .obs(.record))
-                        #expect(model.draft.serviceDisplay == .recording)
+                        #expect(model.draft.effectiveService == nil)
                         model.draft.title = "내 키"
                         bind(model, tap)
-                        #expect(model.draft.effectiveService == nil && !model.isDirty)
+                        #expect(model.draft.serviceDisplay == nil && !model.isDirty)
 
                         bind(model, .obs(.record))
                         model.saveDraft()
                         let entry = try stored(store)
                         #expect(entry.action == .obs(.record) && entry.longAction == long)
-                        #expect(entry.serviceDisplay == .recording && entry.showStatus == false)
+                        #expect(entry.serviceDisplay == .fixed && entry.effectiveService == nil)
                         #expect(entry.serviceLocked != true)
                     }
                 }

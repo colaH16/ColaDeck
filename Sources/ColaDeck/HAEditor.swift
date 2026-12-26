@@ -1,15 +1,20 @@
 import DeckCore
 import SwiftUI
 
+extension FaceSuggestion {
+    static func device(_ id: String, title: String?) -> FaceSuggestion {
+        FaceSuggestion(title: title, symbol: haSymbol(id))
+    }
+}
+
 extension TileDraft {
-    /// Names the key after the entity picked for `next`, before that is bound. Titles and icons are
+    /// Names a new key after the entity picked for `next`, before that is bound. Titles and icons are
     /// replaced only if blank or left over from the replaced entity, and a Discord or OBS state that
     /// stays on the key keeps them. `oldTitle` is nil if the name of the replaced entity is unknown.
     mutating func suggestHA(_ id: String, title newTitle: String, for next: KeyAction,
                             replacing oldID: String?, oldTitle: String?) {
-        if followsTap(next) {
-            if title == oldTitle { title = newTitle }
-            if let oldID, symbol == haSymbol(oldID) { symbol = haSymbol(id) }
+        if let oldID, followsState(of: next) {
+            renew(from: .device(oldID, title: oldTitle), to: .device(id, title: newTitle))
         }
         suggest(title: newTitle, symbol: haSymbol(id))
     }
@@ -93,7 +98,19 @@ struct HAEditor: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .id(scope)
         .onChange(of: scope) { request = nil }
+        .onChange(of: assigned, initial: true) { _, item in if let item { remember(item) } }
         .sheet(item: $request) { sheet($0) }
+    }
+
+    /// The live entity of this slot. The suggestion next to this editor needs its name.
+    private var assigned: HAEntity? {
+        let id = preset.flatMap { $0.serverID == home.serverID ? $0.item.entityID : nil } ?? current?.entityID
+        return id.flatMap { home.entity($0) }
+    }
+
+    private func remember(_ item: HAEntity) {
+        guard let server = home.serverID, !isBlank(item.name) else { return }
+        model.rememberTitle(autoName(item), of: item.id, on: server)
     }
 
     // MARK: - Sections
@@ -235,6 +252,7 @@ struct HAEditor: View {
         if current?.entityID == id { return true }
         let next = HABinding(serverID: server, entityID: id)
         guard (try? next.validate(visible: false)) != nil else { return false }
+        remember(item)
         var draft = model.draft
         draft.becomeRegular()
         if longPress {
@@ -261,6 +279,7 @@ struct HAEditor: View {
               let item = home.entity(id), item.canRunAsPreset else { return false }
         let old = preset
         if let old, belongs(old), old.item.entityID == id { return true }
+        remember(item)
         var draft = model.draft
         draft.becomeRegular()
         let oldID = old.flatMap { $0.serverID == home.serverID ? $0.item.entityID : nil }

@@ -54,13 +54,19 @@ extension EditorModel {
         if updated.chooseQuota(target, longPress: longPress) { draft = updated }
     }
 
-    /// Starts with a single account, so unlike other services this never waits for a target.
+    /// Only opens the refresh. Its account is never picked for the user, so the key keeps its action,
+    /// display and permissions until `chooseQuota`, and cannot be saved before that.
     /// A refresh that the gesture already has stays as it is.
     func openQuota(longPress: Bool, with modeSwitch: inout InputModeSwitch) {
-        guard !readOnly, draft.kind != .back else { return }
-        modeSwitch.open(nil, longPress: longPress)
-        if case .quota? = draft.boundAction(longPress: longPress) { return }
-        chooseQuota(.claudeMax, longPress: longPress)
+        // A hold key takes no long press, so there would be no way to finish the choice.
+        guard !readOnly, draft.kind != .back, !(longPress && draft.isHoldKey) else { return }
+        if case .quota? = draft.boundAction(longPress: longPress) {
+            modeSwitch.open(nil, longPress: longPress)
+        } else {
+            modeSwitch.open(.quota, longPress: longPress)
+        }
+        // The inspector keeps this up to date, but saving must not get ahead of it.
+        setIncomplete(modeSwitch.isUnfinished(for: draft))
     }
 
     /// Whether this gesture may refresh while locked. Never decides whether a value is shown then.
@@ -87,7 +93,8 @@ private struct QuotaNote: View {
     }
 }
 
-/// The account and lock permission of one gesture that refreshes AI usage.
+/// The account and lock permission of one gesture that refreshes AI usage. Without an account yet,
+/// it only asks for one.
 struct QuotaEditor: View {
     @ObservedObject var model: EditorModel
     let longPress: Bool
@@ -98,13 +105,12 @@ struct QuotaEditor: View {
     }
 
     var body: some View {
-        if let binding {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("계정", selection: Binding(
-                    get: { binding.target }, set: { model.chooseQuota($0, longPress: longPress) }
-                )) {
-                    ForEach(QuotaTarget.allCases, id: \.self) { Text($0.editorTitle).tag($0) }
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("계정", selection: Binding(get: { binding?.target }, set: { choose($0) })) {
+                if binding == nil { Text("계정 선택").tag(nil as QuotaTarget?) }
+                ForEach(QuotaTarget.allCases, id: \.self) { Text($0.editorTitle).tag(Optional($0)) }
+            }
+            if let binding {
                 QuotaNote(text: binding.target.sourceHelp)
                 Toggle("잠금 중 조회 허용", isOn: Binding(
                     get: { binding.allowLocked }, set: { model.setQuotaLocked($0, longPress: longPress) }
@@ -115,6 +121,11 @@ struct QuotaEditor: View {
                     : "‘잠금 중 표시’를 먼저 켜세요.")
             }
         }
+    }
+
+    private func choose(_ target: QuotaTarget?) {
+        guard let target else { return }
+        model.chooseQuota(target, longPress: longPress)
     }
 }
 

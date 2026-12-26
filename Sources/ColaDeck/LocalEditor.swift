@@ -149,18 +149,20 @@ extension LocalAction {
         }
     }
 
-    fileprivate var suggestedTitle: String {
-        let title = switch self {
+    /// Suggested for a blank key. Names a file or app, but never a web address.
+    var face: FaceSuggestion { FaceSuggestion(title: suggestedTitle, symbol: symbol) }
+
+    private var suggestedTitle: String {
+        switch self {
         case .app(let path): ((path as NSString).lastPathComponent as NSString).deletingPathExtension
         case .file(let path), .folder(let path): (path as NSString).lastPathComponent
         case .url: "웹 페이지"
         case .media(let media): media.title
         case .shortcut(let binding): binding.chord.label
         }
-        return String(title.prefix(DeckSpec.maxTitleLength))
     }
 
-    fileprivate var symbol: String {
+    private var symbol: String {
         switch self {
         case .app: "app.fill"
         case .file: "doc.fill"
@@ -184,13 +186,10 @@ extension TileDraft {
 
     /// Assigns a local action, even an unfinished address. The saved key stays until a valid save.
     mutating func setLocal(_ new: LocalAction, longPress: Bool) {
-        if !longPress, case .local(let old)? = action {
-            // Replace a suggested name or icon, but not one the user chose.
-            if title == old.suggestedTitle { title = "" }
-            if symbol == old.symbol { symbol = TileDraft.blank.symbol }
-        }
+        var old: FaceSuggestion?
+        if case .local(let current)? = boundAction(longPress: longPress) { old = current.face }
+        suggest(new.face, for: .local(new), replacing: old, longPress: longPress)
         bind(.local(new), longPress: longPress)
-        suggest(title: new.suggestedTitle, symbol: new.symbol)
     }
 }
 
