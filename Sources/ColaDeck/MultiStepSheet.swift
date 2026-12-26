@@ -576,6 +576,7 @@ struct MultiStepSheet: View {
         }
         receiverFields
         note(LocalAction.eventPermissionHelp)
+        AccessibilitySettingsButton().controlSize(.small)
     }
 
     private func keys(_ codes: [UInt16]) -> some View {

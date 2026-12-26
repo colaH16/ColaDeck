@@ -238,6 +238,7 @@ struct ShortcutActionEditor: View {
             }
             if let appState, let text = LocalKind.app.notice(for: appState) { ShortcutNote(text, .orange) }
             ShortcutNote(LocalAction.eventPermissionHelp)
+            AccessibilitySettingsButton().controlSize(.small)
         }
         .task(id: app) {
             appState = nil
@@ -405,6 +406,7 @@ private struct ShortcutSheet: View {
             ShortcutNote("macOS나 받는 앱이 이미 쓰는 단축키라면 다른 기능이 실행될 수 있습니다.")
             ShortcutNote("키 이름은 US 자판의 위치입니다. 다른 자판이나 입력 소스에서는 다른 글자가 될 수 있습니다.")
             ShortcutNote("\(LocalAction.eventPermissionHelp) 잠금 중이거나 암호를 입력하는 중에는 보내지 않습니다.")
+            AccessibilitySettingsButton().controlSize(.small)
         }
     }
 

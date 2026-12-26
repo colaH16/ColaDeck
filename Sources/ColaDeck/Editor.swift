@@ -187,24 +187,61 @@ private enum SettingsSheet: String, Identifiable {
 
 private struct EditorHeader: View {
     @State private var settings: SettingsSheet?
+    @State private var accessibilityFailed = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
+    private var needsAccessibility: Bool { AccessibilitySettings.isNeeded(for: device.status) }
+
     var body: some View {
+        VStack(spacing: 0) {
+            controls
+            if needsAccessibility {
+                HStack(spacing: 12) {
+                    statusText
+                    AccessibilitySettingsButton().controlSize(.small).fixedSize()
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 10)
+            }
+        }
+        .accessibilitySettingsFallback(isPresented: $accessibilityFailed)
+        .sheet(item: $settings) { sheet in
+            switch sheet {
+            case .general: LongPressSettingsView(model: model)
+            case .deck: deckSettings
+            case .startup: StartupSettings()
+            case .connections: ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs)
+            case .quota: QuotaSettings(quota: device.quota, home: device.home)
+            }
+        }
+    }
+
+    /// Takes the width that the controls beside it leave, never theirs.
+    private var statusText: some View {
+        Text(device.status)
+            .foregroundStyle(needsAccessibility || device.status == StartupPolicy.elgatoNotice
+                             ? Color.orange : Color.secondary)
+            .lineLimit(2)
+            .minimumScaleFactor(0.8)
+            .layoutPriority(1)
+            .help(device.status)
+    }
+
+    private var controls: some View {
         HStack(spacing: 12) {
             Label("ColaDeck", systemImage: "square.grid.3x3.fill")
                 .font(.system(size: 16, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize()
             Divider().frame(height: 16)
-            Text(device.status)
-                .foregroundStyle(device.status == StartupPolicy.elgatoNotice ? Color.orange : Color.secondary)
-                .lineLimit(2)
-                .minimumScaleFactor(0.8)
-                .layoutPriority(1)
-                .help(device.status)
+            if !needsAccessibility { statusText }
             if let key = device.pressed.min() {
-                Text("\(key + 1)번 눌림").foregroundStyle(.cyan)
+                Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
             }
             Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: model) }
+                .fixedSize()
                 .disabled(device.stopping || (!device.isConnected && model.diagnostic != nil))
                 .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크, OBS 녹화를 제어합니다.")
             Spacer()
@@ -220,15 +257,6 @@ private struct EditorHeader: View {
         }
         .padding(.horizontal, 18)
         .frame(height: 54)
-        .sheet(item: $settings) { sheet in
-            switch sheet {
-            case .general: LongPressSettingsView(model: model)
-            case .deck: deckSettings
-            case .startup: StartupSettings()
-            case .connections: ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs)
-            case .quota: QuotaSettings(quota: device.quota, home: device.home)
-            }
-        }
     }
 
     /// One menu for all settings keeps the header within the minimum window width.
@@ -246,6 +274,8 @@ private struct EditorHeader: View {
             Button("시작 설정…") { settings = .startup }
             Button("연결 설정…") { settings = .connections }
             Button("AI 사용량 설정…") { settings = .quota }
+            Divider()
+            Button(AccessibilitySettings.title) { accessibilityFailed = !AccessibilitySettings.open() }
         } label: {
             Label("설정", systemImage: "gearshape")
         }
