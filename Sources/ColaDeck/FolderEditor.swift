@@ -64,32 +64,22 @@ extension Entry {
 }
 
 extension EditorModel {
-    func folderUsage(_ id: UUID) -> [String] {
-        layout.references(to: id).map { reference in
-            let gesture = reference.isLong ? "길게 누르기" : "짧게 누르기"
-            return "\(label(for: reference.page)) · \(reference.index + 1)번 키 · \(gesture)"
-        }
-    }
-
-    /// Folders that can be linked from this page. Links that would form a cycle are left out.
+    /// Folders that can be linked from this page. Links that would form a cycle are left out, also
+    /// those that lead back through a multi-action or an unsaved link.
     var linkableFolders: [UUID] {
-        layout.folderIDs.filter { !folder($0, leadsTo: page) }
+        let blocked = FolderLinks.panels(leadingTo: page, in: layout, drafts: draftEntries)
+        return layout.folderIDs.filter { !blocked.contains($0) }
     }
 
-    private func folder(_ id: UUID, leadsTo target: UUID) -> Bool {
-        var seen: Set<UUID> = [id]
-        var queue = [id]
-        while let next = queue.popLast() {
-            if next == target { return true }
-            for case let entry? in layout.slots(next) {
-                for longPress in [false, true] {
-                    guard let link = entry.folderTarget(longPress: longPress),
-                          seen.insert(link).inserted else { continue }
-                    queue.append(link)
-                }
-            }
-        }
-        return false
+    /// Links a folder to one gesture of the draft. Changes nothing if that would form a cycle.
+    @discardableResult
+    func linkFolder(_ id: UUID, longPress: Bool) -> Bool {
+        guard !readOnly, draft.kind != .back, linkableFolders.contains(id) else { return false }
+        var updated = draft
+        updated.bind(.folder(id), longPress: longPress)
+        updated.suggest(title: layout.folderName(id) ?? "폴더", symbol: "folder.fill")
+        draft = updated
+        return true
     }
 }
 
@@ -140,6 +130,21 @@ private struct Note: View {
     }
 }
 
+/// The places from `folderUsage`. Unsaved ones stand out.
+private struct FolderUsageLines: View {
+    let usage: [FolderUsage]
+    let names: [UUID: String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(usage.enumerated()), id: \.offset) { item in
+                Note(text: item.element.text(names: names), color: item.element.isDraft ? .orange : .secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 // MARK: - Link editor
 
 /// Chooses the folder opened by a folder key, or by one gesture of a regular key.
@@ -150,14 +155,20 @@ struct FolderTargetEditor: View {
     @State private var name = ""
 
     var body: some View {
+        let linkable = model.linkableFolders
+        // The open folder itself is never expected in the list.
+        let hidden = model.layout.folderIDs.filter { $0 != model.page && !linkable.contains($0) }.count
         VStack(alignment: .leading, spacing: 8) {
-            picker
+            picker(linkable)
+            if hidden > 0 {
+                Note(text: "현재 폴더로 돌아오는 폴더 \(hidden)개는 연결할 수 없습니다.")
+            }
             Button(action: startNaming) {
                 Label(climate == nil ? "새 폴더 만들기" : "새 에어컨 폴더 만들기", systemImage: "folder.badge.plus")
             }
             if let target {
                 FolderLinkActions(model: model, target: target, longPress: longPress, isSaved: isSaved)
-                notes(target)
+                notes(target, isLinkable: linkable.contains(target))
             }
         }
         .folderNamePrompt("새 폴더", confirm: "만들기", isPresented: $naming, name: $name, onSubmit: create)
@@ -183,9 +194,10 @@ struct FolderTargetEditor: View {
         return entry.folderTarget(longPress: longPress) == target
     }
 
-    private var picker: some View {
+    /// The current folder stays visible even if it could not be chosen again.
+    private func picker(_ linkable: [UUID]) -> some View {
         let selected = target
-        var choices = model.linkableFolders
+        var choices = linkable
         if let selected, !choices.contains(selected) { choices.append(selected) }
         return Picker("폴더", selection: Binding(get: { target }, set: { link($0) })) {
             if selected == nil {
@@ -200,15 +212,19 @@ struct FolderTargetEditor: View {
     private func title(_ id: UUID) -> String {
         let name = model.layout.folderName(id) ?? "찾을 수 없는 폴더"
         let kind = model.layout.climateSource(id) == nil ? "" : " · 에어컨"
-        return "\(name)\(kind) · \(model.layout.references(to: id).count)곳"
+        return "\(name)\(kind) · \(FolderUsage.saved(of: id, in: model.layout).count)곳"
     }
 
-    @ViewBuilder private func notes(_ target: UUID) -> some View {
+    @ViewBuilder private func notes(_ target: UUID, isLinkable: Bool) -> some View {
         if !isSaved {
-            Note(text: "저장해야 이 키에 연결됩니다.", color: .orange)
+            if isLinkable || model.layout.folderName(target) == nil {
+                Note(text: "저장해야 이 키에 연결됩니다.", color: .orange)
+            } else {
+                Note(text: "이 폴더는 현재 폴더로 돌아옵니다. 다른 폴더를 고르세요.", color: .orange)
+            }
         }
-        if model.layout.references(to: target).count > 1 {
-            Note(text: "여러 키가 함께 쓰는 폴더입니다. 안의 내용을 바꾸면 모든 곳에 적용됩니다.")
+        if FolderUsage.saved(of: target, in: model.layout).count > 1 {
+            Note(text: "여러 곳에서 함께 쓰는 폴더입니다. 안의 내용을 바꾸면 모든 곳에 적용됩니다.")
         }
         if let text = climateNote(target) {
             Note(text: text, color: .orange)
@@ -237,11 +253,8 @@ struct FolderTargetEditor: View {
     }
 
     private func link(_ id: UUID?) {
-        guard let id else { return }
-        var draft = model.draft
-        draft.bind(.folder(id), longPress: longPress)
-        draft.suggest(title: model.layout.folderName(id) ?? "폴더", symbol: "folder.fill")
-        model.draft = draft
+        guard let id, id != target else { return }
+        model.linkFolder(id, longPress: longPress)
     }
 }
 
@@ -288,9 +301,19 @@ struct FolderContext: View {
 
     var body: some View {
         if let current = model.layout.folderName(model.page) {
+            // Unsaved keys in here are already marked on the deck.
+            let usage = model.folderUsage(model.page).filter {
+                if case .inside = $0 { false } else { true }
+            }
             VStack(alignment: .leading, spacing: 7) {
                 header(current)
-                Note(text: usageText)
+                Note(text: summary(usage))
+                if !usage.isEmpty {
+                    DisclosureGroup("쓰는 곳 보기") {
+                        FolderUsageLines(usage: usage, names: FolderLinks.names(in: model.layout))
+                    }
+                    .font(.caption)
+                }
                 if model.layout.climateSource(model.page) != nil {
                     Note(text: "에어컨 전용 폴더 · 프리셋과 일반 키를 함께 넣을 수 있습니다.")
                 }
@@ -321,12 +344,12 @@ struct FolderContext: View {
         }
     }
 
-    private var usageText: String {
-        let count = model.layout.references(to: model.page).count
+    private func summary(_ usage: [FolderUsage]) -> String {
+        let count = usage.filter { !$0.isDraft }.count
         switch count {
-        case 0: return "연결된 키가 없습니다."
-        case 1: return "키 1개에 연결됨"
-        default: return "키 \(count)개에 연결됨 · 바꾸면 모든 곳에 적용됩니다."
+        case 0: return "저장된 연결이 없습니다."
+        case 1: return "1곳에서 사용 중"
+        default: return "\(count)곳에서 사용 중 · 바꾸면 모든 곳에 적용됩니다."
         }
     }
 }
@@ -392,8 +415,9 @@ struct FolderManager: View {
                                    description: Text("폴더를 만들고 여러 키에 연결할 수 있습니다."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let names = FolderLinks.names(in: model.layout)
             List(folders, id: \.self) { id in
-                FolderRow(model: model, id: id) {
+                FolderRow(model: model, id: id, names: names) {
                     model.navigate(to: id)
                     dismiss()
                 }
@@ -405,30 +429,40 @@ struct FolderManager: View {
 private struct FolderRow: View {
     @ObservedObject var model: EditorModel
     let id: UUID
+    /// From `FolderLinks.names(in:)`.
+    let names: [UUID: String]
     let onOpen: () -> Void
     @State private var renaming = false
     @State private var confirmingDelete = false
+    /// Set when a confirmed deletion was refused. The reason goes away with its cause.
+    @State private var refusedDelete = false
     @State private var name = ""
 
     private var title: String { model.layout.folderName(id) ?? "폴더" }
 
     var body: some View {
         let usage = model.folderUsage(id)
+        let block = FolderUsage.deletionBlock(for: usage)
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "folder.fill").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 3) {
                 titleLine
-                usageLines(usage)
+                if usage.isEmpty {
+                    Note(text: "사용하지 않음")
+                } else {
+                    FolderUsageLines(usage: usage, names: names)
+                }
+                if refusedDelete, let block { Note(text: block, color: .red) }
             }
             Spacer(minLength: 8)
-            buttons(isUnused: usage.isEmpty)
+            buttons(block: block)
         }
         .padding(.vertical, 5)
         .folderNamePrompt("폴더 이름 바꾸기", confirm: "변경", isPresented: $renaming, name: $name) {
             model.renameFolder(id, name: $0)
         }
         .confirmationDialog("‘\(title)’ 폴더를 삭제할까요?", isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button("폴더 삭제", role: .destructive) { model.deleteFolder(id) }
+            Button("폴더 삭제", role: .destructive, action: delete)
             Button("취소", role: .cancel) {}
         } message: {
             Text("안의 키도 지워집니다. 그 키가 여는 다른 폴더는 남습니다.")
@@ -444,16 +478,13 @@ private struct FolderRow: View {
         }
     }
 
-    @ViewBuilder private func usageLines(_ usage: [String]) -> some View {
-        if usage.isEmpty {
-            Note(text: "사용하지 않음")
-        }
-        ForEach(Array(usage.enumerated()), id: \.offset) { item in
-            Note(text: item.element)
-        }
+    /// Asks again, since the folder may have come into use while the confirmation was open.
+    private func delete() {
+        refusedDelete = model.folderDeletionBlock(id) != nil
+        if !refusedDelete { model.deleteFolder(id) }
     }
 
-    private func buttons(isUnused: Bool) -> some View {
+    private func buttons(block: String?) -> some View {
         HStack(spacing: 6) {
             Button("열기", action: onOpen)
             FolderLinksButton(model: model, folder: id)
@@ -462,8 +493,8 @@ private struct FolderRow: View {
                 renaming = true
             }
             Button("삭제", role: .destructive) { confirmingDelete = true }
-                .disabled(!isUnused)
-                .help(isUnused ? "폴더를 삭제합니다." : "연결된 키가 있어 삭제할 수 없습니다.")
+                .disabled(block != nil)
+                .help(block ?? "폴더를 삭제합니다.")
         }
         .controlSize(.small)
         .disabled(model.readOnly)

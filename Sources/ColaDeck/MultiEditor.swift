@@ -258,6 +258,7 @@ extension EditorModel {
         guard !readOnly, link == MultiSlotLink(longPress: link.longPress, in: self),
               draft.kind != .back, !(link.longPress && draft.isHoldKey), let list = layout.multi(id) else { return false }
         guard link.previous != .multi(id) else { return true }
+        guard linkableMultis.contains(where: { $0.id == id }) else { return false }
         var old: MultiAction?
         if case .multi(let oldID)? = link.previous { old = layout.multi(oldID) }
         var updated = draft
@@ -276,27 +277,11 @@ extension EditorModel {
 
     /// Lists that a key on this page can run. One that ends in a folder leading back here is left out.
     var linkableMultis: [MultiAction] {
-        layout.multis.filter { list in
+        let blocked = FolderLinks.panels(leadingTo: page, in: layout, drafts: draftEntries)
+        return layout.multis.filter { list in
             guard case .folder(let id)? = list.steps.last?.command else { return true }
-            return !opens(id, leadingTo: page)
+            return !blocked.contains(id)
         }
-    }
-
-    private func opens(_ folder: UUID, leadingTo target: UUID) -> Bool {
-        var seen: Set<UUID> = [folder]
-        var queue = [folder]
-        while let next = queue.popLast() {
-            if next == target { return true }
-            for case let entry? in layout.slots(next) {
-                for longPress in [false, true] {
-                    var link = entry.folderTarget(longPress: longPress)
-                    if case .multi(let id)? = longPress ? entry.longAction : entry.action,
-                       case .folder(let end)? = layout.multi(id)?.steps.last?.command { link = end }
-                    if let link, seen.insert(link).inserted { queue.append(link) }
-                }
-            }
-        }
-        return false
     }
 
     var newMultiName: String {

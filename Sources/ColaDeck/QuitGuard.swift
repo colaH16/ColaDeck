@@ -1,0 +1,137 @@
+import AppKit
+
+/// Asks about unsaved input before the app quits. Runs before anything is shut down, and answers
+/// synchronously, so cancelling leaves the device, the connections and the input as they were.
+@MainActor
+struct QuitGuard {
+    enum Choice {
+        case saveAll, discard, cancel
+    }
+
+    struct Question: Equatable {
+        let locations: [String]
+        /// Why nothing can be saved now, or nil.
+        let block: String?
+        /// Keys whose input is set aside while the board cannot be read. Their places are not shown.
+        var preserved = 0
+    }
+
+    let ask: @MainActor (Question) -> Choice
+    /// Shows how the press timing would change, and returns whether the user accepts it.
+    let confirmTiming: @MainActor (String) -> Bool
+    let report: @MainActor (String) -> Void
+
+    /// False keeps the app running with all input that was not saved.
+    func allowsQuit(_ model: EditorModel) -> Bool {
+        guard model.needsReview else { return true }
+        let question = Question(locations: model.unsavedLocations, block: model.saveAllBlock,
+                                preserved: model.preservedInputCount)
+        switch ask(question) {
+        case .cancel: return false
+        case .discard: return true
+        case .saveAll:
+            guard question.block == nil else { return false }
+            return save(model)
+        }
+    }
+
+    private func save(_ model: EditorModel) -> Bool {
+        // A comparison that is already open may cover only one key. Accepting it would save that key
+        // before the others are checked, so everything is staged and compared together instead.
+        model.cancelTimingChange()
+        var outcome = model.saveEverything()
+        // The board changes its timing only once, so a second question already means a new comparison.
+        for _ in 0..<2 {
+            guard case .needsTiming(let text) = outcome else { break }
+            guard confirmTiming(text) else {
+                model.cancelTimingChange()
+                return false
+            }
+            outcome = model.acceptTiming()
+        }
+        switch outcome {
+        case .saved: return true
+        case .needsTiming:
+            model.cancelTimingChange()
+            report("누르기 시간 변경을 저장하지 못했습니다.")
+        case .failed(let reason): report(reason)
+        }
+        return false
+    }
+}
+
+// MARK: - Alerts
+
+extension QuitGuard {
+    private static let shownLocations = 8
+    private static let escape = "\u{1b}"
+
+    /// Alerts instead of sheets, because the editor window may be closed.
+    static func alerts() -> QuitGuard {
+        QuitGuard(ask: { showQuestion($0) }, confirmTiming: { showTiming($0) }, report: { showFailure($0) })
+    }
+
+    static func title(_ question: Question) -> String {
+        let count = question.locations.count + question.preserved
+        return count == 0 ? "저장하지 않은 입력이 있습니다" : "저장하지 않은 입력이 \(count)곳에 있습니다"
+    }
+
+    static func details(_ question: Question) -> String {
+        var lines = question.locations.prefix(shownLocations).map { "• \($0)" }
+        let rest = question.locations.count - shownLocations
+        if rest > 0 { lines.append("외 \(rest)곳") }
+        if let block = question.block { lines += lines.isEmpty ? [block] : ["", block] }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func showQuestion(_ question: Question) -> Choice {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title(question)
+        alert.informativeText = details(question)
+        var choices: [Choice] = []
+        if question.block == nil {
+            alert.addButton(withTitle: "모두 저장 후 종료")
+            choices.append(.saveAll)
+        }
+        alert.addButton(withTitle: "취소").keyEquivalent = escape
+        choices.append(.cancel)
+        let discard = alert.addButton(withTitle: "저장하지 않고 종료")
+        discard.hasDestructiveAction = true
+        discard.keyEquivalent = ""
+        choices.append(.discard)
+        let index = run(alert)
+        return choices.indices.contains(index) ? choices[index] : .cancel
+    }
+
+    private static func showTiming(_ text: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "누르기 시간이 바뀝니다"
+        alert.informativeText = "저장하면 배치의 모든 키가 공통 롱클릭 타이밍을 씁니다. 확인하기 전에는 저장하지 않습니다."
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 460, height: 240)
+        if let view = scroll.documentView as? NSTextView {
+            view.isEditable = false
+            view.string = text
+        }
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "시간을 바꾸고 저장")
+        alert.addButton(withTitle: "취소").keyEquivalent = escape
+        return run(alert) == 0
+    }
+
+    private static func showFailure(_ reason: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "저장하지 못해 종료하지 않았습니다"
+        alert.informativeText = "\(reason)\n입력한 내용은 그대로 있습니다."
+        alert.addButton(withTitle: "확인")
+        _ = run(alert)
+    }
+
+    /// The position of the chosen button.
+    private static func run(_ alert: NSAlert) -> Int {
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+    }
+}

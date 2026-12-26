@@ -19,7 +19,8 @@ enum FolderLinks {
     }
 
     /// Links to other folders that may open `target` instead, in board order. Both folders must
-    /// have the same climate source, or none, and the key may not be inside `target`.
+    /// have the same climate source, or none, and the key may not be inside `target`, not even by way
+    /// of a multi-action.
     static func candidates(in board: Board, for target: UUID) -> [Link] {
         guard board.folderName(target) != nil else { return [] }
         let source = board.climateSource(target)
@@ -77,7 +78,7 @@ enum FolderLinks {
                 }
                 let origin = board.references(to: folder).first.map {
                     "\(BoardPlace.label(for: $0.page, in: board)) \($0.index + 1)번에서 열림"
-                } ?? "연결 없음"
+                } ?? board.multis(opening: folder).first.map { "다중 동작 ‘\($0.name)’에서 열림" } ?? "연결 없음"
                 let count = uses[origin, default: 0] + 1
                 uses[origin] = count
                 names[folder] = count > 1 ? "\(name) (\(origin), \(count))" : "\(name) (\(origin))"
@@ -121,16 +122,59 @@ enum FolderLinks {
         }
     }
 
+    /// The folder that an action opens, directly or at the end of a multi-action.
+    private static func destination(of action: KeyAction?, in board: Board) -> UUID? {
+        switch action {
+        case .folder(let id)?:
+            return id
+        case .multi(let id)?:
+            if case .folder(let end)? = board.multi(id)?.steps.last?.command { return end }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// The folders that a saved key opens, directly or through multi-actions.
+    private static func destinations(of entry: Entry, in board: Board) -> [UUID] {
+        [false, true].compactMap { isLong in
+            target(of: entry, isLong: isLong)
+                ?? destination(of: isLong ? entry.longAction : entry.action, in: board)
+        }
+    }
+
     /// The folder itself and every folder reachable from it.
     private static func panels(from folder: UUID, in board: Board) -> Set<UUID> {
         var seen: Set = [folder]
         var queue = [folder]
         while let next = queue.popLast() {
             for entry in board.slots(next).compactMap({ $0 }) {
-                for id in [false, true].compactMap({ target(of: entry, isLong: $0) }) where seen.insert(id).inserted {
-                    queue.append(id)
-                }
+                for id in destinations(of: entry, in: board) where seen.insert(id).inserted { queue.append(id) }
             }
+        }
+        return seen
+    }
+
+    /// `target` and every page and folder with a route into it. A key on `target` that opened one of
+    /// these would form a cycle. Unsaved links count in addition to the saved ones they may replace,
+    /// because keys can be saved in any order.
+    static func panels(leadingTo target: UUID, in board: Board, drafts: [FolderUsage.DraftEntry]) -> Set<UUID> {
+        var origins: [UUID: [UUID]] = [:]
+        for panel in board.pages + board.folderIDs {
+            for entry in board.slots(panel).compactMap({ $0 }) {
+                for id in destinations(of: entry, in: board) { origins[id, default: []].append(panel) }
+            }
+        }
+        for item in drafts {
+            for longPress in [false, true] {
+                let action = FolderUsage.action(of: item, longPress: longPress, in: board)
+                if let id = destination(of: action, in: board) { origins[id, default: []].append(item.page) }
+            }
+        }
+        var seen: Set = [target]
+        var queue = [target]
+        while let next = queue.popLast() {
+            for panel in origins[next] ?? [] where seen.insert(panel).inserted { queue.append(panel) }
         }
         return seen
     }

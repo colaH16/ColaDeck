@@ -158,10 +158,7 @@ enum DeckSpec {
 
 @MainActor
 final class EditorModel: ObservableObject {
-    private struct SlotKey: Hashable {
-        var page: UUID
-        var index: Int
-    }
+    private typealias SlotKey = EditorSlot
 
     /// One step from a panel into a folder.
     private struct Step {
@@ -177,11 +174,44 @@ final class EditorModel: ObservableObject {
         var origin: Origin
     }
 
-    /// A save that waits for the user to accept the new timing.
-    private struct PendingSave {
+    private struct KeySave {
         var slot: SlotKey
         var draft: TileDraft
+    }
+
+    /// Saves of one or all keys that wait for the user to accept the new timing.
+    private struct PendingSave {
+        var saves: [KeySave]
         var board: Board
+    }
+
+    /// One key of a save, between the boards without and with it.
+    private struct StagedSave {
+        var slot: SlotKey
+        var before: Board
+        var after: Board
+    }
+
+    private struct StageFailure: Error {
+        var slot: SlotKey
+        var cause: any Error
+    }
+
+    /// An undo or redo that waits for consent, and the state it was asked for.
+    private struct PendingHistory {
+        var isUndo: Bool
+        var serial: Int
+        var board: Board
+        var drafts: [SlotKey: TileDraft]
+    }
+
+    /// What a saved edit does to the unsaved input of the keys it is about.
+    private enum InputEffect {
+        case none
+        /// The key has no input, but its earlier input no longer fits it.
+        case replaces(SlotKey)
+        case discards(SlotKey)
+        case exchanges(SlotKey, SlotKey)
     }
 
     /// The selected draft from before read only emptied it.
@@ -189,6 +219,12 @@ final class EditorModel: ObservableObject {
         let draft: TileDraft
         /// False once visibility or display changed, so that no permission returns unasked.
         var keepsPermissions = true
+    }
+
+    /// Unsaved input set aside when a save found the file unusable, and the board it belongs to.
+    private struct PreservedInput {
+        let board: Board
+        let drafts: [SlotKey: TileDraft]
     }
 
     private enum ReadResult {
@@ -210,9 +246,15 @@ final class EditorModel: ObservableObject {
     /// Set when saving needs consent to common timing. Nothing is saved until it is confirmed.
     @Published var timingComparison: String?
 
+    /// Set when undo or redo would allow more while locked. Nothing changes until it is confirmed.
+    @Published var historyWarning: String?
+
     /// Unsaved input is kept per slot, so changing the selection never discards it.
     /// A shared folder has the same drafts, whichever key opened it.
     @Published private var drafts: [SlotKey: TileDraft] = [:]
+
+    /// Only set while blocked. Kept in memory and apart from the empty board; only its count is shown.
+    @Published private var preservedInput: PreservedInput?
 
     /// Rotated on every committed edit, navigation and profile change to invalidate drags in flight.
     @Published private var dragNonce: String = UUID().uuidString
@@ -220,6 +262,11 @@ final class EditorModel: ObservableObject {
     /// The route from a root page to `page`, which itself is not included.
     @Published private var path: [Step] = []
 
+    @Published private var history = EditorHistory()
+    /// The selected key while an input is opened but not chosen yet. Ends with the selection.
+    @Published private var incompleteSlot: SlotKey?
+
+    private var pendingHistory: PendingHistory?
     private var pendingSave: PendingSave?
     /// Dropped with every commit, revert, selection, navigation and profile change.
     private var removedInputs: RemovedInputs?
@@ -268,23 +315,44 @@ final class EditorModel: ObservableObject {
 
     var draft: TileDraft {
         get { preview ? storedDraft(at: selection) : drafts[key(selection)] ?? storedDraft(at: selection) }
-        set {
-            guard !readOnly else { return }
-            let old = draft
-            let updated = normalized(newValue, replacing: old)
-            if updated.inputChoice != .readOnly {
-                removedInputs = nil
-            } else if updated.visible != old.visible || updated.display != old.display
-                        || updated.serviceDisplay != old.serviceDisplay || updated.serviceLocked != old.serviceLocked
-                        || updated.serviceBasis.origin != old.serviceBasis.origin {
-                removedInputs?.keepsPermissions = false
-            }
-            storeDraft(updated)
-        }
+        set { editDraft(newValue) }
     }
 
-    private func storeDraft(_ updated: TileDraft) {
-        drafts[key(selection)] = updated == storedDraft(at: selection) ? nil : updated
+    /// Changes a caption from its text field. `session` stands for one field while it keeps the focus:
+    /// typing with the same one in a row is a single step to undo. Nil is always a step of its own.
+    func typeCaption(_ text: String, into caption: WritableKeyPath<TileDraft, String>, session: UUID?) {
+        var updated = draft
+        updated[keyPath: caption] = text
+        editDraft(updated, typing: session)
+    }
+
+    private func editDraft(_ newValue: TileDraft, typing: UUID? = nil) {
+        guard !readOnly else { return }
+        let old = draft
+        let updated = normalized(newValue, replacing: old)
+        if updated.inputChoice != .readOnly {
+            removedInputs = nil
+        } else if updated.visible != old.visible || updated.display != old.display
+                    || updated.serviceDisplay != old.serviceDisplay || updated.serviceLocked != old.serviceLocked
+                    || updated.serviceBasis.origin != old.serviceBasis.origin {
+            removedInputs?.keepsPermissions = false
+        }
+        storeDraft(updated, typing: typing)
+    }
+
+    private func storeDraft(_ updated: TileDraft, typing: UUID? = nil) {
+        let slot = key(selection)
+        setDraft(updated == storedDraft(at: selection) ? nil : updated, at: slot, title: "\(slot.index + 1)번 키 편집",
+                 typing: typing)
+    }
+
+    /// Changes unsaved input as one step that can be undone, or as a part of the same typing.
+    private func setDraft(_ updated: TileDraft?, at slot: SlotKey, title: String, typing: UUID? = nil) {
+        let old = drafts[slot]
+        drafts[slot] = updated
+        guard updated != old else { return }
+        dropPendingHistory()
+        history.record(title, .draft(slot, EditorHistory.DraftChange(before: old, after: updated)), typing: typing)
     }
 
     var preview: Bool { profile == .locked }
@@ -296,8 +364,7 @@ final class EditorModel: ObservableObject {
     var isSelectionOccupied: Bool { tile(at: selection) != nil }
     var isDirty: Bool { hasDraft(at: selection) }
     var canSave: Bool {
-        !readOnly && isDirty && draft.isValid && !draft.lacksFace(isNew: !isSelectionOccupied)
-            && !runsMissingMulti(longPress: false) && !runsMissingMulti(longPress: true)
+        !readOnly && isDirty && isReady(draft, at: key(selection))
     }
     var canClear: Bool { !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
 
@@ -307,8 +374,41 @@ final class EditorModel: ObservableObject {
 
     /// Whether this gesture of the draft runs a multi-action that is not in the library.
     func runsMissingMulti(longPress: Bool) -> Bool {
+        runsMissingMulti(draft, longPress: longPress)
+    }
+
+    private func runsMissingMulti(_ draft: TileDraft, longPress: Bool) -> Bool {
         guard case .multi(let id)? = draft.boundAction(longPress: longPress) else { return false }
         return layout.multi(id) == nil
+    }
+
+    private func isReady(_ draft: TileDraft, at slot: SlotKey) -> Bool {
+        draft.isValid && !draft.lacksFace(isNew: layout.slots(slot.page)[slot.index] == nil)
+            && !runsMissingMulti(draft, longPress: false) && !runsMissingMulti(draft, longPress: true)
+    }
+
+    /// Unsaved input of every page and folder, in the order of the board.
+    var draftEntries: [(page: UUID, index: Int, draft: TileDraft)] {
+        ordered(Set(drafts.keys)).compactMap { slot in
+            drafts[slot].map { (page: slot.page, index: slot.index, draft: $0) }
+        }
+    }
+
+    /// Where input is not saved, including a key whose input is not chosen yet.
+    var unsavedLocations: [String] {
+        var slots = Set(drafts.keys)
+        if let incompleteSlot { slots.insert(incompleteSlot) }
+        return ordered(slots).map { location($0) }
+    }
+
+    private func ordered(_ slots: Set<SlotKey>) -> [SlotKey] {
+        (layout.pages + layout.folderIDs).flatMap { page in
+            slots.filter { $0.page == page }.sorted { $0.index < $1.index }
+        }
+    }
+
+    private func location(_ slot: SlotKey) -> String {
+        BoardPlace.location(of: slot.index, on: slot.page, in: layout)
     }
 
     /// The name of a page or folder.
@@ -331,7 +431,15 @@ final class EditorModel: ObservableObject {
     func select(_ index: Int) {
         guard isSlot(index), index != selection else { return }
         removedInputs = nil
+        incompleteSlot = nil
         selection = index
+    }
+
+    /// Marks the selected key while an input is opened but not chosen yet, which blocks saving it.
+    /// Leaving the key only ends the mark. Its unsaved input stays.
+    func setIncomplete(_ incomplete: Bool) {
+        let slot = incomplete && !readOnly ? key(selection) : nil
+        if incompleteSlot != slot { incompleteSlot = slot }
     }
 
     func moveSelection(_ direction: MoveCommandDirection) {
@@ -354,7 +462,9 @@ final class EditorModel: ObservableObject {
     private func selectProfile(_ newProfile: Profile) {
         guard newProfile != profile else { return }
         profile = newProfile
+        incompleteSlot = nil
         dropPendingSave()
+        dropPendingHistory()
         showStart()
         if !isProtected {
             status = EditorStatus(kind: .info, text: preview ? "잠금 미리보기 · 편집하려면 일반으로 돌아가세요." : "편집할 키를 선택하세요.")
@@ -413,9 +523,18 @@ final class EditorModel: ObservableObject {
     }
 
     private func show(_ id: UUID, selecting index: Int = 0) {
+        // Reopening the same slot leaves the inspector's unfinished choice in place.
+        if id != page || index != selection { incompleteSlot = nil }
         page = id
         selection = index
         rotateDragNonce()
+    }
+
+    /// Selects a key on any page or in any folder, keeping the place to return to.
+    private func reveal(_ slot: SlotKey) {
+        guard layout.contains(slot.page), isSlot(slot.index) else { return }
+        if slot.page != page { navigate(to: slot.page) }
+        if slot.page == page { select(slot.index) }
     }
 
     private func showStart() {
@@ -448,11 +567,11 @@ final class EditorModel: ObservableObject {
 
     func addPage() {
         var id: UUID?
-        if commit({ id = try $0.addPage() }), let id { navigate(to: id) }
+        if commit("페이지 추가", { id = try $0.addPage() }), let id { navigate(to: id) }
     }
 
     func setStart(_ id: UUID, locked: Bool) {
-        if commit({ try $0.setStart(id, locked: locked) }) {
+        if commit("기본 페이지 변경", { try $0.setStart(id, locked: locked) }) {
             status = EditorStatus(kind: .success, text: "기본 페이지를 저장했습니다.")
         }
     }
@@ -460,20 +579,30 @@ final class EditorModel: ObservableObject {
     /// Saves a new folder that no key opens yet. With `climate`, it can hold that climate's presets.
     func createFolder(name: String, climate: HABinding? = nil) -> UUID? {
         var id: UUID?
-        guard commit({ id = try $0.createFolder(name: name, climate: climate) }), let id else { return nil }
+        guard commit("폴더 만들기", { id = try $0.createFolder(name: name, climate: climate) }), let id else { return nil }
         status = EditorStatus(kind: .success, text: "‘\(label(for: id))’ 폴더를 만들었습니다.")
         return id
     }
 
     func renameFolder(_ id: UUID, name: String) {
-        guard commit({ try $0.renameFolder(id, name: name) }) else { return }
+        guard commit("폴더 이름 변경", { try $0.renameFolder(id, name: name) }) else { return }
         status = EditorStatus(kind: .success, text: "폴더 이름을 ‘\(label(for: id))’(으)로 바꿨습니다.")
     }
 
-    /// Fails while a saved key still opens the folder. Unsaved links to it are dropped.
+    /// Fails while a key, saved or not, still opens the folder, or while a key in it has unsaved input.
     func deleteFolder(_ id: UUID) {
         let name = label(for: id)
-        guard commit({ try $0.deleteFolder(id) }) else { return }
+        if !readOnly {
+            guard !hasDraftReference(to: id) else {
+                _ = reject("저장하지 않은 키가 ‘\(name)’ 폴더를 사용합니다. 먼저 저장하거나 되돌리세요.")
+                return
+            }
+            guard !drafts.keys.contains(where: { $0.page == id }) else {
+                _ = reject("‘\(name)’ 폴더 안에 저장하지 않은 키가 있습니다. 먼저 저장하거나 되돌리세요.")
+                return
+            }
+        }
+        guard commit("폴더 삭제", { try $0.deleteFolder(id) }) else { return }
         status = EditorStatus(kind: .success, text: "‘\(name)’ 폴더를 삭제했습니다.")
     }
 
@@ -489,14 +618,14 @@ final class EditorModel: ObservableObject {
         guard layout == expected else {
             return reject("배치가 바뀌어 저장하지 않았습니다. 다시 확인하고 고르세요.")
         }
-        guard commit(change) else { return false }
+        guard commit("폴더 연결 변경", change) else { return false }
         showStart()
         status = EditorStatus(kind: .success, text: "폴더 연결을 바꿨습니다.")
         return true
     }
 
     /// Saves reviewed press timing for the whole board, only if the board is still `expected`.
-    /// Keys keep their own settings, and unsaved input stays as it is.
+    /// Keys keep their own settings, and unsaved input stays as it is. A setting is no step to undo.
     @discardableResult
     func applyTiming(_ settings: LongPressSettings, expected: Board) -> Bool {
         guard !readOnly else {
@@ -516,11 +645,12 @@ final class EditorModel: ObservableObject {
             status = EditorStatus(kind: .info, text: "누르기 시간이 이미 같습니다.")
             return true
         }
-        let saved = commit { next in
+        let saved = commit(nil) { next in
             next.timing = settings
             next.usesCommonTiming = true
         }
         guard saved else { return false }
+        history.keepTiming(settings)
         status = EditorStatus(kind: .success, text: "누르기 시간을 저장했습니다.")
         return true
     }
@@ -554,7 +684,7 @@ final class EditorModel: ObservableObject {
                                   text: isBoardError ? Self.message(for: error) : ElgatoText.message(for: error))
             return false
         }
-        guard commit({ $0 = next }) else { return false }
+        guard commit("Elgato 가져오기", { $0 = next }) else { return false }
         navigate(to: first)
         status = EditorStatus(kind: .success, text: "Elgato 설정을 새 페이지로 가져왔습니다.")
         return true
@@ -573,7 +703,7 @@ final class EditorModel: ObservableObject {
         }
         let slot = key(selection)
         let name = Self.copyName(for: label(for: source), avoiding: layout.folderIDs.compactMap(layout.folderName))
-        let saved = commit { next in
+        let saved = commit("폴더 복사", input: .replaces(slot)) { next in
             let copy = try next.duplicateFolder(source, name: name)
             if longPress {
                 entry.longAction = .folder(copy)
@@ -622,7 +752,8 @@ final class EditorModel: ObservableObject {
             return true
         }
         let failure = "다중 동작의 이름과 단계를 확인하세요. 이동할 폴더 안의 키가 이 다중 동작을 쓰면 저장할 수 없습니다."
-        guard commit(failure: failure, { try $0.saveMulti(list) }) else { return false }
+        let title = original == nil ? "다중 동작 만들기" : "다중 동작 저장"
+        guard commit(title, failure: failure, { try $0.saveMulti(list) }) else { return false }
         let count = layout.multiReferences(to: list.id).count
         let verb = original == nil ? "만들었습니다" : "저장했습니다"
         let scope = count == 0 ? "" : " 연결된 \(count)곳에 모두 적용됩니다."
@@ -632,7 +763,7 @@ final class EditorModel: ObservableObject {
 
     /// Fails while a saved key still runs it. Unsaved links to it are dropped.
     func deleteMulti(_ id: UUID) {
-        guard let list = layout.multi(id), commit({ try $0.deleteMulti(id) }) else { return }
+        guard let list = layout.multi(id), commit("다중 동작 삭제", { try $0.deleteMulti(id) }) else { return }
         status = EditorStatus(kind: .success, text: "‘\(list.name)’ 다중 동작을 삭제했습니다.")
     }
 
@@ -654,7 +785,7 @@ final class EditorModel: ObservableObject {
         let copy = MultiAction(name: Self.copyName(for: source.name, avoiding: layout.multis.map(\.name)),
                                steps: source.steps)
         if longPress { entry.longAction = .multi(copy.id) } else { entry.action = .multi(copy.id) }
-        let saved = commit { next in
+        let saved = commit("다중 동작 복사", input: .replaces(slot)) { next in
             try next.saveMulti(copy)
             try next.set(entry, at: slot.index, on: slot.page)
         }
@@ -821,38 +952,100 @@ final class EditorModel: ObservableObject {
 
     func saveDraft() {
         guard canSave else { return }
-        dropPendingSave()
         let slot = key(selection)
+        guard incompleteSlot != slot else {
+            _ = rejectIncomplete(slot)
+            return
+        }
+        dropPendingSave()
         let current = draft
-        if current.kind == .regular, current.discord?.action.temporary == true, current.longAction != nil {
-            _ = reject("누르는 동안만 적용되는 Discord 키에는 길게 동작을 함께 쓸 수 없습니다.")
+        if mixesHoldAndLong(current) {
+            _ = reject(Self.holdMessage)
             return
         }
-        if !layout.usesCommonTiming, needsCommonTiming(current, replacing: layout.slots(slot.page)[slot.index]) {
-            var next = layout
-            do {
-                try apply(current, at: slot, switchingTiming: true, to: &next)
-            } catch {
-                status = EditorStatus(kind: .failure, text: Self.message(for: error))
-                return
-            }
-            pendingSave = PendingSave(slot: slot, draft: current, board: layout)
-            timingComparison = TimingComparison.text(board: layout, saving: next, at: slot.index, on: slot.page)
-            status = EditorStatus(kind: .info, text: "바뀌는 누르기 시간을 확인하세요. 아직 저장하지 않았습니다.")
-            return
-        }
-        write(current, at: slot)
+        save([KeySave(slot: slot, draft: current)])
     }
 
-    /// Saves the reviewed draft together with the switch to common timing.
+    /// Saves the unsaved input of every page and folder at once, or none of it. False while anything
+    /// is left unsaved, also when only the new timing still has to be confirmed.
+    @discardableResult
+    func saveAll() -> Bool {
+        guard diagnostic == nil, pendingSave == nil, timingComparison == nil, historyWarning == nil else { return false }
+        guard !drafts.isEmpty || incompleteSlot != nil else { return true }
+        guard !readOnly else {
+            if isProtected {
+                status = protectedStatus
+                return false
+            }
+            return reject("잠금 미리보기에서는 저장할 수 없습니다. ‘배치 편집’으로 돌아가세요.")
+        }
+        if let incompleteSlot { return rejectIncomplete(incompleteSlot) }
+
+        let saves = ordered(Set(drafts.keys)).compactMap { slot in
+            drafts[slot].map { KeySave(slot: slot, draft: $0) }
+        }
+        for save in saves {
+            let isMixed = mixesHoldAndLong(save.draft)
+            guard isMixed || !isReady(save.draft, at: save.slot) else { continue }
+            reveal(save.slot)
+            let reason = isMixed ? Self.holdMessage : saveBlock(awaitsAction: false)?.text
+            return reject("\(location(save.slot)): \(reason ?? "설정을 확인하세요.") 아무 키도 저장하지 않았습니다.")
+        }
+        // The key edited last is saved last, so it is also the first one to be undone.
+        let sorted = saves.enumerated().sorted { first, second in
+            (history.lastEdit(of: first.element.slot), first.offset)
+                < (history.lastEdit(of: second.element.slot), second.offset)
+        }
+        return save(sorted.map { $0.element }, isAll: true)
+    }
+
+    private static let holdMessage = "누르는 동안만 적용되는 Discord 키에는 길게 동작을 함께 쓸 수 없습니다."
+
+    private func mixesHoldAndLong(_ draft: TileDraft) -> Bool {
+        draft.kind == .regular && draft.discord?.action.temporary == true && draft.longAction != nil
+    }
+
+    private func rejectIncomplete(_ slot: SlotKey) -> Bool {
+        reject("\(location(slot)): 고르던 동작을 마저 정하거나 되돌린 뒤 저장하세요.")
+    }
+
+    /// Asks for consent first if the board has to switch to common timing.
+    @discardableResult
+    private func save(_ saves: [KeySave], isAll: Bool = false) -> Bool {
+        let timed = layout.usesCommonTiming ? [] : saves.filter {
+            needsCommonTiming($0.draft, replacing: layout.slots($0.slot.page)[$0.slot.index])
+        }
+        guard let steps = staged(saves, switchingTiming: !timed.isEmpty, isAll: isAll) else { return false }
+        guard let shown = timed.last, let next = steps.last?.after else { return write(steps) }
+        pendingSave = PendingSave(saves: saves, board: layout)
+        timingComparison = comparison(for: shown.slot, saving: next, with: saves)
+        status = EditorStatus(kind: .info, text: "바뀌는 누르기 시간을 확인하세요. 아직 저장하지 않았습니다.")
+        return false
+    }
+
+    /// Compares in full for one key, and names the others that are saved with it.
+    private func comparison(for slot: SlotKey, saving next: Board, with saves: [KeySave]) -> String {
+        let text = TimingComparison.text(board: layout, saving: next, at: slot.index, on: slot.page)
+        let others = saves.map(\.slot).filter { $0 != slot }
+        guard !others.isEmpty else { return text }
+        let lines = others.map { other in
+            let entry = next.slots(other.page)[other.index]
+            let note = entry?.cancelOverride.map { " · 초과 취소: 이 키만 \($0 ? "사용" : "사용 안 함")" } ?? ""
+            return "\(location(other)) ‘\(entry?.tile.listName ?? "")’\(note)"
+        }
+        return "\(text)\n\n함께 저장할 키 \(others.count)개\n\n\(lines.joined(separator: "\n"))"
+    }
+
+    /// Saves the reviewed drafts together with the switch to common timing.
     func confirmTimingChange() {
         guard let pending = pendingSave else { return }
         dropPendingSave()
-        guard !readOnly, pending.board == layout, drafts[pending.slot] == pending.draft else {
+        guard !readOnly, pending.board == layout, pending.saves.allSatisfy({ drafts[$0.slot] == $0.draft }) else {
             _ = reject("확인하는 동안 내용이 바뀌어 저장하지 않았습니다. 다시 저장하세요.")
             return
         }
-        write(pending.draft, at: pending.slot, switchingTiming: true)
+        guard let steps = staged(pending.saves, switchingTiming: true, isAll: pending.saves.count > 1) else { return }
+        write(steps)
     }
 
     /// The draft stays unsaved.
@@ -910,12 +1103,78 @@ final class EditorModel: ObservableObject {
         try board.set(entry, at: slot.index, on: slot.page)
     }
 
-    private func write(_ draft: TileDraft, at slot: SlotKey, switchingTiming: Bool = false) {
-        let old = layout.slots(slot.page)[slot.index]
-        guard commit({ try apply(draft, at: slot, switchingTiming: switchingTiming, to: &$0) }) else { return }
-        drafts[slot] = nil
-        let verb = old != nil ? "저장했습니다" : "추가했습니다"
-        status = EditorStatus(kind: .success, text: "\(slot.index + 1)번 키를 \(verb).")
+    /// Applies the drafts one after another to copies of the board, and explains why if that fails.
+    private func staged(_ saves: [KeySave], switchingTiming: Bool, isAll: Bool) -> [StagedSave]? {
+        do {
+            return try stage(saves, switchingTiming: switchingTiming)
+        } catch {
+            let failure = error as? StageFailure
+            var text = Self.message(for: failure?.cause ?? error)
+            if isAll, let slot = failure?.slot {
+                reveal(slot)
+                text = "\(location(slot)): \(text) 아무 키도 저장하지 않았습니다."
+            }
+            status = EditorStatus(kind: .failure, text: text)
+            return nil
+        }
+    }
+
+    /// Keeps the given order, except that a key which only fits after another one waits for it.
+    private func stage(_ saves: [KeySave], switchingTiming: Bool) throws -> [StagedSave] {
+        var waiting = saves, board = layout
+        var steps: [StagedSave] = []
+        while !waiting.isEmpty {
+            var failure: StageFailure?
+            var fitting: (position: Int, board: Board)?
+            for (position, save) in waiting.enumerated() {
+                var next = board
+                do {
+                    try apply(save.draft, at: save.slot, switchingTiming: switchingTiming, to: &next)
+                    fitting = (position, next)
+                    break
+                } catch {
+                    failure = failure ?? StageFailure(slot: save.slot, cause: error)
+                }
+            }
+            guard let applied = fitting else {
+                if let failure { throw failure }
+                break
+            }
+            let previous = board
+            board = applied.board
+            steps.append(StagedSave(slot: waiting.remove(at: applied.position).slot, before: previous, after: board))
+            // Saved one by one, the first key could withdraw a permission from the next one as well.
+            for index in waiting.indices {
+                let save = waiting[index]
+                waiting[index].draft = Self.settled(save.draft, at: save.slot, from: previous, to: board) ?? save.draft
+            }
+        }
+        return steps
+    }
+
+    /// Saves all steps at once. Each of them can be undone on its own, without its unsaved input.
+    @discardableResult
+    private func write(_ steps: [StagedSave]) -> Bool {
+        guard let first = steps.first, let last = steps.last, persist(last.after) else { return false }
+        let wasOccupied = layout.slots(first.slot.page)[first.slot.index] != nil
+        let input = drafts
+        publish(last.after)
+        for step in steps {
+            drafts[step.slot] = nil
+            history.removeDrafts(at: step.slot)
+        }
+        let saved = Set(steps.map(\.slot))
+        let effects = draftChanges(since: input).filter { !saved.contains($0.key) }
+        history.dropRedo()
+        for step in steps where step.before != step.after {
+            var change = EditorHistory.BoardChange(before: step.before, after: step.after, slot: step.slot)
+            if step.slot == last.slot { change.drafts = effects }
+            history.record("\(step.slot.index + 1)번 키 저장", .board(change))
+        }
+        let text = steps.count > 1 ? "키 \(steps.count)개를 모두 저장했습니다."
+            : "\(first.slot.index + 1)번 키를 \(wasOccupied ? "저장했습니다" : "추가했습니다")."
+        status = EditorStatus(kind: .success, text: text)
+        return true
     }
 
     /// The climate of a key whose long press is left at the default.
@@ -936,20 +1195,23 @@ final class EditorModel: ObservableObject {
     func clearSelection() {
         guard canClear else { return }
         let slot = key(selection)
-        let saved = commit { next in
+        let saved = commit("\(slot.index + 1)번 키 비우기", input: .discards(slot)) { next in
             try next.set(nil, at: slot.index, on: slot.page)
         }
         guard saved else { return }
-        drafts[slot] = nil
+        incompleteSlot = nil
         status = EditorStatus(kind: .success, text: "\(slot.index + 1)번 키를 비웠습니다.")
     }
 
     func revertDraft() {
         guard !readOnly else { return }
         removedInputs = nil
-        drafts[key(selection)] = nil
+        incompleteSlot = nil
+        let slot = key(selection)
+        setDraft(nil, at: slot, title: "\(slot.index + 1)번 키 입력 취소")
     }
 
+    /// Reads the board again and gives up all unsaved input, including preserved input.
     func reload() {
         switch Self.read(load) {
         case .loaded(let saved):
@@ -959,13 +1221,170 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// How many keys have input that waits for the board to become readable again.
+    var preservedInputCount: Int { preservedInput?.drafts.count ?? 0 }
+
+    /// Tries to leave the blocked state without giving up preserved input.
+    func retryLoad() {
+        guard diagnostic != nil else { return }
+        guard let input = preservedInput else { return reload() }
+        switch Self.read(load) {
+        case .loaded(let saved):
+            restore(input, isCurrent: saved == input.board)
+        case .failed(let failure):
+            block(failure, keeping: input)
+        }
+    }
+
+    /// Brings preserved input back with its own board. If the file now holds another board, this is
+    /// the same conflict as any other outside change: nothing can be saved until the user reloads.
+    private func restore(_ input: PreservedInput, isCurrent: Bool) {
+        replaceLayout(input.board, drafts: input.drafts, isProtected: !isCurrent, status: isCurrent
+            ? EditorStatus(kind: .info, text: "배치를 다시 불러오고 저장하지 않은 입력 \(input.drafts.count)곳을 되살렸습니다.")
+            : Self.conflictStatus)
+    }
+
+    // MARK: Undo and redo
+
+    /// What undo would take back, or nil while it is unavailable.
+    var undoTitle: String? { canTravel ? history.nextUndo?.title : nil }
+    var redoTitle: String? { canTravel ? history.nextRedo?.title : nil }
+
+    private var canTravel: Bool {
+        !readOnly && pendingSave == nil && timingComparison == nil && historyWarning == nil
+    }
+
+    /// Takes back the last change of unsaved input, or else the last saved edit. Never runs or reverses
+    /// what a key did.
+    func undo() { travel(isUndo: true) }
+
+    func redo() { travel(isUndo: false) }
+
+    func confirmHistory() {
+        guard let pending = pendingHistory else { return dropPendingHistory() }
+        dropPendingHistory()
+        let step = pending.isUndo ? history.nextUndo : history.nextRedo
+        guard step?.serial == pending.serial, pending.board == layout, pending.drafts == drafts else {
+            _ = reject("확인하는 동안 내용이 바뀌어 적용하지 않았습니다. 다시 시도하세요.")
+            return
+        }
+        travel(isUndo: pending.isUndo, isConfirmed: true)
+    }
+
+    func cancelHistory() {
+        guard pendingHistory != nil || historyWarning != nil else { return }
+        dropPendingHistory()
+        status = EditorStatus(kind: .info, text: "취소했습니다. 배치와 입력은 그대로입니다.")
+    }
+
+    private func dropPendingHistory() {
+        pendingHistory = nil
+        if historyWarning != nil { historyWarning = nil }
+    }
+
+    private func travel(isUndo: Bool, isConfirmed: Bool = false) {
+        guard canTravel else {
+            if isProtected { status = protectedStatus }
+            return
+        }
+        guard let step = isUndo ? history.nextUndo : history.nextRedo else { return }
+        let target: SlotKey?
+        switch step.change {
+        case .draft(let slot, let change):
+            let (current, restored) = isUndo ? (change.after, change.before) : (change.before, change.after)
+            guard layout.contains(slot.page), drafts[slot] == current else {
+                if isUndo { history.removeDrafts(at: slot) } else { history.dropRedo() }
+                _ = reject("그사이 입력이 바뀌어 적용하지 않았습니다.")
+                return
+            }
+            if !isConfirmed, let restored, widensLock(restored, replacing: current, stored: storedEntry(slot, in: layout)) {
+                return askForHistory(step, isUndo: isUndo)
+            }
+            drafts[slot] = restored
+            target = slot
+        case .board(let change):
+            let (current, restored) = isUndo ? (change.after, change.before) : (change.before, change.after)
+            guard layout == current else {
+                history = EditorHistory()
+                _ = reject("배치가 바뀌어 이전 단계를 적용할 수 없습니다.")
+                return
+            }
+            let input = restoredInput(change, isUndo: isUndo)
+            // Unsaved input is never dropped just because its page or link would be gone.
+            let blocked = input.filter {
+                Self.missesTarget($0.value, at: $0.key, in: restored) && !Self.missesTarget($0.value, at: $0.key, in: layout)
+            }
+            if let slot = ordered(Set(blocked.keys)).first {
+                _ = reject("\(location(slot))의 저장하지 않은 입력이 필요로 하는 항목입니다. 먼저 저장하거나 되돌리세요.")
+                return
+            }
+            if !isConfirmed, widensLock(change, to: restored, isUndo: isUndo) {
+                return askForHistory(step, isUndo: isUndo)
+            }
+            guard persist(restored) else { return }
+            drafts = input
+            publish(restored)
+            target = isUndo ? change.slot : change.destination ?? change.slot
+        }
+        if isUndo { history.finishUndo() } else { history.finishRedo() }
+        removedInputs = nil
+        incompleteSlot = nil
+        if let target { reveal(target) }
+        slotRevision += 1
+        status = EditorStatus(kind: .success, text: "\(isUndo ? "실행 취소" : "다시 실행"): \(step.title)")
+    }
+
+    private func askForHistory(_ step: EditorHistory.Step, isUndo: Bool) {
+        pendingHistory = PendingHistory(isUndo: isUndo, serial: step.serial, board: layout, drafts: drafts)
+        historyWarning = """
+        ‘\(step.title)’ 단계를 \(isUndo ? "되돌리면" : "다시 실행하면") 잠금 중에 보이거나 쓸 수 있는 항목이 늘어날 수 있습니다.
+        계속할까요?
+        """
+    }
+
+    /// The unsaved input that belongs to the other side of a saved edit. Newer input stays.
+    private func restoredInput(_ change: EditorHistory.BoardChange, isUndo: Bool) -> [SlotKey: TileDraft] {
+        var input = drafts
+        func exchange() {
+            guard let first = change.slot, let second = change.destination else { return }
+            let moved = input[first]
+            input[first] = input[second]
+            input[second] = moved
+        }
+        if isUndo { exchange() }
+        for (slot, draft) in change.drafts {
+            let (current, restored) = isUndo ? (draft.after, draft.before) : (draft.before, draft.after)
+            if input[slot] == current { input[slot] = restored }
+        }
+        if !isUndo { exchange() }
+        return input
+    }
+
+    private func storedEntry(_ slot: SlotKey, in board: Board) -> Entry? {
+        board.slots(slot.page)[slot.index]
+    }
+
+    /// Whether input would get a permission that neither the input it replaces nor the saved key has.
+    private func widensLock(_ draft: TileDraft, replacing current: TileDraft?, stored: Entry?) -> Bool {
+        let known = [current?.entry, stored].compactMap { $0 }.reduce(LockGrants()) { $0.union(LockGrants($1)) }
+        return LockGrants(draft.entry).exceeds(known)
+    }
+
+    private func widensLock(_ change: EditorHistory.BoardChange, to board: Board, isUndo: Bool) -> Bool {
+        if LockGrants(board).exceeds(LockGrants(layout)) { return true }
+        return change.drafts.contains { slot, draft in
+            let (current, restored) = isUndo ? (draft.after, draft.before) : (draft.before, draft.after)
+            return restored.map { widensLock($0, replacing: current, stored: storedEntry(slot, in: board)) } ?? false
+        }
+    }
+
     // MARK: Drag and drop
 
     func dragPayload(for index: Int) -> String {
         "coladeck-key/\(dragNonce)/\(profile.rawValue)/\(page)/\(index)"
     }
 
-    /// Moves a key to an empty slot. In a climate folder, keys may also trade places,
+    /// Moves a key to an empty slot, or lets two keys trade places. Unsaved input goes with its key,
     /// and Back stays where it is.
     func acceptDrop(_ items: [String], at destination: Int) -> Bool {
         guard !readOnly else {
@@ -980,19 +1399,16 @@ final class EditorModel: ObservableObject {
             return reject("빈 키는 옮길 수 없습니다.")
         }
         let swaps = tile(at: destination) != nil
-        if layout.climateSource(page) != nil {
-            guard slots[source]?.kind != .back, slots[destination]?.kind != .back else {
-                return reject("뒤로 키는 옮길 수 없습니다.")
-            }
-        } else if swaps {
-            return reject("\(destination + 1)번 키는 이미 사용 중입니다. 빈 칸에 놓으세요.")
+        guard slots[source]?.kind != .back, slots[destination]?.kind != .back else {
+            return reject("뒤로 키는 옮길 수 없습니다.")
         }
         guard swaps || !hasDraft(at: destination) else {
             return reject("\(destination + 1)번 칸에 저장하지 않은 입력이 있습니다.")
         }
 
         let from = key(source), to = key(destination)
-        let saved = commit { next in
+        let title = swaps ? "\(source + 1)번·\(destination + 1)번 키 교환" : "\(source + 1)번 키 이동"
+        let saved = commit(title, input: .exchanges(from, to)) { next in
             if swaps {
                 try next.swapSlots(source, destination, on: from.page)
             } else {
@@ -1001,9 +1417,7 @@ final class EditorModel: ObservableObject {
         }
         guard saved else { return false }
 
-        let moved = drafts[from]
-        drafts[from] = drafts[to]
-        drafts[to] = moved
+        incompleteSlot = nil
         selection = destination
         slotRevision += 1
         status = EditorStatus(
@@ -1028,7 +1442,9 @@ final class EditorModel: ObservableObject {
 
     /// Applies a change to a copy and publishes it only after the save succeeds.
     /// `failure` replaces the general message if the board refuses the change.
-    private func commit(failure: String? = nil, _ change: (inout Board) throws -> Void) -> Bool {
+    /// The change can be undone as one step, unless it has no title.
+    private func commit(_ title: String?, failure: String? = nil, input effect: InputEffect = .none,
+                        _ change: (inout Board) throws -> Void) -> Bool {
         guard !readOnly else {
             if isProtected { status = protectedStatus }
             return false
@@ -1041,14 +1457,54 @@ final class EditorModel: ObservableObject {
             status = EditorStatus(kind: .failure, text: failure ?? Self.message(for: error))
             return false
         }
+        guard persist(next) else { return false }
 
+        let previous = layout, input = drafts
+        publish(next)
+        var step = EditorHistory.BoardChange(before: previous, after: next)
+        step.drafts = draftChanges(since: input)
+        switch effect {
+        case .none:
+            break
+        case .replaces(let slot):
+            step.slot = slot
+            history.removeDrafts(at: slot)
+        case .discards(let slot):
+            step.slot = slot
+            step.drafts[slot] = input[slot].map { EditorHistory.DraftChange(before: $0, after: nil) }
+            drafts[slot] = nil
+            history.removeDrafts(at: slot)
+        case .exchanges(let first, let second):
+            step.slot = first
+            step.destination = second
+            let moved = drafts[first]
+            drafts[first] = drafts[second]
+            drafts[second] = moved
+            history.exchangeDrafts(first, second)
+        }
+        if let title, previous != next { history.record(title, .board(step)) }
+        return true
+    }
+
+    /// How the last saved edit changed the unsaved input.
+    private func draftChanges(since input: [SlotKey: TileDraft]) -> [SlotKey: EditorHistory.DraftChange] {
+        var changes: [SlotKey: EditorHistory.DraftChange] = [:]
+        for (slot, before) in input where drafts[slot] != before {
+            changes[slot] = EditorHistory.DraftChange(before: before, after: drafts[slot])
+        }
+        return changes
+    }
+
+    /// Saves a board over the current one, only if the file still holds the current one.
+    private func persist(_ next: Board) -> Bool {
         do {
             try store.save(next, replacing: layout)
+            return true
         } catch {
             // Only inspect again on failure. The store verified the snapshot under its writer lock.
             switch Self.read(load) {
             case .failed(let failure):
-                block(failure)
+                block(failure, keeping: drafts.isEmpty ? nil : PreservedInput(board: layout, drafts: drafts))
             case .loaded(let current) where current == layout:
                 status = EditorStatus(kind: .failure, text: "저장하지 못했습니다. 이전 배치를 유지합니다.")
             case .loaded:
@@ -1057,13 +1513,16 @@ final class EditorModel: ObservableObject {
             }
             return false
         }
+    }
 
+    /// Shows a board that was just saved.
+    private func publish(_ next: Board) {
         let previous = layout
+        dropPendingHistory()
         layout = next
         removeStaleDrafts(replacing: previous)
         rotateDragNonce()
         revalidatePath()
-        return true
     }
 
     private static func message(for error: any Error) -> String {
@@ -1099,80 +1558,109 @@ final class EditorModel: ObservableObject {
     /// Whether this commit hid the folder key of a draft, which ends its permission as in `Board`.
     /// Compares folders and not slots, because a drop moves the drafts only after the commit.
     /// A permission given later, even while the key is still hidden, is a new one and stays.
-    private func losesServicePermission(_ draft: TileDraft, at slot: SlotKey, replacing previous: Board) -> Bool {
+    private static func losesServicePermission(_ draft: TileDraft, at slot: SlotKey,
+                                               from previous: Board, to next: Board) -> Bool {
         guard draft.serviceLocked, draft.kind == .folder else { return false }
         // The permission may also come from the saved key, which opened another folder.
         let saved = previous.slots(slot.page)[slot.index]
         let inherited = saved?.serviceLocked == true ? saved?.child : nil
         return [draft.child, inherited].compactMap { $0 }.contains {
-            Self.showsFolderKey(for: $0, in: previous) && !Self.showsFolderKey(for: $0, in: layout)
+            showsFolderKey(for: $0, in: previous) && !showsFolderKey(for: $0, in: next)
         }
+    }
+
+    private static func isMissing(_ action: KeyAction?, in board: Board) -> Bool {
+        switch action {
+        case .folder(let id)?: return !board.contains(id)
+        case .multi(let id)?: return board.multi(id) == nil
+        default: return false
+        }
+    }
+
+    /// Whether the board lacks the page of this input, or something the input links to.
+    private static func missesTarget(_ draft: TileDraft, at slot: SlotKey, in board: Board) -> Bool {
+        !board.contains(slot.page) || !(draft.child.map(board.contains) ?? true)
+            || isMissing(draft.action, in: board) || isMissing(draft.longAction, in: board)
     }
 
     /// Drops input for removed panels, and links to removed folders or multi-actions and withdrawn
-    /// permissions in the remaining input.
+    /// permissions in the remaining input. Earlier input that could be undone is treated the same.
     private func removeStaleDrafts(replacing previous: Board) {
-        func isMissing(_ action: KeyAction?) -> Bool {
-            switch action {
-            case .folder(let id)?: return !layout.contains(id)
-            case .multi(let id)?: return layout.multi(id) == nil
-            default: return false
-            }
-        }
+        let next = layout
         for (slot, draft) in drafts {
-            guard layout.contains(slot.page), draft.child.map(layout.contains) ?? true else {
-                drafts[slot] = nil
-                continue
-            }
-            var updated = draft
-            if isMissing(draft.action) { updated.action = nil }
-            if isMissing(draft.longAction) {
-                // Falls back to the saved choice, so no default folder is added in its place.
-                if let saved = layout.slots(slot.page)[slot.index],
-                   saved.action == draft.action || Self.sameTarget(saved.action, draft.action) {
-                    updated.longAction = saved.longAction
-                    updated.suppressDefaultLong = saved.suppressDefaultLong
-                    updated.cancelOverride = TileDraft(entry: saved).cancelOverride
-                } else {
-                    updated.longAction = nil
-                    updated.suppressDefaultLong = updated.hasBuiltInLong
-                    updated.cancelOverride = nil
-                }
-            }
-            if losesServicePermission(draft, at: slot, replacing: previous) { updated.serviceLocked = false }
-            if updated != draft {
-                updated.settleService(replacing: draft)
-                drafts[slot] = updated
+            let updated = Self.settled(draft, at: slot, from: previous, to: next)
+            if updated != draft { drafts[slot] = updated }
+        }
+        history.settleDrafts(in: next) { Self.settled($1, at: $0, from: previous, to: next) }
+    }
+
+    /// Input after another edit was saved, or nil if its key cannot be there anymore.
+    private static func settled(_ draft: TileDraft, at slot: SlotKey,
+                                from previous: Board, to next: Board) -> TileDraft? {
+        guard next.contains(slot.page), draft.child.map(next.contains) ?? true else { return nil }
+        var updated = draft
+        if isMissing(draft.action, in: next) { updated.action = nil }
+        if isMissing(draft.longAction, in: next) {
+            // Falls back to the saved choice, so no default folder is added in its place.
+            if let saved = next.slots(slot.page)[slot.index],
+               saved.action == draft.action || sameTarget(saved.action, draft.action) {
+                updated.longAction = saved.longAction
+                updated.suppressDefaultLong = saved.suppressDefaultLong
+                updated.cancelOverride = TileDraft(entry: saved).cancelOverride
+            } else {
+                updated.longAction = nil
+                updated.suppressDefaultLong = updated.hasBuiltInLong
+                updated.cancelOverride = nil
             }
         }
+        if losesServicePermission(draft, at: slot, from: previous, to: next) { updated.serviceLocked = false }
+        guard updated != draft else { return draft }
+        updated.settleService(replacing: draft)
+        return updated
+    }
+
+    /// Steps from before no longer fit a board that was read again.
+    private func forgetHistory() {
+        dropPendingHistory()
+        history = EditorHistory()
+        incompleteSlot = nil
     }
 
     private func replaceLayout(_ newLayout: Board, message: String) {
+        replaceLayout(newLayout, drafts: [:], isProtected: false, status: EditorStatus(kind: .info, text: message))
+    }
+
+    private func replaceLayout(_ newLayout: Board, drafts newDrafts: [SlotKey: TileDraft], isProtected protects: Bool,
+                               status newStatus: EditorStatus) {
         dropPendingSave()
+        forgetHistory()
         layout = newLayout
         path = []
         page = preview ? newLayout.lockedStart : newLayout.normalStart
-        drafts = [:]
-        isProtected = false
+        drafts = newDrafts
+        preservedInput = nil
+        isProtected = protects
         slotRevision += 1
         rotateDragNonce()
-        status = EditorStatus(kind: .info, text: message)
+        status = newStatus
         // Published last, so observers never see an unblocked stale board.
         if diagnostic != nil { diagnostic = nil }
     }
 
-    /// Drops the board and all input. The diagnostic is published first, so the
-    /// device stops before observers see the empty layout.
-    private func block(_ failure: BoardDiagnostic) {
+    /// Drops the board and all input, except that `input` is set aside. The diagnostic is published
+    /// first, so the device stops before observers see the empty layout.
+    private func block(_ failure: BoardDiagnostic, keeping input: PreservedInput? = nil) {
         isProtected = true
         diagnostic = failure
         dropPendingSave()
+        forgetHistory()
         let empty = Board(first: [])
         layout = empty
         path = []
         page = empty.normalStart
         selection = 0
         drafts = [:]
+        preservedInput = input
         rotateDragNonce()
         status = Self.blockedStatus
     }

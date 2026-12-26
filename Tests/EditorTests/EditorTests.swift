@@ -17,12 +17,13 @@ struct EditorTests {
         try check(EditorModel(store: store), store, url)
     }
 
+    // AC-052. No self-drops, stale drags or moves across profiles.
     @Test func dragRejectsReplayAndCrossProfileMoves() throws {
         try usingStore { model, store, _ in
             let original = model.layout
             let first = model.dragPayload(for: 0)
             #expect(!model.acceptDrop(["external"], at: 4))
-            #expect(!model.acceptDrop([first], at: 1))
+            #expect(!model.acceptDrop([first], at: 0))
             model.activeProfile = .locked
             #expect(!model.acceptDrop([first], at: 4))
             model.activeProfile = .normal

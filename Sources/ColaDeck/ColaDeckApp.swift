@@ -10,7 +10,7 @@ struct ColaDeckApp: App {
 
     var body: some Scene {
         Window("ColaDeck", id: "editor") {
-            Editor(model: editor, device: device)
+            Editor(model: editor, device: device, session: device.editorSession)
                 .frame(minWidth: 960, minHeight: 640)
                 .environment(\.multiTester, device.multiTest)
         }

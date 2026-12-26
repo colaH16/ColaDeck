@@ -351,7 +351,7 @@ struct ServiceDraftTests {
         }
     }
 
-    @Test func deletedFolderLinkRevealsNoState() throws {
+    @Test func removedFolderLinkRevealsNoState() throws {
         try using { model, _ in
             let folder = try #require(model.createFolder(name: "폴더"))
             var draft = model.draft
@@ -360,7 +360,15 @@ struct ServiceDraftTests {
             draft.bind(mute, longPress: true)
             model.draft = draft
             #expect(model.draft.effectiveService == nil)
+            // AC-046. The unsaved link keeps the folder until it is removed.
+            let linked = model.draft
             model.deleteFolder(folder)
+            #expect(model.layout.contains(folder) && model.draft == linked)
+            #expect(model.draft.effectiveService == nil)
+            bind(model, nil)
+            #expect(model.draft.effectiveService == nil)
+            model.deleteFolder(folder)
+            #expect(!model.layout.contains(folder))
             #expect(model.draft.action == nil && model.draft.longAction == mute)
             #expect(model.draft.effectiveService == nil)
         }

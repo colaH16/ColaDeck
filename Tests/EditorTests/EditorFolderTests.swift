@@ -188,9 +188,12 @@ struct EditorFolderTests {
             #expect(model.tile(at: 2)?.title == "함께")
             #expect(try store.load() == model.layout)
 
-            // Only climate folders let keys trade places.
+            // AC-052. Ordinary folders let keys trade places too, but never with Back.
             save(model, at: 1) { $0.title = "다른" }
-            #expect(!model.acceptDrop([model.dragPayload(for: 1)], at: 2))
+            #expect(!model.acceptDrop([model.dragPayload(for: 1)], at: 0))
+            #expect(!model.acceptDrop([model.dragPayload(for: 0)], at: 9))
+            #expect(model.acceptDrop([model.dragPayload(for: 1)], at: 2))
+            #expect(model.tile(at: 1)?.title == "함께" && model.tile(at: 2)?.title == "다른")
             #expect(model.acceptDrop([model.dragPayload(for: 1)], at: 9))
         }
     }
@@ -257,11 +260,29 @@ struct EditorFolderTests {
             model.renameFolder(unused, name: "새 이름")
             #expect(model.label(for: unused) == "새 이름")
 
-            // Deleting the open folder returns to where it was opened, and drops unsaved links to it.
+            // AC-046. An unsaved link keeps the folder, and so does unsaved input inside it.
             model.select(8)
             model.draft.title = "연결 예정"
             model.draft.action = .folder(unused)
             model.navigate(to: unused)
+            model.select(2)
+            model.draft.title = "안쪽 입력"
+            let linked = model.layout
+            model.deleteFolder(unused)
+            #expect(model.layout == linked && model.status.kind != .success)
+            #expect(model.page == unused && model.draft.title == "안쪽 입력")
+            model.follow(0)
+            #expect(model.page == root && model.selection == 8)
+            #expect(model.draft.title == "연결 예정" && model.draft.action == .folder(unused))
+
+            model.draft.action = nil
+            model.navigate(to: unused)
+            model.deleteFolder(unused)
+            #expect(model.layout == linked && model.hasDraft(at: 2))
+
+            // Once both are resolved, deleting the open folder returns to where it was opened.
+            model.select(2)
+            model.revertDraft()
             model.deleteFolder(unused)
             #expect(model.page == root && model.selection == 8)
             #expect(model.draft.title == "연결 예정" && model.draft.action == nil)

@@ -8,6 +8,7 @@ struct BoardFailureView: View {
 
     @State private var unlocked = false
     @State private var outcome: DiagnosticCopier.Outcome?
+    @State private var confirmsDiscard = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -26,6 +27,17 @@ struct BoardFailureView: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: diagnostic.id) { outcome = nil }
+        .onChange(of: unlocked) { if !unlocked { confirmsDiscard = false } }
+        .confirmationDialog("보관 중인 입력 \(model.preservedInputCount)곳을 버릴까요?",
+                            isPresented: $confirmsDiscard, titleVisibility: .visible) {
+            Button("버리고 다시 불러오기", role: .destructive) {
+                guard isUnlocked() else { return }
+                model.reload()
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("배치를 다시 열지 못해도 입력은 사라지며, 되돌릴 수 없습니다.")
+        }
         .task {
             while !Task.isCancelled {
                 let current = ConsoleSession.current() == .unlocked
@@ -46,10 +58,24 @@ struct BoardFailureView: View {
         .frame(maxHeight: 230)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.3)))
         .accessibilityLabel("진단 내용")
+        let preserved = model.preservedInputCount
+        if preserved > 0 {
+            HStack(spacing: 10) {
+                Label("저장하지 않은 입력 \(preserved)곳을 보관 중입니다. 앱을 종료하면 사라집니다.", systemImage: "tray.full.fill")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("버리고 다시 불러오기…", role: .destructive) {
+                    guard isUnlocked() else { return }
+                    confirmsDiscard = true
+                }
+                .fixedSize()
+            }
+        }
         HStack(spacing: 10) {
-            Button("다시 불러오기") {
+            Button(preserved > 0 ? "입력 유지하고 다시 불러오기" : "다시 불러오기") {
                 guard isUnlocked() else { return }
-                model.reload()
+                model.retryLoad()
             }
             .buttonStyle(.borderedProminent)
             Button("진단 내용 복사") {

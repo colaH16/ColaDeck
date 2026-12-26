@@ -407,6 +407,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     @Published private(set) var pressed = Set<Int>()
     lazy var editor = EditorModel(store: BoardStore(url: URL.applicationSupportDirectory
         .appending(path: "ColaDeck/board.json")))
+    /// Kept here with the model, so that closing the window loses nothing.
+    let editorSession = EditorSession()
+    private let quitGuard = QuitGuard.alerts()
+    private var isReviewingQuit = false
     let home = HomeAssistant()
     let discord = DiscordClient()
     let obs = OBSClient()
@@ -577,7 +581,20 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         home.systemDidWake()
     }
 
+    /// The app goes on in the menu bar, with all unsaved input.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Another request to quit can arrive while the first one is still being answered.
+    private func mayQuit() -> Bool {
+        guard !isReviewingQuit else { return false }
+        isReviewingQuit = true
+        defer { isReviewingQuit = false }
+        return quitGuard.allowsQuit(editor)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Nothing has been shut down yet, so the app can simply go on.
+        guard isTerminating || mayQuit() else { return .terminateCancel }
         // Every path below ends the app, and shutting Discord down can take a while.
         isTerminating = true
         cancelMulti()

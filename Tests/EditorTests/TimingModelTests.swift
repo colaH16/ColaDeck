@@ -171,7 +171,7 @@ struct TimingModelTests {
                 #expect(entry.longAction == .previousPage && entry.cancelOverride == nil, "\(index)")
             }
 
-            // Deleting a folder removes the unsaved long press that opens it.
+            // AC-046. An unsaved long press keeps its folder and its setting until it is removed.
             model.select(8)
             var draft = model.draft
             draft.title = "임시"
@@ -181,6 +181,11 @@ struct TimingModelTests {
             model.draft = draft
             #expect(model.draft.cancelOverride == false)
             model.deleteFolder(folder)
+            #expect(model.layout.contains(folder) && model.draft.longAction == .folder(folder))
+            #expect(model.draft.title == "임시" && model.draft.cancelOverride == false)
+            model.draft.bind(nil, longPress: true)
+            model.deleteFolder(folder)
+            #expect(!model.layout.contains(folder))
             #expect(model.draft.title == "임시" && model.draft.longAction == nil && model.draft.cancelOverride == nil)
         }
     }
