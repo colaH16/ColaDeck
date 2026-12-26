@@ -29,6 +29,19 @@ struct MultiTestCheck {
     let deviceNotice: @MainActor (UUID, String, Bool) -> String?
     let isReady: @MainActor (DeckService) -> Bool
 
+    /// Whether macOS runs this command only with the accessibility permission, granted or not.
+    static func needsAccessibility(_ command: MultiCommand) -> Bool {
+        switch command {
+        case .shortcut, .local(.shortcut, wait: _): true
+        case .local(.media(let media), wait: _):
+            switch media {
+            case .playPause, .previous, .next: true
+            case .volumeUp, .volumeDown, .mute: false
+            }
+        case .local, .ha, .discord, .obs, .delay, .folder, .page: false
+        }
+    }
+
     func problem(in list: MultiAction) -> Problem? {
         for (index, step) in list.steps.enumerated() {
             if let reason = reason(step, after: list.steps.prefix(index)) { return Problem(index: index, reason: reason) }
@@ -43,17 +56,13 @@ struct MultiTestCheck {
             case .current: return Self.currentApp
             case .application(let id, _):
                 if isOwn(id) { return Self.ownApp }
-                return permission
+                return permission(for: step.command)
             }
         case .shortcut(_, openedBy: let source):
             if case .local(.app(let path), wait: _)? = earlier.first(where: { $0.id == source })?.command,
                isOwn(appID(path)) { return Self.ownApp }
-            return permission
-        case .local(.media(let media), wait: _):
-            switch media {
-            case .playPause, .previous, .next: return permission
-            case .volumeUp, .volumeDown, .mute: return nil
-            }
+            return permission(for: step.command)
+        case .local(.media, wait: _): return permission(for: step.command)
         case .local(let action, wait: _):
             // A step that may fail does not stop the list, so it does not stop the test either.
             return step.continueOnFailure || canOpen(action) ? nil : Self.notOpenable
@@ -64,7 +73,9 @@ struct MultiTestCheck {
         }
     }
 
-    private var permission: String? { canPostEvents() ? nil : ShortcutFailure.permission.rawValue }
+    private func permission(for command: MultiCommand) -> String? {
+        !Self.needsAccessibility(command) || canPostEvents() ? nil : ShortcutFailure.permission.rawValue
+    }
 
     private func isOwn(_ id: String?) -> Bool {
         guard let id, let ownID else { return false }
@@ -149,7 +160,6 @@ final class MultiTester: ObservableObject {
         fileprivate(set) var message = "테스트 실행 중…"
         fileprivate(set) var isRunning = true
 
-        var needsPermission: Bool { steps.values.contains(.blocked(ShortcutFailure.permission.rawValue)) }
         var hasProblem: Bool { steps.values.contains { $0.isProblem } }
 
         /// Nil for a step that this test does not know.
@@ -335,6 +345,11 @@ struct MultiTestBar: View {
     let list: MultiAction
     let canRun: Bool
 
+    /// Depends on the steps alone, so the button is there before a test and whatever its result.
+    var showsAccessibilitySettings: Bool {
+        list.steps.contains { MultiTestCheck.needsAccessibility($0.command) }
+    }
+
     private var skipsNavigation: Bool {
         switch list.steps.last?.command {
         case .folder?, .page?: true
@@ -354,7 +369,7 @@ struct MultiTestBar: View {
                     .help("남은 단계를 실행하지 않습니다. 이미 실행한 단계는 되돌리지 않습니다.")
                 if tester.isRunning { ProgressView().controlSize(.small) }
                 Spacer(minLength: 0)
-                if tester.report?.needsPermission == true { AccessibilitySettingsButton() }
+                if showsAccessibilitySettings { AccessibilitySettingsButton() }
             }
             .controlSize(.small)
             if let report = tester.report {

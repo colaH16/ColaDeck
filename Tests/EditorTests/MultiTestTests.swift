@@ -130,11 +130,12 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
         #expect(desk.calls == [refused.id, blocked.id])
         #expect(report.steps[refused.id] == .failed("거부됨"))
         #expect(report.text(for: last.id) == "실행 안 함" && report.text(for: UUID()) == nil)
-        #expect(report.message.hasPrefix("테스트 중단 · 2단계 중단") && report.needsPermission)
+        #expect(report.steps[blocked.id] == .blocked(ShortcutFailure.permission.rawValue))
+        #expect(report.message.hasPrefix("테스트 중단 · 2단계 중단"))
 
         desk.results = [:]
         await desk.finish(list(refused, last))
-        #expect(desk.tester.report?.message == "테스트 완료" && desk.tester.report?.needsPermission == false)
+        #expect(desk.tester.report?.message == "테스트 완료" && desk.tester.report?.hasProblem == false)
     }
 
     @Test func stopEndsTheTestForGood() async {
@@ -190,7 +191,9 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
         desk.refusal = nil
         desk.problem = .init(index: 1, reason: ShortcutFailure.permission.rawValue)
         desk.tester.start(draft)
-        #expect(desk.tester.report?.needsPermission == true && desk.tester.report?.steps.count == 1)
+        #expect(desk.tester.report?.steps.count == 1)
+        #expect(desk.tester.report?.steps[draft.steps[1].id] == .blocked(ShortcutFailure.permission.rawValue))
+        #expect(desk.tester.report?.message.contains("2단계: \(ShortcutFailure.permission.rawValue)") == true)
         desk.tester.start(list(media()))
         #expect(desk.peersMade == 0 && desk.runner.key == nil && !desk.tester.isRunning)
     }
@@ -310,6 +313,55 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
         await desk.finish(list(safari, shortcut(after: safari)))
         #expect(mac.opened == ["Safari.app"] && mac.posts.isEmpty)
         #expect(desk.tester.report?.hasProblem == true)
+    }
+}
+
+@MainActor struct MultiTestBarTests {
+    private let desk = Desk()
+
+    private func shows(_ list: MultiAction) -> Bool {
+        MultiTestBar(tester: desk.tester, list: list, canRun: true).showsAccessibilitySettings
+    }
+    private func media(_ action: MediaAction) -> MultiStep {
+        MultiStep(command: .local(.media(action), wait: false))
+    }
+
+    @Test func stepsThatSendKeysShowTheSettingsBeforeAnyTest() {
+        let safari = app()
+        #expect(shows(list(shortcut(to: .current))))
+        #expect(shows(list(shortcut(to: .application(bundleID: "test.demo", path: "/Demo.app")))))
+        #expect(shows(list(safari, shortcut(after: safari))))
+        for action in [MediaAction.playPause, .previous, .next] { #expect(shows(list(media(action))), "\(action)") }
+        #expect(desk.tester.report == nil)
+    }
+
+    @Test func otherStepsDoNotShowTheSettings() {
+        #expect(!shows(list()))
+        for action in [MediaAction.volumeUp, .volumeDown, .mute] { #expect(!shows(list(media(action))), "\(action)") }
+        #expect(!shows(list(app(), delay(), MultiStep(command: .ha(UUID(), "light.desk", .on)),
+                            MultiStep(command: .obs(.startRecord)), MultiStep(command: .discord(.mute)),
+                            MultiStep(command: .folder(UUID())))))
+    }
+
+    @Test func settingsFollowTheDraft() {
+        var draft = list(delay(), media(.next), media(.mute))
+        #expect(shows(draft), "One step is enough")
+        draft.steps[1].command = .local(.media(.volumeUp), wait: false)
+        #expect(!shows(draft), "The last such step was replaced")
+        draft.steps.append(shortcut(to: .current))
+        #expect(shows(draft))
+        draft.steps.removeLast()
+        #expect(!shows(draft), "The last such step was removed")
+    }
+
+    @Test func resultsDoNotChangeTheSettings() async {
+        let volume = media(.volumeUp)
+        let without = list(volume, delay()), with = list(media(.next), delay())
+        desk.results[volume.id] = .blocked(ShortcutFailure.permission.rawValue)
+        await desk.finish(without)
+        #expect(desk.tester.report?.hasProblem == true && !shows(without))
+        await desk.finish(with)
+        #expect(desk.tester.report?.message == "테스트 완료" && shows(with))
     }
 }
 
