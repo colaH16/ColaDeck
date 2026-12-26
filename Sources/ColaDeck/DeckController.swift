@@ -409,6 +409,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         .appending(path: "ColaDeck/board.json")))
     /// Kept here with the model, so that closing the window loses nothing.
     let editorSession = EditorSession()
+    let menuBar = MenuBarController()
     private let quitGuard = QuitGuard.alerts()
     private var isReviewingQuit = false
     let home = HomeAssistant()
@@ -465,6 +466,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         launcher.notice = { [weak self] message in self?.status = message }
+        menuBar.install(for: self)
         // Load the board before anything else can start.
         protection = editor.$diagnostic.sink { [weak self] failure in
             guard let self else { return }

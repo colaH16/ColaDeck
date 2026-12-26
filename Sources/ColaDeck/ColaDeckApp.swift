@@ -9,26 +9,29 @@ struct ColaDeckApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
+        // Here instead of in the window, because the menu bar needs it even if the window never appears.
+        let _ = device.menuBar.onOpenEditor { [openWindow] in openWindow(id: "editor") }
+
         Window("ColaDeck", id: "editor") {
             Editor(model: editor, device: device, session: device.editorSession)
                 .frame(minWidth: 960, minHeight: 640)
                 .environment(\.multiTester, device.multiTest)
+                .background(EditorWindowAnchor(menuBar: device.menuBar).frame(width: 0, height: 0))
         }
         .defaultSize(width: 1040, height: 690)
         .windowResizability(.contentMinSize)
-
-        MenuBarExtra("ColaDeck", systemImage: "square.grid.3x3.fill") {
-            Button("키 배치 편집…") {
-                openWindow(id: "editor")
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            .keyboardShortcut("e")
-            Text(device.status)
-            Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: editor) }
-                .disabled(device.stopping)
-            Divider()
-            Button("ColaDeck 종료") { NSApp.terminate(nil) }
-                .keyboardShortcut("q")
-        }
     }
+}
+
+/// Only restore the editor when it is minimized. Other app windows keep their own state.
+private struct EditorWindowAnchor: NSViewRepresentable {
+    let menuBar: MenuBarController
+
+    func makeNSView(context: Context) -> NSView {
+        let anchor = NSView(frame: .zero)
+        menuBar.editorAnchor = anchor
+        return anchor
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
