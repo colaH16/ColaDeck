@@ -25,6 +25,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var status = ""
         var isConnected = false
         var stopping = false
+        /// Lost the device and trying to get it back. Goes before the other two, which can change with every attempt.
+        var recovering = false
+        var isBoardBlocked = false
+        var command: DeckUSBCommand { DeckUSBCommand(isConnected: isConnected, recovering: recovering) }
+        var canPerform: Bool { command.isEnabled(stopping: stopping, isBoardBlocked: isBoardBlocked) }
     }
 
     let menu = NSMenu()
@@ -34,10 +39,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var showWindow: @MainActor () -> Void = {}
     private var device: @MainActor () -> Device = { Device() }
     private var toggle: @MainActor () -> Void = {}
+    private var stopRecovery: @MainActor () -> Void = {}
     private var item: NSStatusItem?
     private var changes: AnyCancellable?
     private var lastEvent: TimeInterval?
-    private var displayedConnection = false
+    private var displayedCommand = DeckUSBCommand.connect
     weak var editorAnchor: NSView?
 
     /// `activate` brings the app forward and returns whether the editor may be shown now.
@@ -61,9 +67,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.showWindow = showWindow
     }
 
-    func follow(_ device: @escaping @MainActor () -> Device, toggle: @escaping @MainActor () -> Void) {
+    func follow(_ device: @escaping @MainActor () -> Device, toggle: @escaping @MainActor () -> Void,
+                stopRecovery: @escaping @MainActor () -> Void) {
         self.device = device
         self.toggle = toggle
+        self.stopRecovery = stopRecovery
         refresh()
     }
 
@@ -72,10 +80,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         follow({ [weak controller] in
             guard let controller else { return Device() }
             return Device(status: controller.status, isConnected: controller.isConnected,
-                          stopping: controller.stopping)
+                          stopping: controller.stopping, recovering: controller.recovering,
+                          isBoardBlocked: controller.editor.isProtected)
         }, toggle: { [weak controller] in
             guard let controller else { return }
             controller.toggle(editor: controller.editor)
+        }, stopRecovery: { [weak controller] in
+            controller?.stopRecovery()
         })
         // Sent before the change, so read it one turn later. The main queue also runs while the menu is open.
         changes = controller.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -126,9 +137,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc func toggleDevice() {
         let current = device()
-        // The menu label may be one queue turn behind a disconnect. Never invert the command.
-        guard !current.stopping, current.isConnected == displayedConnection else { return }
-        toggle()
+        // The menu label may be one queue turn behind the device. Never run a command other than the shown one.
+        guard current.canPerform else { return }
+        displayedCommand.perform(current: current.command, stopRecovery: stopRecovery, toggle: toggle)
     }
 
     /// The item has a menu only while it is open. Otherwise a primary click would open it, too.
@@ -143,10 +154,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     func refresh() {
         let current = device()
-        displayedConnection = current.isConnected
+        displayedCommand = current.command
         statusLine.title = current.status
-        toggleLine.title = current.isConnected ? "USB 반납" : "MK.2 연결"
-        toggleLine.isEnabled = !current.stopping
+        toggleLine.title = displayedCommand.title
+        toggleLine.isEnabled = current.canPerform
     }
 
     private static func activateApp() -> Bool {

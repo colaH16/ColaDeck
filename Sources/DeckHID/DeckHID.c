@@ -1,9 +1,12 @@
 // DeckHID.c - link with IOKit and CoreFoundation.
 #include "DeckHID.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/hid/IOHIDLib.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 enum { kVendor = 0x0fd9, kProduct = 0x0080, kKeys = 15,
        kMaxReport = 1024, kSlots = 32, kFeatureLen = 32, kOutputLen = 1024,
@@ -15,7 +18,9 @@ struct CDHID {
     CFRunLoopRef loop;
     uint8_t *input;
     CFIndex inputSize;
+    uint64_t entryID; // of the registry service; never reused until a reboot
     bool opened, scheduled, failed, removed;
+    bool suspect; // an error that a pending removal could explain
     int head, count;
     int lengths[kSlots];
     uint64_t timestamps[kSlots];
@@ -63,7 +68,7 @@ static bool setMatching(IOHIDManagerRef manager) {
     return ok;
 }
 
-static int openDevice(CDHID *d) {
+static int findDevice(CDHID *d) {
     d->loop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
     d->manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!d->manager || !setMatching(d->manager)) return 4;
@@ -77,6 +82,35 @@ static int openDevice(CDHID *d) {
     if (set) CFRelease(set);
     if (n != 1) return n == 0 ? 1 : 2;
 
+    // Without an ID, only the removal callback can confirm a removal.
+    io_service_t service = IOHIDDeviceGetService(d->device);
+    if (!service || IORegistryEntryGetRegistryEntryID(service, &d->entryID) != KERN_SUCCESS)
+        d->entryID = 0;
+    return 0;
+}
+
+CDHID *cd_find(int *status) {
+    CDHID *d = calloc(1, sizeof *d);
+    int s = d ? findDevice(d) : 4;
+    if (s != 0 && d) { cd_close(d); d = NULL; }
+    if (status) *status = s;
+    return d;
+}
+
+int cd_serial(CDHID *d, uint8_t *bytes, int capacity) {
+    if (!d || !d->device || !bytes || capacity <= 0) return 0;
+    CFTypeRef prop = IOHIDDeviceGetProperty(d->device, CFSTR(kIOHIDSerialNumberKey));
+    if (!prop || CFGetTypeID(prop) != CFStringGetTypeID()) return 0;
+    CFStringRef serial = (CFStringRef)prop;
+    CFIndex length = CFStringGetLength(serial), used = 0;
+    if (length < 1 || length > capacity) return 0;
+    CFIndex converted = CFStringGetBytes(serial, CFRangeMake(0, length), kCFStringEncodingASCII,
+                                         0, false, bytes, capacity, &used);
+    return converted == length && used == length ? (int)used : 0;
+}
+
+int cd_start(CDHID *d) {
+    if (!d || !d->device || d->opened || d->input || !CFEqual(d->loop, CFRunLoopGetCurrent())) return 4;
     CFTypeRef prop = IOHIDDeviceGetProperty(d->device, CFSTR(kIOHIDMaxInputReportSizeKey));
     int size = 0;
     if (!prop || CFGetTypeID(prop) != CFNumberGetTypeID() ||
@@ -98,15 +132,44 @@ static int openDevice(CDHID *d) {
     return 0;
 }
 
-CDHID *cd_open(int *status) {
-    CDHID *d = calloc(1, sizeof *d);
-    int s = d ? openDevice(d) : 4;
-    if (s != 0 && d) { cd_close(d); d = NULL; }
-    if (status) *status = s;
-    return d;
+// True only if the registry answered and no longer has the service of this device.
+// A device plugged in again gets a new ID, so it cannot hide or fake a removal.
+static bool serviceGone(const CDHID *d) {
+    if (!d->entryID) return false;
+    CFMutableDictionaryRef matching = IORegistryEntryIDMatching(d->entryID);
+    if (!matching) return false;
+    io_iterator_t found = IO_OBJECT_NULL;
+    // Consumes `matching`.
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &found) != KERN_SUCCESS) return false;
+    if (!found) return true; // success without an iterator also means no match
+    io_service_t service = IOIteratorNext(found);
+    bool gone = !service && IOIteratorIsValid(found);
+    if (service) IOObjectRelease(service);
+    IOObjectRelease(found);
+    return gone;
+}
+
+// Waits only after an error, and once per error.
+static bool confirmRemoval(CDHID *d) {
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 500000000ull; // 0.5 s
+    while (!d->removed) {
+        if (serviceGone(d)) { d->removed = d->failed = true; break; }
+        if (!d->suspect || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) break;
+        // Delivers a pending removal callback. Without any source it returns at once.
+        if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true) == kCFRunLoopRunFinished) usleep(20000);
+    }
+    d->suspect = false;
+    return d->removed;
+}
+
+bool cd_removed(CDHID *d) {
+    if (!d || !CFEqual(d->loop, CFRunLoopGetCurrent())) return false;
+    if (!d->failed && !d->suspect) return d->removed;
+    return confirmRemoval(d);
 }
 
 int cd_read(CDHID *d, uint8_t *bytes, int capacity, uint64_t *ticks) {
+    if (d && d->failed) d->suspect = true;
     if (!d || d->failed || !bytes || !ticks || capacity <= 0) return -1;
     if (d->count == 0) return 0;
     int length = d->lengths[d->head];
@@ -137,13 +200,15 @@ static bool allowed(bool feature, const uint8_t *b, int length) {
 }
 
 bool cd_write(CDHID *d, bool feature, const uint8_t *bytes, int length) {
-    if (!d || d->removed || !bytes || !allowed(feature, bytes, length)) return false;
+    if (!d || !d->opened || d->removed || !bytes || !allowed(feature, bytes, length)) return false;
     // A failed handle may still clear or restore keys, but nothing else.
-    if (d->failed && (!feature || bytes[1] == kBrightness)) return false;
+    if (d->failed && (!feature || bytes[1] == kBrightness)) { d->suspect = true; return false; }
     // For numbered reports the buffer includes the leading report ID.
-    return IOHIDDeviceSetReport(d->device,
+    bool ok = IOHIDDeviceSetReport(d->device,
         feature ? kIOHIDReportTypeFeature : kIOHIDReportTypeOutput,
         bytes[0], bytes, length) == kIOReturnSuccess;
+    if (!ok) d->suspect = true;
+    return ok;
 }
 
 bool cd_close(CDHID *d) {
@@ -154,8 +219,10 @@ bool cd_close(CDHID *d) {
         IOHIDDeviceRegisterRemovalCallback(d->device, NULL, d);
         IOHIDDeviceUnscheduleFromRunLoop(d->device, d->loop, kCFRunLoopDefaultMode);
     }
-    if (d->opened) // close errors are expected once unplugged
-        ok = IOHIDDeviceClose(d->device, kIOHIDOptionsTypeNone) == kIOReturnSuccess || d->removed;
+    if (d->opened && IOHIDDeviceClose(d->device, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        d->suspect = true;
+        ok = confirmRemoval(d); // close errors are expected once unplugged, but only then
+    }
     if (d->device) CFRelease(d->device);
     if (d->manager) CFRelease(d->manager);
     CFRelease(d->loop);

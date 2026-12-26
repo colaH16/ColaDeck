@@ -51,22 +51,56 @@ final class DeckWorker: @unchecked Sendable {
     private struct Request {
         var stop = false
         var suspended = false
+        /// Stays set after waking, so that a recovery cannot miss a short sleep.
+        var slept = false
         var frame: DeckFrame?
         var hold: HoldQuery?
         var brightness = BrightnessRequest()
     }
 
+    private struct Status {
+        var identity: DeckIdentity?
+        var removed = false
+        var didConnect = false
+        var failed = false
+    }
+
     private let lock = NSLock()
     private var pending = Request()
+    private var status: Status
+    private let expected: DeckIdentity?
+    private let ready: @Sendable (Bool) -> Void
+    private let interrupted: @Sendable () -> Void
     private let notify: @Sendable (DeckEvent) -> Void
     private let done = DispatchSemaphore(value: 0)
 
-    init(notify: @escaping @Sendable (DeckEvent) -> Void) { self.notify = notify }
+    /// With `expected`, only that device is opened, and nothing is input until all keys have been released
+    /// on the finished screen. `ready` is called for such a recovery only, on the worker thread: with false
+    /// once a session's screen is painted and waits for that release, with true when keys work again.
+    init(recovering expected: DeckIdentity? = nil, ready: @escaping @Sendable (Bool) -> Void = { _ in },
+         interrupted: @escaping @Sendable () -> Void = {},
+         notify: @escaping @Sendable (DeckEvent) -> Void) {
+        self.expected = expected
+        self.ready = ready
+        self.interrupted = interrupted
+        self.notify = notify
+        status = Status(identity: expected)
+    }
+
+    /// The device that was opened, or that a recovery is looking for.
+    var identity: DeckIdentity? { lock.withLock { status.identity } }
+    /// The system confirmed that the opened device was unplugged. Final once `.ended` is sent.
+    var removed: Bool { lock.withLock { status.removed } }
+    /// The device was opened for use. Stays true after the end.
+    var didConnect: Bool { lock.withLock { status.didConnect } }
+    /// False from the first failure or `stop()` on. Events still queued at that point must be dropped.
+    var acceptingInput: Bool { lock.withLock { !pending.stop && !status.failed } }
+
     func present(_ frame: DeckFrame) { lock.withLock { pending.frame = frame } }
     func suspend(_ value: Bool) {
         lock.withLock {
             pending.suspended = value
-            if !value { pending.brightness.wake() }
+            if value { pending.slept = true } else { pending.brightness.wake() }
         }
     }
     /// Call before `start()` and for committed changes only.
@@ -107,18 +141,84 @@ final class DeckWorker: @unchecked Sendable {
     // images are left to paint.
     func run(_ device: DeckTransport, session: () -> ConsoleSession, drain: () -> Bool = { true },
              poll: () -> Void = {}, pump: () -> Void) -> USBError? {
-        do { try device.open() }
-        catch { return error as? USBError ?? .connection }
+        do {
+            if let expected {
+                guard try permitted(session) != nil else { return nil }
+                try device.open(matching: expected)
+            } else {
+                try device.open()
+            }
+        } catch {
+            markFailed()
+            return error as? USBError ?? .connection
+        }
+        /// Until a recovery is ready, it may be cut off at any point.
+        var launching = expected != nil
+        /// Set just before the first wipe. A device that was never wiped is closed without a write.
+        var touched = false
         var failure: USBError?
         do {
-            try drive(device, session: session, drain: drain, poll: poll, pump: pump)
+            if launching, device.identity != expected {
+                throw device.identity == nil ? USBError.unidentified : USBError.replacement
+            }
+            // Opening can take long enough for a stop, sleep or lock.
+            if try !launching || permitted(session) != nil {
+                let identity = device.identity
+                lock.withLock {
+                    status.identity = identity
+                    status.didConnect = true
+                }
+                try drive(device, launching: &launching, touched: &touched, session: session,
+                          drain: drain, poll: poll, pump: pump)
+            }
         } catch {
+            markFailed()
             failure = error as? USBError ?? .output
         }
-        do { try device.write(Self.feature(2), feature: true) }
-        catch { if failure == nil { failure = .output } }
+        // Even a recovery that was cut off must not leave its images behind for another user, sleep or app.
+        // The reset carries no content, so it is sent once whatever the stop or console state is.
+        if !launching || touched {
+            do { try device.write(Self.feature(2), feature: true) }
+            catch {
+                markFailed()
+                // An interruption alone would hide that the screen may still show old content.
+                if failure == nil || failure == .interrupted { failure = .output }
+            }
+        }
+        if failure != nil { checkRemoval(device, waiting: failure != .interrupted, drain: drain) }
         if !device.close() { return .close }
         return failure
+    }
+
+    // Cancel held actions before waiting for the removal callback and device close.
+    private func markFailed() {
+        let first = lock.withLock {
+            defer { status.failed = true }
+            return status.didConnect && !status.failed
+        }
+        if first { interrupted() }
+    }
+
+    /// A read or write can fail shortly before the run loop delivers the removal.
+    private func checkRemoval(_ device: DeckTransport, waiting: Bool, drain: () -> Bool) {
+        let deadline = HIDReport.now + 0.1
+        var tries = waiting ? 20 : 0
+        while !device.removed, tries > 0, HIDReport.now < deadline {
+            _ = drain()
+            tries -= 1
+        }
+        let removed = device.removed
+        lock.withLock { status.removed = removed }
+    }
+
+    /// The verified console if a recovery may use the device right now, or nil once it is stopped.
+    private func permitted(_ session: () -> ConsoleSession) throws -> ConsoleSession? {
+        let state = session()
+        // Read after the console, so a change made during that check counts too.
+        let latest = lock.withLock { pending }
+        if latest.stop { return nil }
+        guard !latest.slept, state != .unknown else { throw USBError.interrupted }
+        return state
     }
 
     private static func feature(_ command: UInt8) -> [UInt8] {
@@ -136,8 +236,9 @@ final class DeckWorker: @unchecked Sendable {
     /// Each tick reads input, then paints. A new revision first paints every key whose own face changed.
     /// Only then does it accept input, so no press can act on a layout that was not visible yet.
     /// All other images are painted one per tick, pressed keys first, so a report waits for one image at most.
-    private func drive(_ device: DeckTransport, session: () -> ConsoleSession, drain: () -> Bool,
-                       poll: () -> Void, pump: () -> Void) throws {
+    private func drive(_ device: DeckTransport, launching: inout Bool, touched: inout Bool,
+                       session: () -> ConsoleSession, drain: () -> Bool, poll: () -> Void,
+                       pump: () -> Void) throws {
         var observed: ConsoleSession?
         var generation: UInt64 = 0
         var revision: UInt64?
@@ -155,6 +256,10 @@ final class DeckWorker: @unchecked Sendable {
         var paintedAt: TimeInterval = 0
         var lastProbe: TimeInterval = -1
         var backlight = BrightnessControl()
+        /// When a recovery finished painting the current frame. Nil while anything is left to paint.
+        var shownAt: TimeInterval?
+        /// The generation whose finished screen was reported by a recovery.
+        var announced: UInt64 = 0
 
         func ignore(_ keys: Set<Int>, _ time: TimeInterval) {
             _ = gate.accept(keys, visible: [])
@@ -171,7 +276,8 @@ final class DeckWorker: @unchecked Sendable {
                 let verified = console()
                 // Read after the console, so a change made during that check counts too.
                 let latest = lock.withLock { pending }
-                return (latest, latest.suspended ? .unknown : verified)
+                let asleep = latest.suspended || (launching && latest.slept)
+                return (latest, asleep ? .unknown : verified)
             }
             var (latest, state) = newest()
             let level: Int?
@@ -193,8 +299,84 @@ final class DeckWorker: @unchecked Sendable {
             if let failed = backlight.wrote(level, success: success) { notify(.brightnessFailed(failed)) }
         }
 
+        /// Wipes the screen of the previous session. Call right after verifying `current`.
+        func begin(_ current: ConsoleSession) throws {
+            observed = current
+            generation &+= 1
+            gate.transition()
+            revision = nil
+            // Set first, because a write that reports an error may still have reached the device.
+            touched = true
+            try device.write(Self.feature(5), feature: true)
+            painted = Array(repeating: nil, count: 15)
+            faces = painted
+            backlight.sessionChanged(to: current)
+            notify(.session(current, generation))
+        }
+
+        /// Returns false if the frame or the console changed before the image was complete.
+        func paint(_ index: Int, _ image: Data?, of frame: DeckFrame, in current: ConsoleSession) throws -> Bool {
+            let packets: [[UInt8]]
+            if let image {
+                guard let chunks = MK2Codec.packets(key: index, jpeg: image) else { throw USBError.output }
+                packets = chunks
+            } else {
+                guard let black = MK2Codec.fill(key: index) else { throw USBError.output }
+                packets = [black]
+            }
+            for packet in packets {
+                let state: ConsoleSession? = try launching ? permitted(session) : console()
+                let latest = lock.withLock { pending }
+                guard !latest.stop, latest.frame?.revision == frame.revision, state == current else {
+                    return false
+                }
+                try device.write(packet, feature: image == nil)
+            }
+            painted[index] = image
+            faces[index] = frame.keys[index]?.up
+            return true
+        }
+
+        /// One step of a recovery. Returns true if there is nothing left to do but wait.
+        /// Reports, holds and decorations are dropped without an event: they may be meant for the screen
+        /// before the removal. Only a release of all keys after the last image ends this phase.
+        func recover() throws -> Bool {
+            guard let current = try permitted(session) else { return false }
+            if current != observed { try begin(current) }
+            let request = takeRequest()
+            if backlight.needsCheck(request.brightness) { updateBacklight() }
+
+            let frame = request.frame.flatMap { $0.generation == generation && $0.keys.count == 15 ? $0 : nil }
+            let wanted: [Data?]? = frame?.keys.map { $0?.up }
+            if wanted != painted || frame?.revision != revision { shownAt = nil }
+            while let report = try device.read() {
+                // The time tells a fresh release from one that was buffered while painting.
+                guard let shownAt, MK2Codec.keys(report.bytes)?.isEmpty == true,
+                      report.time > shownAt, report.time <= HIDReport.now else { continue }
+                guard try permitted(session) == current else { return false }
+                // Later reports stay queued and are the first ones that count as input.
+                paintedAt = report.time
+                launching = false
+                ready(true)
+                return false
+            }
+            guard let frame, let wanted else { return true }
+            if shownAt == nil {
+                for index in wanted.indices where painted[index] != wanted[index] {
+                    guard try paint(index, wanted[index], of: frame, in: current) else { return false }
+                }
+                guard try permitted(session) == current else { return false }
+                revision = frame.revision
+                shownAt = HIDReport.now
+                if announced != generation {
+                    announced = generation
+                    ready(false)
+                }
+            }
+            return true
+        }
+
         func tick() throws {
-            defer { if unfinished { poll() } else { pump() } }
             let request = takeRequest()
             // A release from before the threshold may still wait in the run loop, for example after a paint.
             let hold = request.hold.flatMap { drain() ? $0 : nil }
@@ -212,17 +394,7 @@ final class DeckWorker: @unchecked Sendable {
                     backlight.needsCheck(request.brightness) else { return }
             lastProbe = now
             let current = console()
-            if current != observed {
-                observed = current
-                generation &+= 1
-                gate.transition()
-                revision = nil
-                try device.write(Self.feature(5), feature: true)
-                painted = Array(repeating: nil, count: 15)
-                faces = painted
-                backlight.sessionChanged(to: current)
-                notify(.session(current, generation))
-            }
+            if current != observed { try begin(current) }
             // After the wipe and before any paint. A hold being confirmed goes first, because the
             // write would leave time for a release that `drain` has not seen.
             if backlight.needsCheck(request.brightness), hold?.generation != generation { updateBacklight() }
@@ -286,28 +458,6 @@ final class DeckWorker: @unchecked Sendable {
                 return (frame.feedback[index] ?? key?.up, false)
             }
 
-            /// Returns false if the frame or the console changed before the image was complete.
-            func paint(_ index: Int, _ image: Data?) throws -> Bool {
-                let packets: [[UInt8]]
-                if let image {
-                    guard let chunks = MK2Codec.packets(key: index, jpeg: image) else { throw USBError.output }
-                    packets = chunks
-                } else {
-                    guard let black = MK2Codec.fill(key: index) else { throw USBError.output }
-                    packets = [black]
-                }
-                for packet in packets {
-                    let latest = lock.withLock { pending }
-                    guard !latest.stop, latest.frame?.revision == frame.revision, console() == current else {
-                        return false
-                    }
-                    try device.write(packet, feature: image == nil)
-                }
-                painted[index] = image
-                faces[index] = frame.keys[index]?.up
-                return true
-            }
-
             // Stays set if painting is interrupted, so the next tick starts over at once.
             unfinished = true
             let targets = (0..<15).map(target)
@@ -315,7 +465,7 @@ final class DeckWorker: @unchecked Sendable {
             if replacing {
                 // A changed key gets its final image right away, even if that is a decoration.
                 for index in stale where faces[index] != frame.keys[index]?.up {
-                    guard try paint(index, targets[index].image) else { return }
+                    guard try paint(index, targets[index].image, of: frame, in: current) else { return }
                 }
                 stale.removeAll { painted[$0] == targets[$0].image }
                 paintedAt = HIDReport.now
@@ -325,17 +475,27 @@ final class DeckWorker: @unchecked Sendable {
                 targets[index].pressed ? 0 : faces[index] != frame.keys[index]?.up ? 1 : 2
             }
             if let next = stale.min(by: { rank($0) < rank($1) }) {
-                guard try paint(next, targets[next].image) else { return }
+                guard try paint(next, targets[next].image, of: frame, in: current) else { return }
             }
             paintedFeedback = frame.feedback
             paintedPressed = frame.pressed
             unfinished = stale.count > 1
         }
 
+        func step() throws {
+            // An error skips the wait, so the device is closed at once.
+            if launching {
+                if try recover() { pump() }
+            } else {
+                try tick()
+                if unfinished { poll() } else { pump() }
+            }
+        }
+
         while !lock.withLock({ pending.stop }) {
-            try autoreleasepool { try tick() }
+            try autoreleasepool { try step() }
         }
         // Reached only by a normal stop, never after a USB error.
-        updateBacklight(releasing: true)
+        if !launching { updateBacklight(releasing: true) }
     }
 }

@@ -21,6 +21,16 @@ struct QuitGuard {
     let confirmTiming: @MainActor (String) -> Bool
     let report: @MainActor (String) -> Void
 
+    /// Unsaved input of an open settings sheet comes first: its own dialog cannot answer synchronously,
+    /// so this quit is cancelled and `reveal` brings the dialog into view.
+    func allowsQuit(_ model: EditorModel, settings: OpenSettings, reveal: () -> Void) -> Bool {
+        guard !settings.askBeforeQuit() else {
+            reveal()
+            return false
+        }
+        return allowsQuit(model)
+    }
+
     /// False keeps the app running with all input that was not saved.
     func allowsQuit(_ model: EditorModel) -> Bool {
         guard model.needsReview else { return true }
@@ -57,6 +67,39 @@ struct QuitGuard {
         case .failed(let reason): report(reason)
         }
         return false
+    }
+}
+
+// MARK: - Settings sheets
+
+/// A settings sheet whose input is lost if the app quits before it is applied.
+@MainActor
+protocol QuitReviewable: AnyObject {
+    var isDirty: Bool { get }
+    /// Shows the sheet's own question about its unsaved input.
+    func askBeforeQuit()
+}
+
+/// The settings sheet that is open now. It is held weakly and only while it is on screen, so a closed
+/// sheet can never keep the app from quitting.
+@MainActor
+final class OpenSettings {
+    static let shared = OpenSettings()
+
+    private weak var session: (any QuitReviewable)?
+
+    func opened(_ session: any QuitReviewable) { self.session = session }
+
+    /// A sheet can disappear after the next one has appeared, and must not remove that one.
+    func closed(_ session: any QuitReviewable) {
+        if self.session === session { self.session = nil }
+    }
+
+    /// Returns whether the open sheet has unsaved input and now asks about it.
+    func askBeforeQuit() -> Bool {
+        guard let session, session.isDirty else { return false }
+        session.askBeforeQuit()
+        return true
     }
 }
 

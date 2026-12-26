@@ -7,7 +7,7 @@ import SwiftUI
 
 /// The unsaved input of the settings sheet, and every decision about applying or closing it.
 @MainActor
-final class LongPressSession: ObservableObject {
+final class LongPressSession: ObservableObject, QuitReviewable {
     /// The first switch to common timing, waiting for consent to exactly this change.
     struct Transition: Equatable {
         let board: Board
@@ -23,11 +23,16 @@ final class LongPressSession: ObservableObject {
     @Published var draft: LongPressSettings {
         didSet {
             // A press is never judged by a mix of old and new settings.
-            if draft != oldValue { practice.interrupt(at: now()) }
+            if draft != oldValue {
+                notice = nil
+                practice.interrupt(at: now())
+            }
         }
     }
     /// Kept on this Mac, separate from the board. Has no effect until applied.
-    @Published var strength: FeedbackStrength
+    @Published var strength: FeedbackStrength {
+        didSet { if strength != oldValue { notice = nil } }
+    }
     @Published private(set) var savedStrength: FeedbackStrength
     /// The board the user is looking at. Changes are only applied to this one.
     @Published private(set) var board: Board
@@ -74,7 +79,10 @@ final class LongPressSession: ObservableObject {
             applyTiming(closing: closing)
             return
         }
-        saveStrength()
+        guard saveStrength() else {
+            notice = EditorStatus(kind: .failure, text: "표시 세기를 저장하지 못했습니다. 선택한 값은 그대로 있습니다.")
+            return
+        }
         notice = EditorStatus(kind: .success, text: "표시 세기를 적용했습니다.")
         if closing { isFinished = true }
     }
@@ -136,15 +144,23 @@ final class LongPressSession: ObservableObject {
         }
         board = model.layout
         draft = board.timing
-        notice = EditorStatus(kind: .success, text: isStrengthDirty ? "누르기 시간과 표시 세기를 적용했습니다."
+        let changesStrength = isStrengthDirty
+        guard !changesStrength || saveStrength() else {
+            notice = EditorStatus(kind: .failure,
+                                  text: "누르기 시간은 적용했지만 표시 세기는 저장하지 못했습니다. 선택한 값은 그대로 있습니다.")
+            return
+        }
+        notice = EditorStatus(kind: .success, text: changesStrength ? "누르기 시간과 표시 세기를 적용했습니다."
                               : "누르기 시간을 적용했습니다.")
-        saveStrength()
         if closing { isFinished = true }
     }
 
-    private func saveStrength() {
+    /// Returns whether the strength will really be used from now on. Otherwise it stays unsaved input.
+    private func saveStrength() -> Bool {
         strength.save(to: defaults, center: center)
+        guard FeedbackStrength.load(from: defaults) == strength else { return false }
         savedStrength = strength
+        return true
     }
 
     /// Follows a board changed elsewhere, keeping unsaved input. Returns whether it had changed.
@@ -176,6 +192,12 @@ final class LongPressSession: ObservableObject {
         } else {
             isFinished = true
         }
+    }
+
+    /// An open comparison would block the question. Applying shows it again.
+    func askBeforeQuit() {
+        cancelTransition()
+        requestClose()
     }
 
     func close(_ choice: CloseChoice) {
@@ -216,7 +238,8 @@ struct LongPressSettingsView: View {
     }
 
     var body: some View {
-        Group {
+        // Not a Group, which could report appearing and disappearing whenever its content is switched.
+        ZStack {
             // Shown in place, because a second sheet may be dropped while the close dialog goes away.
             if let transition = session.transition {
                 TransitionReview(session: session, transition: transition)
@@ -234,6 +257,8 @@ struct LongPressSettingsView: View {
             Text(session.draft.isValid ? "바꾼 설정을 적용할까요?"
                  : "시간 범위가 올바르지 않아 지금 값은 적용할 수 없습니다. 계속 편집하거나 버리세요.")
         }
+        .onAppear { OpenSettings.shared.opened(session) }
+        .onDisappear { OpenSettings.shared.closed(session) }
         .onChange(of: model.layout) { session.refresh() }
         .onChange(of: session.isFinished) { if session.isFinished { dismiss() } }
         .onChange(of: session.notice) {

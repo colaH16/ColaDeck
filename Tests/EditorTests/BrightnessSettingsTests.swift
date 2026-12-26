@@ -2,6 +2,16 @@ import Foundation
 import Testing
 @testable import ColaDeck
 
+/// Ignores every write except to the `accepted` keys, as if the settings could not be saved.
+/// Used only on the main actor of a single test.
+final class RefusingDefaults: UserDefaults, @unchecked Sendable {
+    var accepted: Set<String> = []
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        if accepted.contains(defaultName) { super.set(value, forKey: defaultName) }
+    }
+}
+
 // AC-027: isolated defaults and a recorded device, never the user's own.
 @MainActor
 struct BrightnessSettingsTests {
@@ -170,6 +180,40 @@ struct BrightnessSettingsTests {
             #expect(FeedbackStrength.load(from: defaults) == .subtle && device.received == [custom])
             #expect(BrightnessSettings.load(from: defaults) == custom && session.notice?.kind == .success)
         }
+    }
+
+    // AC-051
+    @Test func failedSaveKeepsTheInputAndTheSheet() throws {
+        let name = "ColaDeck.Tests." + UUID().uuidString
+        let defaults = try #require(RefusingDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let device = Device()
+        let session = BrightnessSession(defaults: defaults, center: NotificationCenter()) { device.send($0) }
+
+        session.strength = .strong
+        session.requestClose()
+        session.close(.apply)
+        #expect(session.notice?.kind == .failure && !session.isFinished)
+        #expect(session.strength == .strong && session.isStrengthDirty && session.canApply)
+
+        session.draft = custom
+        session.requestClose()
+        session.close(.apply)
+        #expect(session.notice?.kind == .failure && !session.isFinished)
+        #expect(session.draft == custom && session.isBrightnessDirty && session.isStrengthDirty)
+        #expect(device.received.isEmpty)
+
+        // Only the brightness can be saved.
+        defaults.accepted = [BrightnessSettings.key]
+        session.apply(closing: true)
+        #expect(session.notice?.kind == .failure && !session.isFinished)
+        #expect(!session.isBrightnessDirty && session.isStrengthDirty && device.received == [custom])
+
+        // The next attempt sends nothing twice.
+        defaults.accepted.insert(FeedbackStrength.key)
+        session.apply(closing: true)
+        #expect(session.notice?.kind == .success && session.isFinished && !session.isDirty)
+        #expect(FeedbackStrength.load(from: defaults) == .strong && device.received == [custom])
     }
 
     @Test func creatingTheSheetChangesNothing() throws {

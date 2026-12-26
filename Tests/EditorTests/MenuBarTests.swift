@@ -2,7 +2,7 @@ import AppKit
 import Testing
 @testable import ColaDeck
 
-// AC-004, AC-045
+// AC-004, AC-045, AC-050
 // The icon is never installed, so nothing appears in the menu bar and no window, device or service is used.
 
 @MainActor
@@ -17,7 +17,8 @@ private final class Calls {
             return self.mayShow
         })
         result.onOpenEditor { self.log.append("window") }
-        result.follow({ self.device }, toggle: { self.log.append("toggle") })
+        result.follow({ self.device }, toggle: { self.log.append("toggle") },
+                      stopRecovery: { self.log.append("stop recovery") })
         return result
     }
 }
@@ -99,6 +100,16 @@ struct MenuBarTests {
         #expect(calls.log == ["toggle", "toggle"])
     }
 
+    @Test func cannotConnectWithProtectedBoard() {
+        let calls = Calls(), menuBar = calls.controller()
+        calls.device.isBoardBlocked = true
+        menuBar.toggleDevice()
+        menuBar.refresh()
+        #expect(!menuBar.menu.items[2].isEnabled)
+        menuBar.toggleDevice()
+        #expect(calls.log.isEmpty)
+    }
+
     @Test func staleMenuDoesNotInvertTheConnectionCommand() {
         let calls = Calls(), menuBar = calls.controller()
         calls.device.isConnected = true
@@ -108,6 +119,50 @@ struct MenuBarTests {
         calls.device.isConnected = false
         menuBar.toggleDevice()
         #expect(calls.log.isEmpty)
+    }
+
+    // Each attempt can connect and release the device, which must not take the stop command away.
+    @Test(arguments: [false, true], [false, true])
+    func recoveryIsStoppedInsteadOfToggled(isConnected: Bool, stopping: Bool) {
+        let calls = Calls(), menuBar = calls.controller(), line = menuBar.menu.items[2]
+        calls.device = .init(status: "복구 중…", isConnected: isConnected, stopping: stopping, recovering: true)
+        menuBar.refresh()
+        #expect(line.title == "자동 복구 중지" && line.isEnabled)
+        #expect(menuBar.menu.items[1].title == "복구 중…" && calls.log.isEmpty)
+        // The next attempt has already begun or ended, but the command is still the same.
+        calls.device.isConnected.toggle()
+        menuBar.toggleDevice()
+        #expect(calls.log == ["stop recovery"])
+
+        calls.device = .init(status: "USB 연결 안 됨")
+        menuBar.refresh()
+        #expect(line.title == "MK.2 연결" && line.isEnabled)
+        menuBar.toggleDevice()
+        #expect(calls.log == ["stop recovery", "toggle"])
+    }
+
+    @Test(arguments: [false, true])
+    func staleStopNeitherConnectsNorDisconnects(_ isConnected: Bool) {
+        let calls = Calls(), menuBar = calls.controller()
+        calls.device.recovering = true
+        menuBar.refresh()
+        // The recovery has succeeded or given up, but the menu still offers to stop it.
+        calls.device = .init(status: "", isConnected: isConnected)
+        menuBar.toggleDevice()
+        #expect(calls.log.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func staleToggleDoesNotStopARecovery(_ isConnected: Bool) {
+        let calls = Calls(), menuBar = calls.controller()
+        calls.device.isConnected = isConnected
+        menuBar.refresh()
+        calls.device.recovering = true
+        menuBar.toggleDevice()
+        #expect(calls.log.isEmpty)
+        menuBar.refresh()
+        menuBar.toggleDevice()
+        #expect(calls.log == ["stop recovery"])
     }
 
     @Test func menuDoesNotKeepItsOwnerAlive() {

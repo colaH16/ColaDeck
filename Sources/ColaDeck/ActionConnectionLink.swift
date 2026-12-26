@@ -42,7 +42,8 @@ extension LinkedService {
 // MARK: - View
 
 /// Leads from the action of one gesture to the settings of its service. Only reads the clients: nothing
-/// connects, runs or changes the key, and the settings open only with the button.
+/// connects, runs or changes the key, and the settings open only with the button. They open directly over the
+/// key instead of in the settings hub, so closing them leads back to the same search and unfinished choice.
 @MainActor
 struct ActionConnectionLink: View {
     let service: ActionService
@@ -81,7 +82,7 @@ struct ActionConnectionLink: View {
         case .quota:
             Button("AI 사용량 설정…") { opened = route }
                 .controlSize(.small)
-                .help("계정별 사용량 출처를 확인하고 바꿉니다. 창을 열어도 새로 조회하지 않습니다.")
+                .help("계정별 사용량 출처를 확인하고 바꿉니다. 창을 열어도 새로 조회하지 않으며, 닫으면 이 키로 돌아옵니다.")
         }
     }
 
@@ -120,7 +121,7 @@ private struct ServiceLink<Client: ObservableObject>: View {
                     .controlSize(.small)
                     .fixedSize()
                     .accessibilityLabel("\(service.title) 연결 설정 열기")
-                    .help("\(service.title) 연결 설정을 엽니다. 창을 열어도 자동으로 연결하지 않습니다.")
+                    .help("\(service.title) 연결 설정을 엽니다. 창을 열어도 자동으로 연결하지 않으며, 닫으면 이 키로 돌아옵니다.")
             }
             if let note = service.assignmentNote(state) { SettingsNote(note) }
         }

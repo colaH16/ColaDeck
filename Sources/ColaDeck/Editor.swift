@@ -202,14 +202,16 @@ struct TimingComparisonSheet: View {
 
 // MARK: - Header
 
-private enum SettingsSheet: String, Identifiable {
-    case general, deck, elgato, startup, connections, quota, lockPreview, permissions
+private enum SettingsSheet: Hashable, Identifiable {
+    case hub(SettingsSection), lockPreview, permissions
     var id: Self { self }
 }
 
 private struct EditorHeader: View {
+    /// The inspector stays mounted behind every sheet, so searches and unfinished choices survive.
     @State private var settings: SettingsSheet?
     @State private var accessibilityFailed = false
+    @AppStorage(FirstUseGuide.hiddenKey) private var hidesFirstUse = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
@@ -227,18 +229,18 @@ private struct EditorHeader: View {
                 .padding(.horizontal, 18)
                 .padding(.bottom, 10)
             }
+            if FirstUseGuide.offersBanner(isHidden: hidesFirstUse, isProtected: model.isProtected) {
+                FirstUseBanner(onOpen: { settings = .hub(.firstUse) }, onSkip: { hidesFirstUse = true })
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 10)
+            }
         }
         .accessibilitySettingsFallback(isPresented: $accessibilityFailed)
         .sheet(item: $settings) { sheet in
             switch sheet {
+            case .hub(let section): SettingsHub(model: model, device: device, section: section)
             case .lockPreview: LockPreview(model: model, device: device)
             case .permissions: LockPermissions(model: model, device: device)
-            case .general: LongPressSettingsView(model: model)
-            case .deck: deckSettings
-            case .elgato: ElgatoImportSheet(model: model)
-            case .startup: StartupSettings()
-            case .connections: ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs)
-            case .quota: QuotaSettings(quota: device.quota, home: device.home)
             }
         }
     }
@@ -265,10 +267,7 @@ private struct EditorHeader: View {
             if let key = device.pressed.min() {
                 Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
             }
-            Button(device.isConnected ? "USB 반납" : "MK.2 연결") { device.toggle(editor: model) }
-                .fixedSize()
-                .disabled(device.stopping || (!device.isConnected && model.diagnostic != nil))
-                .help("연결하면 실제 기기에 저장된 배치를 표시합니다. 할당한 키로 실제 가전과 Discord 마이크, OBS 녹화를 제어합니다.")
+            DeckUSBButton(model: model, device: device)
             Spacer()
             settingsMenu
             // Keep the inspector mounted so even a partially chosen action survives a preview.
@@ -285,39 +284,21 @@ private struct EditorHeader: View {
         .frame(height: 54)
     }
 
-    /// One menu for all settings keeps the header within the minimum window width.
+    /// One menu for all settings keeps the header within the minimum window width. Every section can be
+    /// opened, even with a protected board; the hub tells what is unavailable and why.
     private var settingsMenu: some View {
         Menu {
-            Button("일반 설정…") {
-                if !model.readOnly { settings = .general }
+            ForEach(SettingsSection.allCases) { section in
+                Button(section.menuTitle) { settings = .hub(section) }
             }
-            .disabled(model.readOnly)
-            Button("Stream Deck 설정…") {
-                if !model.readOnly { settings = .deck }
-            }
-            .disabled(model.readOnly)
-            Divider()
-            Button("Elgato 설정 가져오기…") {
-                if !model.readOnly { settings = .elgato }
-            }
-            .disabled(model.readOnly)
-            Divider()
-            Button("시작 설정…") { settings = .startup }
-            Button("연결 설정…") { settings = .connections }
-            Button("AI 사용량 설정…") { settings = .quota }
             Divider()
             Button(AccessibilitySettings.title) { accessibilityFailed = !AccessibilitySettings.open() }
         } label: {
             Label("설정", systemImage: "gearshape")
         }
         .fixedSize()
-        .help("롱클릭 타이밍, 기기 화면, Elgato 설정 가져오기, 자동 시작, Home Assistant·Discord·OBS 연결과 AI 사용량 출처를 설정합니다.")
-    }
-
-    private var deckSettings: some View {
-        StreamDeckSettings(status: device.status, brightnessFailed: device.brightnessFailed) { [device] settings in
-            device.applyBrightness(settings)
-        }
+        .accessibilityIdentifier("settings.menu")
+        .help("키 누르기, 기기와 자동 복구, 시작, 서비스 연결, AI 사용량, 권한, 가져오기를 설정하고 처음 사용 안내를 봅니다.")
     }
 }
 

@@ -5,7 +5,7 @@ import SwiftUI
 
 /// The unsaved input of the sheet. Nothing is saved or sent to the device until it is applied.
 @MainActor
-final class BrightnessSession: ObservableObject {
+final class BrightnessSession: ObservableObject, QuitReviewable {
     enum CloseChoice {
         case apply, discard, keepEditing
     }
@@ -59,6 +59,12 @@ final class BrightnessSession: ObservableObject {
         }
         if isStrengthDirty {
             strength.save(to: defaults, center: center)
+            // Its result only tells whether the value was new, so read back what will really be used.
+            guard FeedbackStrength.load(from: defaults) == strength else {
+                results.append("표시 세기는 저장하지 못했습니다. 선택한 값은 그대로 있습니다.")
+                notice = EditorStatus(kind: .failure, text: results.joined(separator: " "))
+                return
+            }
             savedStrength = strength
             results.insert("표시 세기를 적용했습니다.", at: 0)
         }
@@ -84,6 +90,8 @@ final class BrightnessSession: ObservableObject {
             isFinished = true
         }
     }
+
+    func askBeforeQuit() { requestClose() }
 
     func close(_ choice: CloseChoice) {
         isAskingToClose = false
@@ -144,6 +152,8 @@ struct StreamDeckSettings: View {
         } message: {
             Text("바꾼 설정을 적용할까요?")
         }
+        .onAppear { OpenSettings.shared.opened(session) }
+        .onDisappear { OpenSettings.shared.closed(session) }
         .onChange(of: session.isFinished) { if session.isFinished { dismiss() } }
         .onChange(of: session.notice) {
             if let notice = session.notice { AccessibilityNotification.Announcement(notice.text).post() }

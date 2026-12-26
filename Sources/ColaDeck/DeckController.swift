@@ -31,6 +31,13 @@ struct DeviceScreen {
         }
     }
 
+    /// Where the device was, with the exact way that led there.
+    struct Place: Equatable {
+        let session: ConsoleSession
+        let page: UUID
+        let path: [Step]
+    }
+
     private(set) var session: ConsoleSession = .unknown
     private(set) var page: UUID?
     /// From the root page to the panel before `page`. Empty on a root page.
@@ -42,6 +49,20 @@ struct DeviceScreen {
         session = state
         page = nil
         refresh(board)
+    }
+
+    /// Nil while nothing is shown.
+    var place: Place? { page.map { Place(session: session, page: $0, path: path) } }
+
+    /// Returns to an earlier place in the same kind of session, by the same way and only if every step is still
+    /// allowed. Otherwise shows the start page. No key action runs.
+    @discardableResult
+    mutating func restore(_ place: Place, board: Board) -> Bool {
+        guard session == place.session else { return false }
+        page = place.page
+        path = place.path
+        refresh(board)
+        return self.place == place
     }
 
     /// Returns to the start page unless every step to the current panel is still allowed.
@@ -453,6 +474,12 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     /// The last brightness change failed. Outlives the connection, because the final restore can fail, too.
     @Published private(set) var brightnessFailed = false
     @Published private(set) var pressed = Set<Int>()
+    /// Whether an accidentally removed device is connected again by itself. On unless the user turned it off.
+    @Published private(set) var recoveryEnabled = USBRecovery.isEnabled(in: .standard)
+    /// From an accidental removal until the device accepts keys again or the attempt ends.
+    @Published private(set) var recovering = false
+    /// The latest diagnostic lines, newest first. They identify no device, board or account.
+    @Published private(set) var recoveryHistory: [String] = []
     lazy var editor = EditorModel(store: BoardStore(url: URL.applicationSupportDirectory
         .appending(path: "ColaDeck/board.json")), confirmPageExposure: { DeckController.confirmPageExposure($0) })
 
@@ -510,7 +537,12 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private var needsPresent = false
     private var baseFrame: DeckFrame?
     private var visibleTiles: [DeviceFace?] = []
-    private var returnedToElgato = false
+    /// Shown once USB is returned, instead of the general text.
+    private var returnNotice: String?
+    /// Where a recovered device may go on. Used for the first session after it is back, if at all.
+    private var returnPlace: DeviceScreen.Place?
+    private var sessionWatch = SessionWatch()
+    private lazy var recovery: USBRecovery = makeRecovery()
     private var worker: DeckWorker?
     /// Identifies the current worker, so that late events of an earlier one are ignored.
     private var connection: UInt64 = 0
@@ -518,7 +550,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private var board = Board(first: [])
     private var observation: AnyCancellable?
     private var protection: AnyCancellable?
+    private var conflict: AnyCancellable?
     private static let blockedStatus = "배치 보호 중 · 모든 키 중지"
+    private static let elgatoStatus = "Elgato 앱 실행 · USB 반납 중…"
     private var applications: NSKeyValueObservation?
     private var activity: NSObjectProtocol?
     private var generation: UInt64 = 0
@@ -537,6 +571,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             } else if self.worker == nil, self.status == Self.blockedStatus {
                 self.status = "배치를 불러왔습니다. MK.2를 다시 연결하세요."
             }
+        }
+        // Also set while the file only conflicts, and always before `diagnostic`.
+        conflict = editor.$isProtected.sink { [weak self] isProtected in
+            if isProtected { self?.recovery.stop(.protected) }
         }
         feedback.onChange = { [weak self] in self?.presentFrame() }
         displays.onTick = { [weak self] in self?.batch { self?.render(onlyIfChanged: true) } }
@@ -566,6 +604,16 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         }
         center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(leavingSession),
+                           name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        // A short lock can fall between two checks of the session. Without immediate delivery, these notices
+        // would wait until ColaDeck is the active app.
+        for (name, action) in [("com.apple.screenIsLocked", #selector(screenLocked)),
+                               ("com.apple.screenIsUnlocked", #selector(screenUnlocked))] {
+            DistributedNotificationCenter.default().addObserver(
+                self, selector: action, name: Notification.Name(name), object: nil,
+                suspensionBehavior: .deliverImmediately)
+        }
 
         let policy = StartupPolicy(defaults: .standard, session: ConsoleSession.current(),
                                    elgatoRunning: officialAppRunning)
@@ -616,19 +664,27 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     private func checkOwnership() {
-        guard let worker, !stopping, officialAppRunning else { return }
+        guard worker != nil || recovering, !stopping, officialAppRunning else { return }
+        recovery.stop(.officialApp)
+        guard let worker, !stopping else { return }
         cancelMulti()
         launcher.cancel()
         obs.cancelInput()
         discord.cancelInput()
         stopping = true
-        returnedToElgato = true
-        status = "Elgato 앱 실행 · USB 반납 중…"
+        returnNotice = StartupPolicy.elgatoNotice
+        status = Self.elgatoStatus
         worker.stop()
     }
 
+    @objc private func screenLocked() { sessionWatch.observe(.locked) }
+    @objc private func screenUnlocked() { sessionWatch.observe(.unlocked) }
+    @objc private func leavingSession() { sessionWatch.observe(.unknown) }
+
     @objc private func sleeping() {
         worker?.suspend(true)
+        sessionWatch.observe(.unknown)
+        recovery.sleep(true)
         quotaFollower.sleep(true)
         feedback.clear()
         resetKeys()
@@ -639,6 +695,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
     @objc private func waking() {
         worker?.suspend(false)
+        recovery.sleep(false)
         quotaFollower.sleep(false)
         obs.sleep(false)
         discord.sleep(false)
@@ -653,7 +710,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard !isReviewingQuit else { return false }
         isReviewingQuit = true
         defer { isReviewingQuit = false }
-        return quitGuard.allowsQuit(editor)
+        return quitGuard.allowsQuit(editor, settings: .shared, reveal: { menuBar.openEditor() })
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -661,6 +718,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard isTerminating || mayQuit() else { return .terminateCancel }
         // Every path below ends the app, and shutting Discord down can take a while.
         isTerminating = true
+        recovery.stop(.quitting)
         cancelMulti()
         quotaBoard = nil
         quotaFollower.follow(nil)
@@ -684,6 +742,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
+        recovery.stop(.quitting)
         cancelMulti()
         launcher.cancel()
         quota.stop()
@@ -713,6 +773,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     func toggle(editor: EditorModel) {
+        guard !recovering else { return stopRecovery() }
+        // Whatever the user decides here, a later removal starts with new limits.
+        recovery.stop(.user)
         if let worker {
             cancelMulti()
             launcher.cancel()
@@ -732,6 +795,13 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             return
         }
         status = "MK.2 연결 중…"
+        returnPlace = nil
+        connect()
+    }
+
+    /// Starts the only worker. With `expected`, it opens no other device and reports when all keys are released.
+    private func connect(recovering expected: DeckIdentity? = nil) {
+        guard worker == nil else { return }
         isConnected = true
         board = editor.layout
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
@@ -748,15 +818,22 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             self.render()
             if wasRunning { self.line.show("배치가 바뀌어 다중 동작 중지함", for: UUID()) }
         }
-        activity = ProcessInfo.processInfo.beginActivity(
-            options: .userInitiatedAllowingIdleSystemSleep, reason: "Stream Deck USB input"
-        )
+        stayActive(true)
         connection &+= 1
         brightnessFailed = false
         let id = connection
-        let device = DeckWorker { [weak self] event in
+        let device = DeckWorker(recovering: expected, ready: { [weak self] isReady in
+            DispatchQueue.main.async { [weak self] in self?.workerReady(isReady, from: id) }
+        }, interrupted: { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connection == id, self.worker != nil else { return }
+                self.abandonInput()
+                self.feedback.clear()
+                self.pressed = []
+            }
+        }, notify: { [weak self] event in
             DispatchQueue.main.async { [weak self] in self?.receive(event, from: id) }
-        }
+        })
         worker = device
         shortcutFocus.start()
         device.setBrightness(BrightnessSettings.load(from: .standard))
@@ -771,25 +848,123 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         return true
     }
 
+    /// Keeps App Nap from delaying input and the search for a removed device.
+    private func stayActive(_ isActive: Bool) {
+        if isActive, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Stream Deck USB input"
+            )
+        } else if !isActive, let current = activity {
+            ProcessInfo.processInfo.endActivity(current)
+            activity = nil
+        }
+    }
+
+    // MARK: Recovery after an accidental removal (AC-050)
+
+    func setRecoveryEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: USBRecovery.enabledKey)
+        recoveryEnabled = enabled
+        if !enabled { recovery.stop(.disabled) }
+    }
+
+    func stopRecovery() { recovery.stop(.user) }
+
+    private func makeRecovery() -> USBRecovery {
+        let recovery = USBRecovery(environment: USBRecovery.Environment(
+            console: { [weak self] in
+                let session = ConsoleSession.current()
+                self?.sessionWatch.observe(session)
+                return session
+            },
+            obstacle: { [weak self] in self?.recoveryObstacle },
+            open: { [weak self] identity in self?.connect(recovering: identity) }
+        ))
+        recovery.onChange = { [weak self] in self?.recoveryChanged() }
+        recovery.onStop = { [weak self] reason in self?.recoveryStopped(reason) }
+        return recovery
+    }
+
+    private var recoveryObstacle: USBRecovery.Reason? {
+        USBRecovery.obstacle(quitting: isTerminating, enabled: recoveryEnabled, isProtected: editor.isProtected,
+                             officialApp: officialAppRunning)
+    }
+
+    private func recoveryChanged() {
+        if recoveryHistory != recovery.history { recoveryHistory = recovery.history }
+        if recovering != recovery.isActive { recovering = recovery.isActive }
+        if let progress = recovery.progress {
+            stayActive(progress != .paused)
+            status = progress.text
+        } else if worker == nil {
+            stayActive(false)
+        }
+    }
+
+    private func recoveryStopped(_ reason: USBRecovery.Reason) {
+        returnPlace = nil
+        guard let worker else {
+            status = reason.notice
+            return
+        }
+        stopping = true
+        worker.stop()
+        abandonInput()
+        returnNotice = reason.notice
+        status = reason == .officialApp ? Self.elgatoStatus : "반납 중…"
+    }
+
+    private func workerReady(_ isReady: Bool, from id: UInt64) {
+        guard worker != nil, id == connection, !stopping, recovering else { return }
+        recovery.ready(isReady)
+        if !recovering { showPageStatus() }
+    }
+
+    private func connectionEnded(_ error: USBError?, of worker: DeckWorker) {
+        let wasStopping = stopping
+        let identity = worker.identity, didConnect = worker.didConnect, removed = worker.removed
+        // A worker that never showed a page leaves the place of the one before it.
+        returnPlace = screen.place ?? returnPlace
+        finish()
+        if recovery.isActive { return recovery.ended(error, removed: removed) }
+        if !wasStopping, recovery.begin(after: error, identity: identity, didConnect: didConnect, removed: removed) {
+            return
+        }
+        returnPlace = nil
+        let ended = editor.diagnostic == nil ? returnNotice ?? "USB 반납 완료" : Self.blockedStatus
+        returnNotice = nil
+        // Stopping a recovery interrupts its worker, which is no failure.
+        let failure = wasStopping && error == .interrupted ? nil : error
+        status = failure?.message ?? ended
+    }
+
+    /// Drops everything that a key has started or may still start.
+    private func abandonInput() {
+        launcher.cancel()
+        obs.cancelInput()
+        discord.cancelInput()
+        resetKeys()
+    }
+
     private func receive(_ event: DeckEvent, from id: UInt64) {
-        guard worker != nil, id == connection else { return }
+        guard let worker, id == connection else { return }
         // Also counts while stopping or with a blocked board. Leaves `status` to the connection.
         if case .brightnessFailed(let failed) = event {
             brightnessFailed = failed
             return
         }
-        if case .ended(let error) = event {
-            finish()
-            let ended = editor.diagnostic == nil ? "USB 반납 완료" : Self.blockedStatus
-            status = error?.message ?? (returnedToElgato ? StartupPolicy.elgatoNotice : ended)
-            returnedToElgato = false
-            return
-        }
+        if case .ended(let error) = event { return connectionEnded(error, of: worker) }
         guard !stopping, editor.diagnostic == nil else { return }
         batch { handle(event) }
     }
 
     private func handle(_ event: DeckEvent) {
+        switch event {
+        case .holding, .input:
+            // Sent before the worker noticed that the device is gone, or before a recovered one is ready.
+            guard worker?.acceptingInput == true, !recovering else { return abandonInput() }
+        default: break
+        }
         switch event {
         case .holding(let query):
             guard let check = holdCheck, check.query == query else { return }
@@ -808,6 +983,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             generation = id
             quotaFollower.check()
             screen.transition(to: state, board: board)
+            if let place = returnPlace, sessionWatch.isUnbroken { screen.restore(place, board: board) }
+            returnPlace = nil
+            sessionWatch.begin(state)
             render()
         case .physical(let physical, let time):
             feedback.observe(physical, at: time)
@@ -963,7 +1141,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     /// Asked directly before each step and after each wait.
     private func allowsMulti(_ id: UUID) -> Bool {
-        worker != nil && !stopping && editor.diagnostic == nil && screen.session == .unlocked
+        worker?.acceptingInput == true && !stopping && editor.diagnostic == nil && screen.session == .unlocked
             && multi.allows(id, at: multiPlace, board: board) && ConsoleSession.current() == .unlocked
     }
 
@@ -1031,6 +1209,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     private func testRefusal() -> String? {
         if stopping { return "USB 반납이 끝난 뒤 다시 실행하세요." }
+        // The device coming back would end the test.
+        if recovering { return "USB 재연결이 끝난 뒤 다시 실행하세요." }
         // The first session of a new connection ends every list.
         if worker != nil, generation == 0 { return "MK.2 연결이 끝난 뒤 다시 실행하세요." }
         if multiRunner.key != nil { return "키로 시작한 다중 동작이 끝난 뒤 다시 실행하세요." }
@@ -1068,7 +1248,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     /// Carries out only the chosen action. The other one never launches or changes anything.
     private func perform(_ press: HAKeys.Press, longPress: Bool, time: TimeInterval) {
-        guard !stopping, editor.diagnostic == nil, let action = press.action(longPress: longPress) else { return }
+        // A timer may get here after the device is gone.
+        guard worker?.acceptingInput == true, !stopping, editor.diagnostic == nil,
+              let action = press.action(longPress: longPress) else { return }
         switch action {
         case .folder, .previousPage, .nextPage:
             let depth = screen.path.count
@@ -1210,16 +1392,22 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         let keys = bitmaps(tiles)
         baseFrame = DeckFrame(generation: generation, revision: revision, keys: keys)
         presentFrame()
+        showPageStatus(onlyIfChanged: onlyIfChanged, valuesOnly: plan.displayOnly)
+    }
+
+    private func showPageStatus(onlyIfChanged: Bool = false, valuesOnly: Bool = false) {
+        // Until a recovered device is ready, the status tells what to do.
+        guard !recovering, let frame = baseFrame else { return }
         guard let page = screen.page else {
             status = screen.session == .locked ? "잠금 · 모든 페이지 숨김" : "세션 미확인 · 화면 차단"
             return
         }
         let name = board.folderName(page) ?? board.pageLabel(page)
         let mode = screen.session == .locked ? "잠금" : "일반"
-        let imageFailed = zip(keys, tiles).contains { $0.0 == nil && $0.1 != nil }
+        let imageFailed = zip(frame.keys, visibleTiles).contains { $0.0 == nil && $0.1 != nil }
         // The changes a list makes to the keys must not hide how far it is or how it ended.
         if onlyIfChanged, !imageFailed, multi.owns(line.text) { return }
-        line.showPage("MK.2 · \(mode) · \(name)", valuesOnly: plan.displayOnly, imageFailed: imageFailed)
+        line.showPage("MK.2 · \(mode) · \(name)", valuesOnly: valuesOnly, imageFailed: imageFailed)
     }
 
     // Keep feedback out of render(): changing a decoration must not replace
@@ -1303,8 +1491,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         screen = DeviceScreen()
         images.removeAll()
         pressed = []
-        if let activity { ProcessInfo.processInfo.endActivity(activity) }
-        activity = nil
+        stayActive(false)
         stopping = false
         isConnected = false
     }

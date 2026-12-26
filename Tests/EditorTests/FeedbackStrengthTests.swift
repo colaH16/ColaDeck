@@ -152,6 +152,34 @@ struct FeedbackStrengthTests {
         }
     }
 
+    // AC-051
+    @Test func failedSaveKeepsTheStrengthAsInput() throws {
+        try using { context in
+            let name = "ColaDeck.Tests." + UUID().uuidString
+            let defaults = try #require(RefusingDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let session = LongPressSession(model: context.model, defaults: defaults, center: context.center,
+                                           now: { 1_001 })
+            session.strength = .strong
+            session.requestClose()
+            session.close(.apply)
+            #expect(session.notice?.kind == .failure && !session.isFinished)
+            #expect(session.strength == .strong && session.changesStrengthOnly)
+
+            // The timing is saved with the board and does not depend on it.
+            session.draft = timing
+            session.apply(closing: true)
+            let board = try context.store.load()
+            #expect(board.timing == timing && !session.isTimingDirty)
+            #expect(session.notice?.kind == .failure && !session.isFinished)
+            #expect(session.strength == .strong && session.changesStrengthOnly)
+
+            defaults.accepted = [FeedbackStrength.key]
+            session.apply(closing: true)
+            #expect(session.notice?.kind == .success && session.isFinished && !session.isDirty)
+        }
+    }
+
     @Test func strengthAloneNeverSwitchesALegacyBoard() throws {
         try using(legacy: true) { context in
             let session = context.session
