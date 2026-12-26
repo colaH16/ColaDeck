@@ -80,8 +80,8 @@ public struct Board: Codable, Equatable, Sendable {
             self.source = source
         }
 
-        static func folder(named name: String, source: HABinding? = nil) -> Panel {
-            var panel = Panel(id: UUID(), name: name, source: source)
+        static func folder(id: UUID = UUID(), named name: String, source: HABinding? = nil) -> Panel {
+            var panel = Panel(id: id, name: name, source: source)
             let tile = Tile(title: "뒤로", symbol: "chevron.left", colorIndex: 0)
             panel.slots[0] = Entry(tile: tile, kind: .back, visible: true)
             return panel
@@ -435,6 +435,33 @@ public struct Board: Codable, Equatable, Sendable {
         try draft.add(added)
         self = try draft.validated()
         return copyID
+    }
+
+    // MARK: - Bulk import
+
+    /// A page, or a folder if it has a name. The ID must be new to the board; keys may link to it.
+    typealias NewPanel = (id: UUID, name: String?, keys: [(index: Int, entry: Entry)])
+
+    /// Appends filled pages and folders for `ElgatoImport`, all or nothing. Validates the whole board
+    /// only once, where separate edits would do so for every key. Slots cannot be filled twice, and
+    /// a back entry can only replace the back key that each folder starts with.
+    mutating func append(_ added: [NewPanel]) throws {
+        var draft = self
+        draft.pages += added.filter { $0.name == nil }.map { $0.id }
+        try draft.add(added.map { new -> Panel in
+            var panel = new.name.map { Panel.folder(id: new.id, named: $0) } ?? Panel(id: new.id)
+            var filled: Set<Int> = []
+            for (index, entry) in new.keys {
+                guard panel.slots.indices.contains(index) else { throw BoardError.invalidIndex }
+                guard filled.insert(index).inserted else { throw DeckError.occupiedDestination(index) }
+                guard (panel.slots[index]?.kind == .back) == (entry.kind == .back) else {
+                    throw BoardError.protectedBackKey
+                }
+                panel.slots[index] = entry
+            }
+            return panel
+        })
+        self = try draft.validated()
     }
 
     // MARK: - Multi-action edits

@@ -1,0 +1,178 @@
+import Foundation
+
+/// A preview of a Stream Deck profile that can be appended to a board as new pages and folders.
+/// Runs nothing. Creating it checks whether local targets exist, which can block on a slow volume,
+/// so keep it off the main thread.
+public struct ElgatoImport: Sendable {
+    public enum Status: String, Sendable {
+        /// Imported without asking.
+        case ready
+        /// Behaves differently from the original or opens something, so it needs approval.
+        case review
+        case unsupported
+    }
+
+    /// One key of the profile.
+    public struct Row: Identifiable, Sendable {
+        public let id: Int
+        public let location: String
+        public let title: String
+        public let detail: String
+        public let status: Status
+        public let canApprove: Bool
+    }
+
+    /// Never carries anything from the profile.
+    public enum Failure: LocalizedError, Equatable, Sendable {
+        case malformed, unsupportedVersion, unsupportedDevice, tooLarge
+        case missingReference, cycle, tooDeep, protectedBack
+        case invalidApproval, noRoom, notApplied
+
+        public var errorDescription: String? {
+            switch self {
+            case .malformed: "프로필 형식이 올바르지 않아 가져올 수 없습니다."
+            case .unsupportedVersion: "지원하지 않는 버전의 Stream Deck 프로필입니다."
+            case .unsupportedDevice: "키 15개(5×3) 배치의 프로필만 가져올 수 있습니다."
+            case .tooLarge: "프로필이 가져올 수 있는 크기나 개수를 넘었습니다."
+            case .missingReference: "프로필에 필요한 페이지나 폴더가 빠져 있습니다."
+            case .cycle: "프로필의 폴더 연결이 순환하거나 페이지를 가리켜 가져올 수 없습니다."
+            case .tooDeep: "프로필의 폴더가 너무 깊게 중첩되어 있습니다."
+            case .protectedBack: "폴더의 뒤로 키 자리에 다른 동작이 있어 가져올 수 없습니다."
+            case .invalidApproval: "승인할 수 없는 항목이 포함되어 있습니다. 미리보기를 다시 확인해 주세요."
+            case .noRoom: "페이지와 폴더를 추가할 자리가 부족합니다. 사용하지 않는 폴더를 지운 뒤 다시 시도해 주세요."
+            case .notApplied: "가져온 배치를 확인할 수 없어 변경하지 않았습니다."
+            }
+        }
+    }
+
+    struct Key: Sendable {
+        let index: Int
+        let row: Int
+        let title: String
+        let mapping: Mapping
+    }
+
+    struct Panel: Sendable {
+        let name: String
+        let keys: [Key]
+    }
+
+    public let rows: [Row]
+    public let pageCount: Int
+    public let folderCount: Int
+    private let pages: [Panel]
+    private let folders: [Panel]
+
+    public init(manifests: [String: Data]) throws {
+        try self.init(manifests: manifests, environment: .live)
+    }
+
+    init(manifests: [String: Data], environment: Environment) throws {
+        let source = try Source(manifests)
+        let ordinals = Dictionary(uniqueKeysWithValues: source.folders.enumerated().map { ($1, $0) })
+        let names = source.folders.map { id in
+            [source.panels[id]?.name, source.openers[id]].lazy
+                .map { Text.clean($0 ?? "", limit: 64) }.first { !$0.isEmpty } ?? "가져온 폴더"
+        }
+        var rows: [Row] = []
+
+        func panel(_ id: UUID, name: String, label: String, place: Mapping.Place) -> Panel {
+            let heading = name.isEmpty ? label : "\(label) ‘\(name)’"
+            var keys: [Key] = []
+            for raw in source.panels[id]?.keys ?? [] {
+                let folder = raw.child.flatMap { ordinals[$0] }.map { (ordinal: $0, name: names[$0]) }
+                let mapping = Mapping(raw, place: place, folder: folder, environment: environment)
+                let title = [raw.title, mapping.label ?? "", raw.name].lazy
+                    .map { Text.clean($0, limit: 64) }.first { !$0.isEmpty } ?? "이름 없음"
+                let caption = Text.clean(title, limit: 16)
+                let row = rows.count
+                rows.append(Row(
+                    id: row, location: "\(heading) · \(raw.index + 1)번 키", title: title,
+                    detail: caption == title ? mapping.detail : mapping.detail + " 제목은 16자로 줄입니다.",
+                    status: mapping.status, canApprove: mapping.status == .review
+                ))
+                keys.append(Key(index: raw.index, row: row, title: caption, mapping: mapping))
+            }
+            return Panel(name: name, keys: keys)
+        }
+
+        pages = source.pages.enumerated().map { index, id in
+            panel(id, name: Text.clean(source.panels[id]?.name ?? "", limit: 64), label: "원본 페이지 \(index + 1)",
+                  place: .page(isFirst: index == 0, isLast: index == source.pages.count - 1))
+        }
+        folders = source.folders.enumerated().map { index, id in
+            panel(id, name: names[index], label: "원본 폴더 \(index + 1)", place: .folder)
+        }
+        self.rows = rows
+        pageCount = pages.count
+        folderCount = folders.count
+    }
+
+    /// Returns a copy of `board` with the profile appended, or throws without a partial result.
+    /// Every call creates new pages and folders. Keys that are unsupported or not approved keep
+    /// their place, do nothing, and say why in the second caption.
+    public func applying(to board: Board, approved: Set<Int>) throws -> Board {
+        guard approved.isSubset(of: rows.filter(\.canApprove).map(\.id)) else { throw Failure.invalidApproval }
+        // Chosen up front, so keys can link to folders before the board has them.
+        let folderIDs = folders.map { _ in UUID() }
+        func filled(_ panel: Panel, id: UUID, name: String?) -> Board.NewPanel {
+            (id: id, name: name, keys: panel.keys.map { key in
+                (index: key.index,
+                 entry: Self.entry(for: key, isApproved: approved.contains(key.row), folders: folderIDs))
+            })
+        }
+        var added = pages.map { filled($0, id: UUID(), name: nil) }
+        added += zip(folders, folderIDs).map { folder, id in filled(folder, id: id, name: folder.name) }
+
+        var draft = board
+        do {
+            try draft.append(added)
+        } catch BoardError.panelLimitExceeded {
+            throw Failure.noRoom
+        } catch BoardError.depthLimitExceeded {
+            throw Failure.tooDeep
+        } catch {
+            throw Failure.notApplied
+        }
+        guard Self.isKept(board, in: draft) else { throw Failure.notApplied }
+        return draft
+    }
+
+    /// Always a hidden regular key, since folder and page keys would show while locked by themselves.
+    /// The one exception is a folder's back key, which differs from the board's own only in its caption.
+    private static func entry(for key: Key, isApproved: Bool, folders: [UUID]) -> Entry {
+        let mapping = key.mapping
+        guard mapping.status == .ready || (mapping.status == .review && isApproved) else {
+            let symbol = mapping.status == .review ? "hourglass" : "nosign"
+            var tile = Tile(title: key.title, symbol: symbol, colorIndex: 0)
+            tile.subtitle = mapping.caption
+            return Entry(tile: tile)
+        }
+        var entry = Entry(tile: Tile(title: key.title, symbol: mapping.symbol, colorIndex: 0))
+        switch mapping.plan {
+        case .folder(let ordinal):
+            entry.action = .folder(folders[ordinal])
+        case .action(let action, let suppressesLong):
+            entry.action = action
+            entry.suppressDefaultLong = suppressesLong
+        case .back:
+            entry.kind = .back
+        case .nothing:
+            break
+        }
+        return entry
+    }
+
+    /// Whether everything that was on the old board is still there unchanged.
+    private static func isKept(_ old: Board, in new: Board) -> Bool {
+        guard new.pages.starts(with: old.pages), Set(old.folderIDs).isSubset(of: new.folderIDs),
+              new.normalStart == old.normalStart, new.lockedStart == old.lockedStart,
+              new.usesCommonTiming == old.usesCommonTiming, new.timing == old.timing,
+              new.multis == old.multis else { return false }
+        for id in old.pages + old.folderIDs {
+            guard new.slots(id) == old.slots(id), new.folderName(id) == old.folderName(id),
+                  new.climateSource(id) == old.climateSource(id) else { return false }
+        }
+        return true
+    }
+}

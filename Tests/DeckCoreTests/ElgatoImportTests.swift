@@ -1,0 +1,439 @@
+import Foundation
+import XCTest
+@testable import DeckCore
+
+/// Uses made-up profiles only.
+final class ElgatoImportTests: XCTestCase {
+    private typealias Keys = [String: [String: Any]]
+
+    private let first = UUID(), second = UUID(), folder = UUID()
+    private let appPath = "/Applications/Example.app"
+
+    // MARK: - Helpers
+
+    private func key(_ action: String, _ settings: [String: Any] = [:], title: String = "") -> [String: Any] {
+        ["UUID": action, "Name": "Action", "Settings": settings, "State": 0, "States": [["Title": title]]]
+    }
+
+    private func system(_ action: String, _ settings: [String: Any] = [:], title: String = "") -> [String: Any] {
+        key("com.elgato.streamdeck." + action, settings, title: title)
+    }
+
+    private func link(_ id: UUID, title: String = "") -> [String: Any] {
+        system("profile.openchild", ["ProfileUUID": id.uuidString.lowercased()], title: title)
+    }
+
+    private var back: [String: Any] { system("profile.backtoparent") }
+
+    private func json(_ object: Any) throws -> Data {
+        try JSONSerialization.data(withJSONObject: object)
+    }
+
+    private func panel(_ keys: Keys, name: String = "", type: String = "Keypad") throws -> Data {
+        let actions: Any = keys.isEmpty ? NSNull() : keys
+        let controller: [String: Any] = ["Type": type, "Actions": actions]
+        let root: [String: Any] = ["Name": name, "Controllers": [controller]]
+        return try json(root)
+    }
+
+    private func path(_ id: UUID) -> String { "Profiles/\(id.uuidString)/manifest.json" }
+
+    private func files(_ pages: [UUID], _ panels: [UUID: Keys], version: String = "3.0") throws -> [String: Data] {
+        let start = UUID().uuidString
+        let list: [String: Any] = [
+            "Current": start, "Default": start, "Pages": pages.map { $0.uuidString.lowercased() },
+        ]
+        let root: [String: Any] = ["Version": version, "Name": "Test", "Pages": list]
+        var files = ["manifest.json": try json(root)]
+        for (id, keys) in panels { files[path(id)] = try panel(keys) }
+        return files
+    }
+
+    private func load(
+        _ files: [String: Data], targets: [String: ElgatoImport.PathKind] = [:], media: [Int: MediaAction] = [:]
+    ) throws -> ElgatoImport {
+        try ElgatoImport(manifests: files, environment: .init(inspect: { targets[$0] }, media: media))
+    }
+
+    /// Imports a page with a single key.
+    private func load(
+        only key: [String: Any], targets: [String: ElgatoImport.PathKind] = [:], media: [Int: MediaAction] = [:]
+    ) throws -> ElgatoImport {
+        try load(files([first], [first: ["1,1": key]]), targets: targets, media: media)
+    }
+
+    private func assertFails(
+        _ files: [String: Data], _ expected: ElgatoImport.Failure, _ name: String = "", line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try load(files), name, line: line) {
+            XCTAssertEqual($0 as? ElgatoImport.Failure, expected, name, line: line)
+        }
+    }
+
+    /// The single key after applying, with or without approval.
+    private func entry(_ value: ElgatoImport, approved: Bool, line: UInt = #line) throws -> Entry {
+        let board = try value.applying(to: Board(first: []), approved: approved ? [0] : [])
+        return try XCTUnwrap(board.slots(board.pages[1])[6], line: line)
+    }
+
+    private func assertUnsupported(_ value: ElgatoImport, _ name: String, line: UInt = #line) throws {
+        XCTAssertEqual(value.rows.map(\.status), [.unsupported], name, line: line)
+        XCTAssertEqual(value.rows.map(\.canApprove), [false], name, line: line)
+        let key = try entry(value, approved: false, line: line)
+        XCTAssertNil(key.action, name, line: line)
+        XCTAssertEqual(key.tile.subtitle?.hasPrefix("미지원"), true, name, line: line)
+    }
+
+    // MARK: - Structure
+
+    func testAppendsPagesAndSharedFoldersWithoutTouchingTheBoard() throws {
+        var board = Board(first: [Tile(title: "Mine", symbol: "star", colorIndex: 1)])
+        _ = try board.createFolder(name: "Shared")
+        var profile = try files([first, second], [
+            first: ["4,2": link(folder, title: "Shared")],
+            second: ["0,0": link(folder)],
+            folder: ["0,0": back, "2,1": system("unknown.thing", title: "Inside")],
+        ])
+        profile[path(UUID())] = Data("not JSON".utf8) // Nothing leads here, so it is never read.
+
+        let value = try load(profile)
+        XCTAssertEqual([value.pageCount, value.folderCount], [2, 1])
+        XCTAssertEqual(value.rows.map(\.id), Array(0..<4))
+        XCTAssertEqual(value.rows.map(\.location), [
+            "원본 페이지 1 · 15번 키", "원본 페이지 2 · 1번 키",
+            "원본 폴더 1 ‘Shared’ · 1번 키", "원본 폴더 1 ‘Shared’ · 8번 키",
+        ])
+
+        let once = try value.applying(to: board, approved: [])
+        XCTAssertEqual(once.pages.count, 3)
+        XCTAssertEqual(once.folderIDs.count, 2, "The same name does not merge")
+        XCTAssertEqual(once.normalStart, board.normalStart)
+        XCTAssertEqual(once.lockedStart, board.lockedStart)
+        for id in board.pages + board.folderIDs { XCTAssertEqual(once.slots(id), board.slots(id)) }
+
+        let target = try XCTUnwrap(once.destination(from: once.pages[1], index: 14, locked: false))
+        XCTAssertEqual(once.destination(from: once.pages[2], index: 0, locked: false), target)
+        XCTAssertFalse(board.contains(target))
+        XCTAssertNotEqual(target, folder)
+        XCTAssertEqual(once.slots(target)[0]?.kind, .back)
+        XCTAssertEqual(once.slots(target)[7]?.tile.title, "Inside")
+        for page in once.pages.dropFirst() {
+            XCTAssertTrue(once.slots(page, locked: true).allSatisfy { $0 == nil }, "Nothing shows while locked")
+        }
+
+        let twice = try value.applying(to: once, approved: [])
+        XCTAssertEqual([twice.pages.count, twice.folderIDs.count], [5, 3], "Each import is separate")
+    }
+
+    func testRejectsBrokenProfiles() throws {
+        let other = UUID()
+        let app = system("system.openapp")
+        assertFails([:], .malformed)
+        assertFails(["manifest.json": Data("[]".utf8)], .malformed)
+        assertFails(try files([], [:]), .malformed, "no pages")
+        assertFails(try files([first, first], [first: [:]]), .malformed, "repeated page")
+        assertFails(try files([first], [first: [:]], version: "2.0"), .unsupportedVersion)
+        assertFails(try files([first], [:]), .missingReference, "page")
+        assertFails(try files([first], [first: ["0,0": link(folder)]]), .missingReference, "folder")
+        assertFails(try files([first], [first: ["0,0": system("profile.openchild")]]), .missingReference, "no ID")
+        assertFails(try files([first], [first: ["0,0": link(first)]]), .cycle, "page link")
+        assertFails(try files([first], [
+            first: ["0,0": link(folder)], folder: ["0,0": back, "1,0": link(other)],
+            other: ["0,0": back, "1,0": link(folder)],
+        ]), .cycle, "folders")
+        assertFails(try files([first], [first: ["0,0": link(folder)], folder: ["0,0": app]]), .protectedBack)
+        for position in ["", "1", "1,1,1", "01,0", "a,0", "+1,0"] {
+            assertFails(try files([first], [first: [position: app]]), .malformed, position)
+        }
+        for position in ["5,0", "0,3", "-1,0"] {
+            assertFails(try files([first], [first: [position: app]]), .unsupportedDevice, position)
+        }
+        assertFails(try files([first], [first: ["0,0": ["Name": "No ID"]]]), .malformed, "no action ID")
+
+        var profile = try files([first], [:])
+        profile[path(first)] = try panel(["0,0": app], type: "Encoder")
+        assertFails(profile, .unsupportedDevice, "dial")
+        profile[path(first)] = try panel([:])
+        XCTAssertNoThrow(try load(profile))
+        profile["Profiles/\(first.uuidString.lowercased())/manifest.json"] = try panel([:])
+        assertFails(profile, .malformed, "one ID in two spellings")
+        profile = try files([first], [first: [:]])
+        profile["manifest.json"] = Data(count: 5 * 1024 * 1024)
+        assertFails(profile, .tooLarge)
+    }
+
+    func testFolderDepthMatchesTheBoard() throws {
+        func chain(_ count: Int) throws -> [String: Data] {
+            let ids = (0..<count).map { _ in UUID() }
+            var panels: [UUID: Keys] = [first: ["1,0": link(ids[0])]]
+            for (index, id) in ids.enumerated() {
+                panels[id] = ["0,0": back]
+                if index + 1 < count { panels[id]?["1,0"] = link(ids[index + 1]) }
+            }
+            return try files([first], panels)
+        }
+        let value = try load(chain(8))
+        XCTAssertEqual(try value.applying(to: Board(first: []), approved: []).folderIDs.count, 8)
+        assertFails(try chain(9), .tooDeep)
+    }
+
+    func testFullBoardIsRejectedAsAWhole() throws {
+        var board = Board(first: [])
+        while board.pages.count < 63 { _ = try board.addPage() }
+        let value = try load(files([first], [first: ["0,0": link(folder)], folder: [:]]))
+        XCTAssertThrowsError(try value.applying(to: board, approved: [])) {
+            XCTAssertEqual($0 as? ElgatoImport.Failure, .noRoom)
+        }
+        let empty = try load(files([first], [first: [:]]))
+        XCTAssertEqual(try empty.applying(to: board, approved: []).pages.count, 64)
+    }
+
+    // MARK: - Navigation
+
+    func testPageKeysNeedApprovalOnlyWhereTheyLeaveTheProfile() throws {
+        let keys: Keys = ["0,0": system("page.previous"), "1,0": system("page.next")]
+        let value = try load(files([first, second], [first: keys, second: keys]))
+        XCTAssertEqual(value.rows.map(\.status), [.review, .ready, .ready, .review])
+
+        let board = try value.applying(to: Board(first: []), approved: [0])
+        let pages = board.pages
+        XCTAssertEqual(board.destination(from: pages[1], index: 0, locked: false), pages[0])
+        XCTAssertEqual(board.destination(from: pages[1], index: 1, locked: false), pages[2])
+        XCTAssertEqual(board.destination(from: pages[2], index: 0, locked: false), pages[1])
+        XCTAssertNil(board.destination(from: pages[2], index: 1, locked: false), "Not approved")
+        for page in pages.dropFirst() {
+            XCTAssertTrue(board.slots(page).compactMap { $0 }.allSatisfy { $0.kind == .regular && !$0.visible })
+        }
+
+        let inside = try load(files([first], [
+            first: ["0,0": link(folder)], folder: ["0,0": back, "1,0": system("page.next"), "2,0": back],
+        ]))
+        XCTAssertEqual(inside.rows.map(\.status), [.ready, .ready, .review, .unsupported])
+        try assertUnsupported(load(only: back), "back on a page")
+    }
+
+    // MARK: - Local targets
+
+    func testAppsNeedApprovalAndLoseTheirLongPress() throws {
+        let settings: [String: Any] = [
+            "bundle_path": appPath, "is_bundle": true, "args": "", "long_press": "quit", "exec": "/bin/ignored",
+        ]
+        let value = try load(only: system("system.openapp", settings), targets: [appPath: .app])
+        let row = try XCTUnwrap(value.rows.first)
+        XCTAssertEqual(row.status, .review)
+        XCTAssertTrue(row.canApprove)
+        XCTAssertEqual(row.title, "Example")
+        XCTAssertTrue(row.detail.contains(appPath))
+        XCTAssertTrue(row.detail.contains("길게"))
+
+        let pending = try entry(value, approved: false)
+        XCTAssertNil(pending.action)
+        XCTAssertEqual(pending.tile.subtitle, "미승인: 앱 실행")
+        let approved = try entry(value, approved: true)
+        XCTAssertEqual(approved.action, .local(.app(appPath)))
+        XCTAssertNil(approved.longAction)
+        XCTAssertNil(approved.tile.subtitle)
+        XCTAssertFalse(approved.visible)
+
+        let changes: [(String, Any)] = [
+            ("args", "--flag"), ("args", ["--flag"]), ("args", 1), ("is_bundle", false), ("is_bundle", 1),
+            ("bundle_path", "Example.app"), ("bundle_path", "/Applications/../Example.app"),
+            ("bundle_path", "/bin/sh"), ("bundle_path", "/Applications/Missing.app"),
+            ("bundle_path", "/Applications/\u{202E}Example.app"),
+        ]
+        for (name, change) in changes {
+            var changed = settings
+            changed[name] = change
+            let value = try load(only: system("system.openapp", changed), targets: [appPath: .app])
+            try assertUnsupported(value, "\(name): \(change)")
+        }
+    }
+
+    func testOpensOnlyPlainPathsAndWebAddresses() throws {
+        let targets: [String: ElgatoImport.PathKind] = ["/a/note.txt": .file, "/a/My Folder": .folder, appPath: .app]
+        let accepted: [(String, LocalAction)] = [
+            ("\"/a/note.txt\"", .file("/a/note.txt")), ("/a/My Folder", .folder("/a/My Folder")),
+            ("\"\(appPath)\"", .app(appPath)), ("https://example.com/", .url("https://example.com/")),
+        ]
+        for (text, action) in accepted {
+            let value = try load(only: system("system.open", ["path": text]), targets: targets)
+            XCTAssertEqual(value.rows.map(\.status), [.review], text)
+            XCTAssertNil(try entry(value, approved: false).action, text)
+            XCTAssertEqual(try entry(value, approved: true).action, .local(action), text)
+        }
+        let refused = [
+            "", "\"", "note.txt", "~/note.txt", "/a/missing", "/a/../a/note.txt", "\"/a/note.txt\" --flag",
+            "\"/a/note.txt\" \"/b\"", "file:///a/note.txt", "ftp://example.com", "javascript:alert(1)",
+            "https://user:pass@example.com", "https://example.com/?access_token=x", "https://example.com/?%74oken=x",
+        ]
+        for text in refused {
+            try assertUnsupported(load(only: system("system.open", ["path": text]), targets: targets), text)
+        }
+
+        let site: [String: Any] = ["path": "https://example.com", "openInBrowser": true]
+        XCTAssertEqual(try load(only: system("system.website", site)).rows.first?.status, .review)
+        let request = site.merging(["openInBrowser": false]) { $1 }
+        try assertUnsupported(load(only: system("system.website", request)), "background request")
+    }
+
+    func testHiddenURLValuesNeverBecomeActions() throws {
+        for suffix in ["?private=1", "#private", "?code=private"] {
+            let value = try load(only: system("system.open", ["path": "https://example.com/" + suffix]))
+            try assertUnsupported(value, "hidden data")
+            XCTAssertFalse(try XCTUnwrap(value.rows.first).detail.contains("private"))
+        }
+    }
+
+    func testURLPathsNeverBecomeActionsOrLeak() throws {
+        let addresses = [
+            "https://maker.ifttt.com/trigger/test/with/key/private", "https://hooks.slack.com/services/T/B/private",
+            "https://hooks.slack.com/services/T/B/%70rivate", "https://example.com/%2Fprivate",
+            "https://example.com%2Fprivate", "https://example.com//private",
+            "https://example.com/?\u{301}private", "https://example.com/#\u{301}private",
+        ]
+        for action in ["system.open", "system.website"] {
+            for address in addresses {
+                let name = "\(action): \(address)"
+                let value = try load(only: system(action, ["path": address, "openInBrowser": true]))
+                try assertUnsupported(value, name)
+                let row = try XCTUnwrap(value.rows.first)
+                // "rivate" also matches the escaped spelling.
+                XCTAssertFalse((row.title + row.detail).contains("rivate"), name)
+                let board = try value.applying(to: Board(first: []), approved: [])
+                let saved = String(decoding: try JSONEncoder().encode(board), as: UTF8.self)
+                XCTAssertFalse(saved.contains("rivate"), name)
+            }
+        }
+    }
+
+    func testV3MediaMappingAndVolumeConsent() throws {
+        let keys: [MediaAction?] = [.previous, .playPause, .next, nil, .mute, .volumeUp, .volumeDown, nil]
+        for (index, media) in keys.enumerated() {
+            let item = system("system.multimedia", ["actionIdx": index])
+            let value = try ElgatoImport(manifests: files([first], [first: ["1,1": item]]))
+            guard let media else {
+                try assertUnsupported(value, "stop or brightness")
+                continue
+            }
+            let review = index == 5 || index == 6
+            if review { XCTAssertNil(try entry(value, approved: false).action) }
+            XCTAssertEqual(try entry(value, approved: review).action, .local(.media(media)))
+        }
+    }
+
+    func testInspectionRefusesScriptsLinksAndNetworkFolders() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ElgatoImport-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func make(_ name: String, mode: Int = 0o644) throws -> String {
+            let path = root.appending(path: name).path(percentEncoded: false)
+            try Data("text".utf8).write(to: URL(fileURLWithPath: path))
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+            return path
+        }
+        let note = try make("note.txt")
+        XCTAssertEqual(ElgatoImport.PathKind.inspect(note), .file)
+        XCTAssertEqual(ElgatoImport.PathKind.inspect(root.path(percentEncoded: false)), .folder)
+        XCTAssertNil(ElgatoImport.PathKind.inspect(try make("run.sh")))
+        XCTAssertNil(ElgatoImport.PathKind.inspect(try make("run.txt", mode: 0o755)))
+        XCTAssertNil(ElgatoImport.PathKind.inspect(note + ".missing"))
+        let alias = root.appending(path: "link.txt").path(percentEncoded: false)
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: note)
+        XCTAssertNil(ElgatoImport.PathKind.inspect(alias))
+        for path in ["/net/host.invalid/a", "/Network/Servers/a", "/System/Volumes/Data/home/a"] {
+            XCTAssertNil(ElgatoImport.PathKind.inspect(path), path)
+        }
+    }
+
+    // MARK: - Services and unsupported keys
+
+    func testServiceKeysAreOptIn() throws {
+        let cases: [(String, KeyAction, Bool)] = [
+            ("discord.mute", .discord(DiscordBinding(.mute)), false),
+            ("discord.deafen", .discord(DiscordBinding(.deafen)), false),
+            ("discord.pushto.talk", .discord(DiscordBinding(.talk)), false),
+            ("discord.pushto.mute", .discord(DiscordBinding(.silence)), false),
+            ("obsstudio.replaybuffer", .obs(.buffer), false),
+            ("obsstudio.replaybuffer.save", .obs(.buffer), true),
+        ]
+        for (id, action, suppressesLong) in cases {
+            let value = try load(only: key("com.elgato." + id, ["accessToken": "private"]))
+            let row = try XCTUnwrap(value.rows.first)
+            XCTAssertEqual(row.status, .review, id)
+            XCTAssertTrue(row.canApprove, id)
+            XCTAssertFalse(row.detail.contains("private"), id)
+            let pending = try entry(value, approved: false)
+            XCTAssertNil(pending.action, id)
+            XCTAssertEqual(pending.tile.subtitle?.hasPrefix("미승인"), true, id)
+            let approved = try entry(value, approved: true)
+            XCTAssertEqual(approved.action, action, id)
+            XCTAssertEqual(approved.suppressDefaultLong, suppressesLong, id)
+            XCTAssertFalse(approved.visible, id)
+        }
+    }
+
+    func testMediaKeysNeedAConfirmedNumber() throws {
+        let known: [Int: MediaAction] = [7: .playPause]
+        let value = try load(only: system("system.multimedia", ["actionIdx": 7]), media: known)
+        XCTAssertEqual(value.rows.first?.status, .ready)
+        XCTAssertEqual(try entry(value, approved: false).action, .local(.media(.playPause)))
+        for index in [8, "7", true, NSNull()] as [Any] {
+            let value = try load(only: system("system.multimedia", ["actionIdx": index]), media: known)
+            try assertUnsupported(value, "\(index)")
+        }
+    }
+
+    func testUnsupportedKeysKeepTheirPlaceAndReasonAfterSaving() throws {
+        var routine = system("multiactions.routine")
+        routine["Actions"] = [["Actions": [system("system.openapp", ["bundle_path": appPath])]]]
+        let keys: Keys = [
+            "0,0": routine, "1,0": system("system.hotkey"), "2,0": system("system.text", ["pastedText": "private"]),
+            "3,0": key("com.example.plugin.run"), "4,0": key("com.elgato.discord.soundboard"),
+            "0,1": key("com.elgato.obsstudio.scene"), "1,1": system("page.goto"),
+        ]
+        let value = try load(files([first], [first: keys]))
+        XCTAssertEqual(value.rows.count, keys.count, "Nested actions are not imported")
+        XCTAssertTrue(value.rows.allSatisfy { $0.status == .unsupported && !$0.canApprove })
+        XCTAssertFalse(value.rows.contains { ($0.title + $0.detail).contains("private") })
+
+        let board = try value.applying(to: Board(first: []), approved: [])
+        let saved = try JSONDecoder().decode(Board.self, from: JSONEncoder().encode(board)).validated()
+        XCTAssertEqual(saved, board)
+        let slots = saved.slots(saved.pages[1])
+        XCTAssertEqual(slots.indices.filter { slots[$0] != nil }, Array(0..<7))
+        XCTAssertEqual(slots[0]?.tile.subtitle, "미지원: 다중 동작")
+        XCTAssertTrue(slots.compactMap { $0 }.allSatisfy { $0.action == nil && $0.longAction == nil })
+    }
+
+    func testOnlyOfferedRowsCanBeApproved() throws {
+        let value = try load(files([first], [
+            first: ["0,0": system("system.hotkey"), "1,0": link(folder), "2,0": key("com.elgato.discord.mute")],
+            folder: [:],
+        ]))
+        for approved in [[0], [1], [2, 99], [-1]] as [Set<Int>] {
+            XCTAssertThrowsError(try value.applying(to: Board(first: []), approved: approved)) {
+                XCTAssertEqual($0 as? ElgatoImport.Failure, .invalidApproval)
+            }
+        }
+        XCTAssertNoThrow(try value.applying(to: Board(first: []), approved: [2]))
+    }
+
+    func testTitlesAreCleanedAndShortened() throws {
+        let title = "Two\nlines \u{202E}" + String(repeating: "가", count: 20)
+        let value = try load(only: system("system.hotkey", title: title))
+        XCTAssertEqual(value.rows.first?.title, "Two lines " + String(repeating: "가", count: 20))
+        XCTAssertEqual(try entry(value, approved: false).tile.title, "Two lines 가가가가가…")
+        let marks = "e" + String(repeating: "\u{301}", count: 5000)
+        XCTAssertNoThrow(try entry(load(only: system("system.hotkey", title: marks)), approved: false))
+    }
+
+    func testErrorsAreInKorean() {
+        let failures: [ElgatoImport.Failure] = [
+            .malformed, .unsupportedVersion, .unsupportedDevice, .tooLarge, .missingReference, .cycle, .tooDeep,
+            .protectedBack, .invalidApproval, .noRoom, .notApplied,
+        ]
+        for failure in failures {
+            XCTAssertTrue(failure.localizedDescription.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) })
+        }
+    }
+}

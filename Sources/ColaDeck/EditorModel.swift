@@ -525,6 +525,41 @@ final class EditorModel: ObservableObject {
         return true
     }
 
+    /// Whether any key, on any page, has input that is not saved or waits for consent.
+    var hasUnsavedInput: Bool { !drafts.isEmpty || pendingSave != nil || timingComparison != nil }
+
+    /// Saves reviewed Elgato pages at once and opens the first of them, only if the board is still
+    /// `expected` and no input is unsaved. `change` may only add pages and folders.
+    func applyElgatoImport(expected: Board, change: (Board) throws -> Board) -> Bool {
+        guard !isProtected else {
+            status = protectedStatus
+            return false
+        }
+        guard !preview else {
+            return reject("잠금 미리보기에서는 가져올 수 없습니다. ‘배치 편집’으로 돌아가세요.")
+        }
+        guard !hasUnsavedInput else {
+            return reject("저장하지 않은 입력이 있습니다. 먼저 저장하거나 되돌리세요.")
+        }
+        guard layout == expected else {
+            return reject("배치가 바뀌어 가져오지 않았습니다. 다시 확인하고 적용하세요.")
+        }
+        let next: Board, first: UUID
+        do {
+            next = try change(expected).validated()
+            first = try ElgatoAppend.firstPage(of: next, after: expected)
+        } catch {
+            let isBoardError = error is BoardError || error is DeckError || error is HABindingError
+            status = EditorStatus(kind: .failure,
+                                  text: isBoardError ? Self.message(for: error) : ElgatoText.message(for: error))
+            return false
+        }
+        guard commit({ $0 = next }) else { return false }
+        navigate(to: first)
+        status = EditorStatus(kind: .success, text: "Elgato 설정을 새 페이지로 가져왔습니다.")
+        return true
+    }
+
     /// Gives the selected key its own copy of the folder it opens. Other keys keep the original.
     func copyHere(longPress: Bool) {
         guard !readOnly else { return }

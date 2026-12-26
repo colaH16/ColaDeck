@@ -187,7 +187,7 @@ private struct TimingComparisonSheet: View {
 // MARK: - Header
 
 private enum SettingsSheet: String, Identifiable {
-    case general, deck, startup, connections, quota
+    case general, deck, elgato, startup, connections, quota
     var id: Self { self }
 }
 
@@ -217,6 +217,7 @@ private struct EditorHeader: View {
             switch sheet {
             case .general: LongPressSettingsView(model: model)
             case .deck: deckSettings
+            case .elgato: ElgatoImportSheet(model: model)
             case .startup: StartupSettings()
             case .connections: ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs)
             case .quota: QuotaSettings(quota: device.quota, home: device.home)
@@ -277,6 +278,11 @@ private struct EditorHeader: View {
             }
             .disabled(model.readOnly)
             Divider()
+            Button("Elgato 설정 가져오기…") {
+                if !model.readOnly { settings = .elgato }
+            }
+            .disabled(model.readOnly)
+            Divider()
             Button("시작 설정…") { settings = .startup }
             Button("연결 설정…") { settings = .connections }
             Button("AI 사용량 설정…") { settings = .quota }
@@ -286,7 +292,7 @@ private struct EditorHeader: View {
             Label("설정", systemImage: "gearshape")
         }
         .fixedSize()
-        .help("롱클릭 타이밍, 기기 화면, 자동 시작, Home Assistant·Discord·OBS 연결과 AI 사용량 출처를 설정합니다. 일반 설정과 Stream Deck 설정은 ‘배치 편집’에서만 열 수 있습니다.")
+        .help("롱클릭 타이밍, 기기 화면, Elgato 설정 가져오기, 자동 시작, Home Assistant·Discord·OBS 연결과 AI 사용량 출처를 설정합니다. 일반 설정, Stream Deck 설정과 Elgato 설정 가져오기는 ‘배치 편집’에서만 열 수 있습니다.")
     }
 
     private var deckSettings: some View {

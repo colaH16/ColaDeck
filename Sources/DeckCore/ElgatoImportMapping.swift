@@ -1,0 +1,321 @@
+import Foundation
+
+extension ElgatoImport {
+    /// What an import may know about this Mac. Replaced in tests.
+    struct Environment: Sendable {
+        /// The kind of a safe, existing target, or nil.
+        var inspect: @Sendable (String) -> PathKind?
+        /// Media actions by the `actionIdx` of Stream Deck. Only confirmed numbers belong here;
+        /// keys with any other number are not imported.
+        var media: [Int: MediaAction]
+
+        // Stream Deck 8 system.multimedia settings-schema.json. Stop (3) is not play/pause.
+        static let live = Environment(inspect: { PathKind.inspect($0) }, media: [
+            0: .previous, 1: .playPause, 2: .next, 4: .mute, 5: .volumeUp, 6: .volumeDown
+        ])
+    }
+
+    /// What becomes of one key.
+    struct Mapping: Sendable {
+        enum Place {
+            case page(isFirst: Bool, isLast: Bool)
+            case folder
+        }
+
+        enum Plan: Sendable {
+            case nothing
+            /// The key every folder already has.
+            case back
+            /// The position in the list of imported folders.
+            case folder(Int)
+            case action(KeyAction, suppressesLong: Bool)
+        }
+
+        let status: Status
+        let plan: Plan
+        /// The second caption of a key that does nothing. At most 16 characters.
+        let caption: String
+        let detail: String
+        /// Names a key without a title.
+        let label: String?
+        let symbol: String
+
+        private static func ready(_ plan: Plan, _ detail: String, label: String, symbol: String) -> Mapping {
+            Mapping(status: .ready, plan: plan, caption: "", detail: detail, label: label, symbol: symbol)
+        }
+
+        private static func review(
+            _ action: KeyAction, suppressesLong: Bool = false, caption: String, _ detail: String,
+            label: String, symbol: String
+        ) -> Mapping {
+            Mapping(status: .review, plan: .action(action, suppressesLong: suppressesLong),
+                    caption: "미승인: " + caption, detail: detail, label: label, symbol: symbol)
+        }
+
+        private static func unsupported(_ caption: String, _ detail: String) -> Mapping {
+            Mapping(status: .unsupported, plan: .nothing, caption: "미지원: " + caption, detail: detail,
+                    label: nil, symbol: "nosign")
+        }
+    }
+}
+
+extension ElgatoImport.Mapping {
+    init(_ key: ElgatoImport.Source.RawKey, place: Place, folder: (ordinal: Int, name: String)?,
+         environment: ElgatoImport.Environment) {
+        let settings = key.settings
+        switch key.action {
+        case ElgatoImport.Source.openFolder:
+            if let folder {
+                self = Self.ready(.folder(folder.ordinal), "새 폴더 열기 · \(folder.name)",
+                                  label: folder.name, symbol: "folder.fill")
+            } else {
+                // Not expected, since the source has already checked every link.
+                self = Self.unsupported("폴더", "연결된 폴더를 찾을 수 없습니다.")
+            }
+        case ElgatoImport.Source.back:
+            self = Self.back(at: key.index, place)
+        case "com.elgato.streamdeck.page.next":
+            self = Self.turn(forward: true, place)
+        case "com.elgato.streamdeck.page.previous":
+            self = Self.turn(forward: false, place)
+        case "com.elgato.streamdeck.system.openapp":
+            self = Self.app(settings, environment)
+        case "com.elgato.streamdeck.system.open":
+            self = Self.open(settings, environment)
+        case "com.elgato.streamdeck.system.website":
+            self = Self.website(settings)
+        case "com.elgato.streamdeck.system.multimedia":
+            self = Self.media(settings, environment)
+        case "com.elgato.discord.mute":
+            self = Self.discord(.mute, "음소거", "마이크 음소거를 켜고 끕니다.", symbol: "mic.slash.fill")
+        case "com.elgato.discord.deafen":
+            self = Self.discord(.deafen, "듣기 차단", "듣기 차단을 켜고 끕니다.", symbol: "speaker.slash.fill")
+        case "com.elgato.discord.pushto.talk":
+            self = Self.discord(
+                .talk, "말하기", "Discord를 눌러서 말하기로 전환합니다. 누르는 동안만 마이크를 열고, 떼면 음소거합니다.",
+                symbol: "mic.fill"
+            )
+        case "com.elgato.discord.pushto.mute":
+            self = Self.discord(
+                .silence, "임시 음소거", "Discord를 음성 감지로 전환합니다. 원래 음소거였어도 떼면 마이크가 열립니다.",
+                symbol: "mic.slash.fill"
+            )
+        case "com.elgato.obsstudio.replaybuffer":
+            self = Self.replay(
+                savesOnly: false,
+                "원본은 리플레이 버퍼를 켜고 끕니다. ColaDeck에서는 짧게 누르면 버퍼를 시작하고, 이미 켜져 있으면 저장합니다. "
+                    + "길게 누르면 저장 없이 종료하며, 누르기 시간은 ColaDeck 설정을 따릅니다."
+            )
+        case "com.elgato.obsstudio.replaybuffer.save":
+            self = Self.replay(
+                savesOnly: true,
+                "원본은 리플레이 저장만 합니다. ColaDeck에서는 버퍼가 꺼져 있으면 저장 대신 버퍼를 시작합니다. "
+                    + "길게 눌러 종료하는 기능은 끈 채로 가져옵니다."
+            )
+        default:
+            self = Self.unknown(key)
+        }
+    }
+
+    // MARK: - Navigation
+
+    private static func back(at index: Int, _ place: Place) -> Self {
+        guard case .folder = place else { return .unsupported("뒤로", "페이지에는 돌아갈 상위 폴더가 없습니다.") }
+        guard index == 0 else { return .unsupported("뒤로", "뒤로 키는 폴더의 1번 키에만 둘 수 있습니다.") }
+        return .ready(.back, "이전 화면으로 돌아갑니다.", label: "뒤로", symbol: "chevron.left")
+    }
+
+    /// Imported pages follow the existing ones, and page keys go around all of them. So a key at
+    /// either end of the profile leaves it, which nobody asked for.
+    private static func turn(forward: Bool, _ place: Place) -> Self {
+        let label = forward ? "다음" : "이전", symbol = forward ? "chevron.right" : "chevron.left"
+        let action: KeyAction = forward ? .nextPage : .previousPage
+        let warning: String
+        switch place {
+        case .page(isFirst: _, isLast: false) where forward, .page(isFirst: false, isLast: _) where !forward:
+            return .ready(.action(action, suppressesLong: false), "가져온 \(label) 페이지로 이동합니다.",
+                          label: label, symbol: symbol)
+        case .page:
+            warning = forward ? "가져온 마지막 페이지라서, 다음은 보드의 첫 페이지입니다."
+                : "가져온 첫 페이지라서, 이전은 기존 보드의 페이지입니다."
+        case .folder:
+            warning = "폴더를 나가 \(label) 페이지로 이동하며, 기존 보드의 페이지일 수 있습니다."
+        }
+        return .review(action, caption: "페이지 이동", warning, label: label, symbol: symbol)
+    }
+
+    // MARK: - Targets on this Mac
+
+    private static func app(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
+        guard hasNoArguments(settings) else { return argumentsRefused }
+        guard isTrue(settings["is_bundle"]), let path = settings["bundle_path"] as? String,
+              LocalAction.app(path).isValid, ElgatoImport.Text.isPlain(path)
+        else { return .unsupported("앱 형식", "일반 앱(.app)의 절대 경로가 아니어서 가져오지 않습니다.") }
+        guard environment.inspect(path) == .app else { return targetRefused }
+        return launch(path, note: longPressNote(settings["long_press"]))
+    }
+
+    private static func open(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
+        guard hasNoArguments(settings) else { return argumentsRefused }
+        let target = unquoted(settings["path"] as? String ?? "")
+        if isWebAddress(target) { return web(target) }
+        // Checked before looking at the disk, so nothing else ever gets there.
+        guard LocalAction.folder(target).isValid, !target.contains("\""), ElgatoImport.Text.isPlain(target) else {
+            return .unsupported("열기 대상", "단순한 절대 경로와 http(s) 주소만 가져올 수 있습니다.")
+        }
+        let name = (target as NSString).lastPathComponent
+        switch environment.inspect(target) {
+        case .app? where LocalAction.app(target).isValid:
+            return launch(target, note: "")
+        case .file? where LocalAction.file(target).isValid:
+            return .review(.local(.file(target)), caption: "파일 열기", "승인하면 기본 앱으로 파일을 엽니다: \(target)",
+                           label: name, symbol: "doc.fill")
+        case .folder?:
+            return .review(.local(.folder(target)), caption: "폴더 열기", "Finder 폴더 열기 · \(target)",
+                           label: name, symbol: "folder")
+        default:
+            return targetRefused
+        }
+    }
+
+    private static func website(_ settings: [String: Any]) -> Self {
+        if let value = settings["openInBrowser"], !isTrue(value) {
+            return .unsupported("웹 요청", "브라우저를 열지 않고 요청만 보내는 동작은 가져오지 않습니다.")
+        }
+        return web(unquoted(settings["path"] as? String ?? ""))
+    }
+
+    private static func web(_ address: String) -> Self {
+        guard isWebAddress(address), LocalAction.url(address).isValid else {
+            return .unsupported("웹 주소", "계정 정보가 없는 올바른 http(s) 주소만 가져올 수 있습니다.")
+        }
+        let plain = (address.removingPercentEncoding ?? address).lowercased()
+        let secrets = ["token", "secret", "passw", "apikey", "api_key", "api-key", "auth=", "signature", "webhook"]
+        guard !secrets.contains(where: { plain.contains($0) }) else {
+            return .unsupported("비밀 값 의심", "주소에 토큰이나 암호로 보이는 값이 있어 가져오지 않습니다.")
+        }
+        // Persist origins only: paths, queries and fragments can all carry keys, signed links or login state.
+        guard let path = URLComponents(string: address)?.percentEncodedPath, path.isEmpty || path == "/",
+              !address.unicodeScalars.contains(where: { "?#%@\\".unicodeScalars.contains($0) }), address.count <= 200 else {
+            return .unsupported("주소 재지정", "경로나 추가 값이 있거나 긴 주소입니다. 비밀 값이 없는지 확인한 뒤 직접 지정하세요.")
+        }
+        let detail = "승인하면 기본 브라우저에서 다음 주소를 엽니다. \(address)"
+        return .review(.local(.url(address)), caption: "웹사이트", detail,
+                       label: URL(string: address)?.host() ?? "웹사이트", symbol: "globe")
+    }
+
+    private static func media(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
+        guard let value = settings["actionIdx"], !isBoolean(value), let index = value as? Int,
+              let action = environment.media[index] else {
+            return .unsupported("미디어 키", "어떤 미디어 동작인지 확실하지 않아 가져오지 않습니다. ColaDeck에서 직접 지정하세요.")
+        }
+        let face: (label: String, symbol: String)
+        switch action {
+        case .playPause: face = ("재생·일시정지", "playpause.fill")
+        case .previous: face = ("이전 곡", "backward.fill")
+        case .next: face = ("다음 곡", "forward.fill")
+        case .volumeUp: face = ("음량 높이기", "speaker.wave.3.fill")
+        case .volumeDown: face = ("음량 낮추기", "speaker.wave.1.fill")
+        case .mute: face = ("음소거", "speaker.slash.fill")
+        }
+        if action == .volumeUp || action == .volumeDown {
+            return .review(.local(.media(action)), caption: "음량 조절",
+                           "시스템 \(face.label) · 한 번에 5%p씩 조절합니다. 원래 키와 조절 폭이 다를 수 있습니다.",
+                           label: face.label, symbol: face.symbol)
+        }
+        return .ready(.action(.local(.media(action)), suppressesLong: false), "미디어 · \(face.label)",
+                      label: face.label, symbol: face.symbol)
+    }
+
+    private static func launch(_ path: String, note: String) -> Self {
+        let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        return .review(.local(.app(path)), caption: "앱 실행", "앱 열기 · \(path)" + note,
+                       label: name, symbol: "app.fill")
+    }
+
+    private static func longPressNote(_ value: Any?) -> String {
+        switch value as? String {
+        case "quit"?: return " 원본의 길게 눌러 종료하는 기능은 가져오지 않습니다."
+        case ""?, "none"?: return ""
+        case nil where value == nil || value is NSNull: return ""
+        default: return " 원본의 길게 누르기 설정은 가져오지 않습니다."
+        }
+    }
+
+    private static var argumentsRefused: Self {
+        .unsupported("실행 인수", "실행 인수가 있는 동작은 가져오지 않습니다.")
+    }
+
+    private static var targetRefused: Self {
+        .unsupported("대상 확인 불가", "대상이 없거나, 읽을 수 없거나, 스크립트처럼 안전하게 열 수 없는 항목입니다.")
+    }
+
+    // MARK: - Services
+
+    private static func discord(_ action: DiscordAction, _ label: String, _ effect: String, symbol: String) -> Self {
+        .review(.discord(DiscordBinding(action)), caption: "Discord",
+                "승인하면 ColaDeck의 Discord 기능으로 바꿉니다. \(effect) "
+                    + "Discord PTB만 지원하며 꺼져 있으면 첫 누름에는 앱만 엽니다. 계정과 설정은 가져오지 않으므로 ColaDeck에서 따로 연결하세요.",
+                label: label, symbol: symbol)
+    }
+
+    private static func replay(savesOnly: Bool, _ difference: String) -> Self {
+        .review(.obs(.buffer), suppressesLong: savesOnly, caption: "OBS 리플레이",
+                "승인하면 ColaDeck의 OBS 기능으로 바꿉니다. \(difference) "
+                    + "OBS가 꺼져 있으면 첫 누름은 OBS를 실행합니다. ColaDeck에서 OBS를 따로 연결해야 합니다.",
+                label: savesOnly ? "리플레이 저장" : "리플레이 버퍼", symbol: "arrow.triangle.2.circlepath")
+    }
+
+    // MARK: - Everything else
+
+    private static func unknown(_ key: ElgatoImport.Source.RawKey) -> Self {
+        let id = key.action
+        if id.hasPrefix("com.elgato.streamdeck.multiactions") {
+            return .unsupported("다중 동작", "안에 든 동작도 가져오지 않습니다. ColaDeck에서 다중 동작을 새로 만드세요.")
+        }
+        if id.hasPrefix("com.elgato.streamdeck.system.hotkey") {
+            return .unsupported("단축키", "단축키는 자동으로 옮기지 않습니다. ColaDeck에서 직접 녹화하세요.")
+        }
+        if id == "com.elgato.streamdeck.system.text" {
+            return .unsupported("텍스트 입력", "입력할 텍스트에 비밀 값이 있을 수 있어 가져오지 않습니다.")
+        }
+        if id.hasPrefix("com.elgato.streamdeck.page.") || id.hasPrefix("com.elgato.streamdeck.profile.") {
+            return .unsupported("이동 동작", "이 이동 방식은 ColaDeck에서 지원하지 않습니다.")
+        }
+        if id.hasPrefix("com.elgato.discord.") {
+            return .unsupported("Discord 동작", "이 Discord 동작은 ColaDeck에서 지원하지 않습니다.")
+        }
+        if id.hasPrefix("com.elgato.obsstudio.") {
+            return .unsupported("OBS 동작", "이 OBS 동작은 자동으로 옮기지 않습니다.")
+        }
+        let name = ElgatoImport.Text.clean(key.name, limit: 40)
+        return .unsupported("플러그인", "지원하지 않는 동작입니다" + (name.isEmpty ? "." : ": \(name)"))
+    }
+
+    // MARK: - Settings
+
+    private static func isBoolean(_ value: Any?) -> Bool {
+        (value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false
+    }
+
+    /// Only a real `true`, not the number 1.
+    private static func isTrue(_ value: Any?) -> Bool {
+        isBoolean(value) && (value as? NSNumber)?.boolValue == true
+    }
+
+    private static func hasNoArguments(_ settings: [String: Any]) -> Bool {
+        guard let value = settings["args"], !(value is NSNull) else { return true }
+        return (value as? String)?.isEmpty == true || (value as? [Any])?.isEmpty == true
+    }
+
+    /// Stream Deck often stores paths in quotes. Only one pair around everything is removed.
+    private static func unquoted(_ text: String) -> String {
+        guard text.count >= 2, text.hasPrefix("\""), text.hasSuffix("\"") else { return text }
+        return String(text.dropFirst().dropLast())
+    }
+
+    private static func isWebAddress(_ text: String) -> Bool {
+        let start = text.prefix(8).lowercased()
+        return start.hasPrefix("http://") || start == "https://"
+    }
+}
