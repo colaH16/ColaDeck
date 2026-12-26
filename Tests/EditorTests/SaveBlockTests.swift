@@ -30,6 +30,17 @@ struct SaveBlockTests {
         #expect(model.isSelectionOccupied && !model.isDirty)
     }
 
+    @Test func explicitlySelectingTheDefaultIconAlsoWorks() throws {
+        try usingStore { model, store in
+            model.draft.chooseIcon(TileDraft.blank.symbol, isNew: true)
+            #expect(block(model) == nil)
+            model.saveDraft()
+            let reopened = EditorModel(store: store)
+            #expect(reopened.isSelectionOccupied && reopened.draft.symbol == TileDraft.blank.symbol)
+            #expect(reopened.draft.title.isEmpty && !model.isDirty)
+        }
+    }
+
     // MARK: Title
 
     @Test func untouchedBlankGetsANeutralHint() throws {
@@ -38,17 +49,22 @@ struct SaveBlockTests {
             #expect(block(model) == hint)
             #expect(hint.isNeutral && hint.place == .display)
 
-            model.draft.symbol = "heart.fill" // The title is still untouched.
+            model.draft.colorIndex = 1 // Only the default icon would be on the key.
             #expect(model.isDirty && block(model) == hint)
+            model.draft.symbol = "heart.fill"
+            #expect(block(model) == nil)
+            model.draft.symbol = TileDraft.blank.symbol
             model.draft.title = "내 키"
             #expect(block(model) == nil)
         }
     }
 
-    @Test func clearedTitleOfASavedKeyNeedsAttention() throws {
+    @Test func savedKeyWithoutNameAndIconNeedsAttention() throws {
         try usingStore { model, _ in
             saveKey(model)
             model.draft.title = ""
+            #expect(block(model) == nil) // Its icon is left.
+            model.draft.symbol = ""
             let reason = SaveBlock.missingTitle(isNew: false)
             #expect(block(model) == reason && !reason.isNeutral)
         }
@@ -114,6 +130,8 @@ struct SaveBlockTests {
         try usingStore { model, _ in
             model.draft.title = "내 키"
             model.draft.symbol = ""
+            #expect(block(model) == nil)
+            model.draft.symbol = String(repeating: "a", count: DeckSpec.maxSymbolLength + 1)
             #expect(block(model) == .invalidIcon)
             model.draft.symbol = "star.fill"
             model.draft.colorIndex = DeckSpec.colorCount
@@ -168,11 +186,11 @@ struct SaveBlockTests {
 
     @Test func reasonsFollowOneAnotherUntilTheKeyIsValid() throws {
         try usingStore { model, _ in
-            model.draft.display = KeyDisplay(kind: .sensor, serverID: UUID(), entityID: "")
             model.draft.action = .local(.url("example"))
             #expect(block(model) == .missingTitle(isNew: true))
+            model.draft.display = KeyDisplay(kind: .sensor, serverID: UUID(), entityID: "")
+            #expect(block(model) == .missingSensor) // A value needs no name.
             model.draft.title = "내 키"
-            #expect(block(model) == .missingSensor)
             model.draft.display = nil
             #expect(block(model) == .invalidTarget(.url, longPress: false))
             model.draft.action = .local(.url("https://example.com"))

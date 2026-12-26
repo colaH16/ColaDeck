@@ -724,7 +724,7 @@ struct ServiceDraftTests {
             }
             #expect(SaveBlock.subtitleTooLong(excess: 2).text.contains("2자"))
             model.draft.title = ""
-            #expect(model.saveBlock(awaitsAction: false) == .missingTitle(isNew: false)) // The title comes first.
+            #expect(model.saveBlock(awaitsAction: false) == .subtitleTooLarge) // The title is optional.
 
             model.draft.title = "내 키"
             model.draft.subtitle = " \(longest) "

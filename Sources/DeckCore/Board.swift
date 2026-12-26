@@ -345,7 +345,8 @@ public struct Board: Codable, Equatable, Sendable {
                 if let child = old?.child {
                     new?.child = child
                 } else {
-                    let folder = Panel.folder(named: try entry.tile.validated().title)
+                    // A folder is managed by its name, so it has one even if its key shows none.
+                    let folder = Panel.folder(named: try entry.tile.validated().firstCaption ?? "폴더")
                     try draft.add([folder])
                     new?.child = folder.id
                 }
@@ -620,9 +621,11 @@ public struct Board: Codable, Equatable, Sendable {
         if case .preset? = entry.longAction { throw BoardError.invalidStructure }
         if case .preset(var preset)? = entry.action {
             preset.item.title = preset.item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            // The preset keeps a name of its own on a key without a title. `validate` requires one.
             guard var climate = source,
                   preset.serverID == climate.serverID, preset.climateID == climate.entityID,
-                  preset.item.title == entry.tile.title, preset.item.visible == entry.visible
+                  entry.tile.title.isEmpty || preset.item.title == entry.tile.title,
+                  preset.item.visible == entry.visible
             else { throw BoardError.invalidStructure }
             climate.presets[0] = preset.item
             try climate.validate(visible: true)
@@ -700,7 +703,7 @@ public struct Board: Codable, Equatable, Sendable {
             for index in panel.slots.indices {
                 guard var entry = panel.slots[index] else { continue }
                 location = "panels[\(source)].slots[\(index)]"
-                entry.tile = try entry.tile.validated()
+                entry.tile = try entry.tile.legacyValidated()
                 guard entry.action == nil || entry.kind == .regular,
                       entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
                       entry.display == nil, entry.serviceDisplay == nil, entry.serviceLocked == nil,

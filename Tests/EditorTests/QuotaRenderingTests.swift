@@ -116,7 +116,7 @@ import Testing
     @Test func bothCaptionsKeepAShareOfTheirRow() throws {
         let long = "거실에어컨제습모드예약켜기끄기설"
         for layout in layouts() {
-            let row = layout.captions
+            let row = try #require(layout.captions)
             for (title, subtitle) in [("맥", "한도"), (long, "한도"), ("맥", long), (long, long)] {
                 let captions = KeyRenderer.quotaCaptions([title, subtitle], in: row)
                 try #require(captions.count == 2)
@@ -164,8 +164,9 @@ import Testing
                     let area = try #require(changedArea(base, new), "\(name) is not drawn, \(look) \(extra)")
                     #expect(row.insetBy(dx: -1, dy: -1).integral.contains(area), "\(name) \(look) \(extra) \(area)")
                 }
-                try expectChange(makeTile("침실", "한도"), in: layout.captions, "title")
-                try expectChange(makeTile("사용량", "계정"), in: layout.captions, "subtitle")
+                let captions = try #require(layout.captions)
+                try expectChange(makeTile("침실", "한도"), in: captions, "title")
+                try expectChange(makeTile("사용량", "계정"), in: captions, "subtitle")
                 try expectChange(nil, makeQuota("Pro", secondary: extra.secondary, note: extra.note),
                                  in: layout.account, "account")
                 try expectChange(nil, makeQuota(primary: "5h 42%", secondary: extra.secondary, note: extra.note),

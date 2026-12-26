@@ -110,7 +110,7 @@ enum TimingComparison {
     /// Compares `board` with `next`, which has the key at `index` on `page` saved and common timing on.
     static func text(board: Board, saving next: Board, at index: Int, on page: UUID) -> String {
         let entry = next.slots(page)[index]
-        var saved = ["저장할 키: \(BoardPlace.location(of: index, on: page, in: board)) ‘\(entry?.tile.title ?? "")’"]
+        var saved = ["저장할 키: \(BoardPlace.location(of: index, on: page, in: board)) ‘\(entry?.tile.listName ?? "")’"]
         if let new = Behavior(entry, in: next) {
             saved.append("짧게: \(seconds(new.timing.long)) 미만에서 떼면 실행")
             saved.append("길게: \(new.timing.trigger)")
@@ -169,7 +169,7 @@ enum TimingComparison {
                 if let edited, edited.page == panel, edited.index == index { continue }
                 guard let entry, let old = Behavior(entry, in: board), let new = Behavior(updated[index], in: next),
                       old.timing != new.timing else { continue }
-                let lines = ["\(BoardPlace.location(of: index, on: panel, in: board)) ‘\(entry.tile.title)’",
+                let lines = ["\(BoardPlace.location(of: index, on: panel, in: board)) ‘\(entry.tile.listName)’",
                              "이전 길게: \(old.timing.trigger)", "변경 길게: \(new.timing.trigger)"]
                     + overrideNote(entry) + changes(from: old, to: new)
                 blocks.append(lines.joined(separator: "\n  "))

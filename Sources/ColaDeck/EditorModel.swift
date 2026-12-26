@@ -5,9 +5,11 @@ import DeckCore
 
 /// `action`, `ha`, `discord`, `obs` and `preset` describe the tap; `longAction` is separate.
 struct TileDraft: Equatable, Sendable {
+    /// Optional. Blank text is stored as none.
     var title: String
     /// The optional second caption. Blank text is stored as none.
     var subtitle: String = ""
+    /// Empty for a key that shows only its captions.
     var symbol: String
     var colorIndex: Int
 
@@ -31,6 +33,8 @@ struct TileDraft: Equatable, Sendable {
     /// Captions the key with its ordinary status, unless there is a second caption.
     var showStatus = true
     var serviceBasis = ServiceBasis()
+    var faceBasis = FaceBasis()
+    var pickedDefaultIcon = false
     var ha: HABinding? {
         get { if case .ha(let binding) = action { binding } else { nil } }
         set { if newValue != nil || ha != nil { action = newValue.map(KeyAction.ha) } }
@@ -71,6 +75,8 @@ struct TileDraft: Equatable, Sendable {
         serviceDisplay = entry.serviceDisplay
         serviceLocked = entry.serviceLocked == true
         showStatus = entry.showStatus ?? true
+        faceBasis.keepsBlankTitle = trimmedTitle.isEmpty
+        faceBasis.presetName = preset?.item.title ?? ""
     }
 
     var trimmedTitle: String {
@@ -81,19 +87,20 @@ struct TileDraft: Equatable, Sendable {
         subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Whether the draft could be stored. A new key also needs more than its default icon; see `lacksFace`.
     var isValid: Bool {
-        guard trimmedTitle.utf8.count <= Tile.maxTitleBytes else { return false }
-        let titleLength = trimmedTitle.count
-        guard titleLength >= 1, titleLength <= DeckSpec.maxTitleLength else { return false }
+        guard !lacksFace(isNew: false) else { return false }
+        guard trimmedTitle.utf8.count <= Tile.maxTitleBytes,
+              trimmedTitle.count <= DeckSpec.maxTitleLength else { return false }
         guard trimmedSubtitle.utf8.count <= Tile.maxTitleBytes,
               trimmedSubtitle.count <= DeckSpec.maxTitleLength else { return false }
         guard colorIndex >= 0, colorIndex < DeckSpec.colorCount else { return false }
         guard hasValidLocalActions else { return false }
         guard display?.isReadyToSave ?? true else { return false }
-        return !symbol.isEmpty && symbol.count <= DeckSpec.maxSymbolLength
+        return symbol.count <= DeckSpec.maxSymbolLength
     }
 
-    /// The key to store. A preset always carries the title and visibility of its key.
+    /// The key to store. A preset always carries the visibility of its key, and the title if there is one.
     fileprivate var entry: Entry {
         var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
         tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
@@ -112,7 +119,7 @@ struct TileDraft: Equatable, Sendable {
             entry.suppressDefaultLong = suppressDefaultLong
             entry.cancelOverride = cancelOverride
             if var preset {
-                preset.item.title = tile.title
+                preset.item.title = tile.title.isEmpty ? presetName(for: preset) : tile.title
                 preset.item.visible = visible
                 entry.action = .preset(preset)
             }
@@ -289,7 +296,7 @@ final class EditorModel: ObservableObject {
     var isSelectionOccupied: Bool { tile(at: selection) != nil }
     var isDirty: Bool { hasDraft(at: selection) }
     var canSave: Bool {
-        !readOnly && isDirty && draft.isValid
+        !readOnly && isDirty && draft.isValid && !draft.lacksFace(isNew: !isSelectionOccupied)
             && !runsMissingMulti(longPress: false) && !runsMissingMulti(longPress: true)
     }
     var canClear: Bool { !readOnly && isSelectionOccupied && selectedEntry?.kind != .back }
@@ -631,11 +638,16 @@ final class EditorModel: ObservableObject {
         updated.suppressDefaultLong = false
         updated.cancelOverride = nil
         updated.visible = false
+        // A title or icon the user removed stays away. A borrowed icon only stands in for a removed one.
+        func name(_ title: String, _ symbol: String) {
+            if !updated.faceBasis.keepsBlankTitle { updated.title = title }
+            if !updated.symbol.isEmpty, updated.symbol != updated.faceBasis.filledSymbol { updated.symbol = symbol }
+        }
         switch kind {
         case .regular: break
-        case .folder: updated.title = "폴더"; updated.symbol = "folder.fill"
-        case .previous: updated.title = "이전"; updated.symbol = "chevron.left"
-        case .next: updated.title = "다음"; updated.symbol = "chevron.right"
+        case .folder: name("폴더", "folder.fill")
+        case .previous: name("이전", "chevron.left")
+        case .next: name("다음", "chevron.right")
         case .back: return
         }
         draft = updated
@@ -674,6 +686,7 @@ final class EditorModel: ObservableObject {
         if removed.keepsPermissions {
             restored.display = old.display
             restored.restoreService(of: old)
+            restored.settleIcon()
         }
         removedInputs = nil
         storeDraft(restored)
@@ -685,11 +698,13 @@ final class EditorModel: ObservableObject {
         new.action = Self.restricted(value.action, replacing: old.action, visible: value.visible)
         new.longAction = Self.restricted(value.longAction, replacing: old.longAction, visible: value.visible)
         new.display = restrictedDisplay(value, replacing: old)
+        new.settleTitle(replacing: old, isSaved: selectedEntry != nil)
         if var preset = new.preset {
-            if new.trimmedTitle.isEmpty, !Self.sameTarget(new.action, old.action) {
-                new.title = preset.item.title
+            if !Self.sameTarget(new.action, old.action) {
+                new.suggestTitle(preset.item.title)
+                new.faceBasis.presetName = preset.item.title
             }
-            preset.item.title = new.title
+            preset.item.title = new.presetName(for: preset)
             preset.item.visible = new.visible
             new.preset = preset
         }
@@ -711,6 +726,7 @@ final class EditorModel: ObservableObject {
         // A later long press must not inherit the setting of a removed one.
         if !keepsLongPress(new, replacing: selectedEntry) { new.cancelOverride = nil }
         new.settleService(replacing: old)
+        new.settleIcon()
         return new
     }
 
@@ -851,7 +867,8 @@ final class EditorModel: ObservableObject {
         let resolved = resolvingDefaultLong(draft, replacing: old)
         var entry = resolved.entry
         if let climate = climateNeedingFolder(resolved, replacing: old) {
-            entry.longAction = .folder(try board.createFolder(name: entry.tile.title, climate: climate))
+            entry.longAction = .folder(try board.createFolder(name: entry.tile.firstCaption ?? "에어컨",
+                                                                climate: climate))
         }
         if !entry.hasLongPress { entry.cancelOverride = nil }
         if switchingTiming { board.usesCommonTiming = true }
@@ -1030,6 +1047,8 @@ final class EditorModel: ObservableObject {
             return "뒤로 키는 바꾸거나 비울 수 없습니다."
         case DeckError.invalidTitle:
             return "이름을 확인하세요. 비어 있거나 너무 깁니다."
+        case DeckError.emptyTile:
+            return "이름과 아이콘 중 하나는 있어야 합니다."
         default:
             return "변경할 수 없습니다. 키 동작과 폴더 연결을 확인하세요. 폴더 안에서 같은 폴더로 돌아가는 연결은 만들 수 없습니다."
         }

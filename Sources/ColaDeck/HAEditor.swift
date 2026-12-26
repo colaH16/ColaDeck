@@ -242,8 +242,8 @@ struct HAEditor: View {
             if draft.action == nil {
                 draft.suggestHA(id, title: autoName(item), for: .ha(next),
                                 replacing: binding?.entityID, oldTitle: autoName(current?.entityID))
-            } else if isBlank(draft.title) {
-                draft.title = autoName(item)
+            } else {
+                draft.suggestTitle(autoName(item))
             }
             draft.bind(.ha(next), longPress: true)
         } else {
@@ -268,7 +268,7 @@ struct HAEditor: View {
                                  item: HAPreset(entityID: id, title: draft.trimmedTitle))
         draft.suggestHA(id, title: autoName(item), for: .preset(next),
                         replacing: old?.item.entityID, oldTitle: autoName(oldID))
-        next.item.title = draft.trimmedTitle
+        next.item.title = isBlank(draft.title) ? autoName(item) : draft.trimmedTitle
         hide(&draft)
         draft.action = .preset(next)
         model.draft = draft
@@ -289,7 +289,7 @@ struct HAEditor: View {
     private func setPresetLocked(_ scope: Scope, _ on: Bool) {
         guard accepts(scope), var next = preset, belongs(next) else { return }
         var draft = model.draft
-        next.item.title = draft.trimmedTitle
+        if !isBlank(draft.title) { next.item.title = draft.trimmedTitle }
         next.item.visible = draft.visible
         next.item.controlLocked = on && draft.visible
         guard next != preset else { return }

@@ -148,22 +148,86 @@ enum KeyLayout {
         }
     }
 
+    /// A key without an icon or without a title. From the top: icon, state, value and captions.
+    /// Only what exists has a place, and the rest shares the whole key.
+    struct Sparse: Equatable, Sendable {
+        let icon: NSRect?
+        let state: NSRect?
+        let value: NSRect?
+        let captions: [NSRect]
+    }
+
+    /// `captions` is the number of caption lines: up to two, or one below an icon. A small badge never
+    /// moves the text; a large one may.
+    static func sparse(hasIcon: Bool, hasState: Bool, hasValue: Bool, captions: Int, badge: Badge) -> Sparse {
+        let live = (hasState ? 1 : 0) + (hasValue ? 1 : 0)
+        let count = live + captions
+        let isLarge = badge == .large
+        guard count > 0 else {
+            guard hasIcon else { return Sparse(icon: nil, state: nil, value: nil, captions: []) }
+            // As large as possible below the badge.
+            let icon = switch badge {
+            case .none: NSRect(x: 12, y: 12, width: 48, height: 48)
+            case .small: NSRect(x: 12, y: 8, width: 48, height: 44)
+            case .large: NSRect(x: 12, y: 6, width: 48, height: 36)
+            }
+            return Sparse(icon: icon, state: nil, value: nil, captions: [])
+        }
+
+        let heights: (live: CGFloat, caption: CGFloat)
+        switch (count, hasIcon) {
+        case (1, true): heights = (18, 13)
+        case (1, false): heights = (22, 18)
+        case (2, true): heights = (17, 12)
+        case (2, false): heights = (18, 14)
+        case (3, false) where !isLarge: heights = (15, 12)
+        case (3, _): heights = (14, 10.5)
+        case _ where isLarge: heights = (10, 9)
+        default: heights = (14, 10)
+        }
+        let total = CGFloat(live) * heights.live + CGFloat(captions) * heights.caption
+        // Text is as wide as the key, so it has to stay below the badge.
+        let ceiling: CGFloat = isLarge ? 42.5 : 52.5
+        let top = hasIcon ? total + (count == 1 ? 6 : 4) : min(36 + total / 2, ceiling)
+
+        var y = top
+        func row(_ height: CGFloat) -> NSRect {
+            y -= height
+            let inset: CGFloat = y < 5 ? 6 : 5
+            return NSRect(x: inset, y: y, width: 72 - 2 * inset, height: height)
+        }
+        let state = hasState ? row(heights.live) : nil
+        let value = hasValue ? row(heights.live) : nil
+        let lines = (0..<captions).map { _ in row(heights.caption) }
+
+        guard hasIcon else { return Sparse(icon: nil, state: state, value: value, captions: lines) }
+        let columns: (x: CGFloat, width: CGFloat)
+        switch badge {
+        case .none: columns = (14, 44)
+        case .small: columns = (20, 32)
+        case .large: columns = (9, 31)
+        }
+        let icon = NSRect(x: columns.x, y: top + 2, width: columns.width, height: 64 - top)
+        return Sparse(icon: icon, state: state, value: value, captions: lines)
+    }
+
     /// A key with account usage. From the top: icon and account, usage, countdown, longer window,
     /// note and captions.
     struct Quota: Equatable, Sendable {
-        /// Nil only beside a large badge, where a note may need the room.
+        /// Nil without an icon, and beside a large badge if a note needs the room.
         let icon: NSRect?
         let account: NSRect
         let primary: NSRect
         let countdown: NSRect
         let secondary: NSRect?
         let note: NSRect?
-        /// Title and subtitle side by side.
-        let captions: NSRect
+        /// Title and subtitle side by side. Nil without both: the other rows share the room.
+        let captions: NSRect?
     }
 
     /// Only a large badge moves the rows. If everything is shown beside one, the note moves up next to it.
-    static func quota(hasSecondary: Bool, hasNote: Bool, badge: Badge) -> Quota {
+    static func quota(hasSecondary: Bool, hasNote: Bool, badge: Badge,
+                      hasIcon: Bool = true, hasCaptions: Bool = true) -> Quota {
         let isLarge = badge == .large
         let raisesNote = isLarge && hasSecondary && hasNote
         let hasLowerNote = hasNote && !raisesNote
@@ -177,14 +241,21 @@ enum KeyLayout {
         case (true, _, _): heights = (9, 8.5, 8.5, 12.5)
         }
 
+        // Without captions, the other rows grow in proportion to fill the same height.
+        let extras: CGFloat = (hasSecondary ? 1 : 0) + (hasLowerNote ? 1 : 0)
+        let live = extras * heights.extra + heights.countdown + heights.primary
+        let stretch = hasCaptions ? 1 : (live + heights.captions) / live
+
         // Stacked from the bottom. Everything up to `primary` stays below the badge.
         var y: CGFloat = 4
-        func row(_ height: CGFloat) -> NSRect {
+        func row(_ base: CGFloat) -> NSRect {
+            // Rounded down to half a point, so the rows never grow into the badge.
+            let height = (base * stretch * 2).rounded(.down) / 2
             let inset: CGFloat = y < 5 ? 6 : 5
             defer { y += height }
             return NSRect(x: inset, y: y, width: 72 - 2 * inset, height: height)
         }
-        let captions = row(heights.captions)
+        let captions = hasCaptions ? row(heights.captions) : nil
         let lowerNote = hasLowerNote ? row(heights.extra) : nil
         let secondary = hasSecondary ? row(heights.extra) : nil
         let countdown = row(heights.countdown)
@@ -192,9 +263,15 @@ enum KeyLayout {
 
         let icon = NSRect(x: 5, y: 55, width: 11, height: 11)
         let besideBadge = NSRect(x: 5, y: 43, width: 37, height: 11)
-        let account = !isLarge ? NSRect(x: 18, y: 54.5, width: 34, height: 12.5)
-            : raisesNote ? NSRect(x: 5, y: 55, width: 37, height: 12) : besideBadge
-        return Quota(icon: raisesNote ? nil : icon, account: account, primary: primary, countdown: countdown,
+        let account: NSRect
+        switch (isLarge, hasIcon) {
+        case (false, true): account = NSRect(x: 18, y: 54.5, width: 34, height: 12.5)
+        case (false, false): account = NSRect(x: 5, y: 54.5, width: 47, height: 12.5)
+        case (true, _) where raisesNote: account = NSRect(x: 5, y: 55, width: 37, height: 12)
+        case (true, true): account = besideBadge
+        case (true, false): account = NSRect(x: 5, y: 49, width: 37, height: 12)
+        }
+        return Quota(icon: raisesNote || !hasIcon ? nil : icon, account: account, primary: primary, countdown: countdown,
                      secondary: secondary, note: raisesNote ? besideBadge : lowerNote, captions: captions)
     }
 }
@@ -288,6 +365,10 @@ enum KeyRenderer {
     @MainActor private static func drawKey(
         _ tile: Tile, tint: KeyColor, state: String?, value: String?, badge: KeyLayout.Badge, cg: CGContext
     ) {
+        guard !tile.symbol.isEmpty, visibleText(tile.title) != nil else {
+            return drawSparse(tile, tint: tint, state: visibleText(state), value: visibleText(value),
+                              badge: badge, cg: cg)
+        }
         if let subtitle = visibleText(tile.subtitle) {
             return drawCaptions(tile, subtitle: subtitle, tint: tint, state: visibleText(state),
                                 value: visibleText(value), badge: badge, cg: cg)
@@ -304,6 +385,31 @@ enum KeyRenderer {
             drawValue(value, in: title, largest: 13)
         } else {
             drawTitle(tile.title, in: title, size: hasState ? 11 : 12)
+        }
+    }
+
+    // MARK: No icon or no title
+
+    /// Everything that exists is shown: there is room for a state, a value and the captions together.
+    @MainActor private static func drawSparse(
+        _ tile: Tile, tint: KeyColor, state: String?, value: String?, badge: KeyLayout.Badge, cg: CGContext
+    ) {
+        let captions = [tile.title, tile.subtitle].compactMap { visibleText($0) }
+        let layout = KeyLayout.sparse(hasIcon: !tile.symbol.isEmpty, hasState: state != nil, hasValue: value != nil,
+                                      captions: captions.count, badge: badge)
+        if let icon = layout.icon { drawSymbol(tile.symbol, tint: tint.nsColor, in: icon, cg: cg) }
+        // The subtitle is never larger than the title.
+        var largest = CGFloat.greatestFiniteMagnitude
+        for (caption, row) in zip(captions, layout.captions) {
+            largest = min(largest, lineSize(caption, live: false, in: row))
+            drawLine(caption, size: largest, live: false, in: row, cg: cg)
+        }
+        if let value, let row = layout.value {
+            drawLine(value, size: lineSize(value, live: true, in: row), live: true, in: row, cg: cg)
+        }
+        // Last, so that nothing can cover it.
+        if let state, let row = layout.state {
+            drawLine(state, size: lineSize(state, live: true, in: row), live: true, in: row, cg: cg)
         }
     }
 
@@ -409,7 +515,9 @@ enum KeyRenderer {
         badge: KeyLayout.Badge, cg: CGContext
     ) {
         let secondary = visibleText(quota.secondary), note = visibleText(quota.note)
-        let layout = KeyLayout.quota(hasSecondary: secondary != nil, hasNote: note != nil, badge: badge)
+        let texts = [tile.title, tile.subtitle].compactMap { visibleText($0) }
+        let layout = KeyLayout.quota(hasSecondary: secondary != nil, hasNote: note != nil, badge: badge,
+                                     hasIcon: !tile.symbol.isEmpty, hasCaptions: !texts.isEmpty)
         if let icon = layout.icon { drawSymbol(tile.symbol, tint: tint.nsColor, in: icon, cg: cg) }
         if let account = visibleText(quota.account) {
             let size = lineSize(account, live: true, in: layout.account)
@@ -419,9 +527,10 @@ enum KeyRenderer {
             drawLine(account, size: size, live: true, in: row, cg: cg)
         }
 
-        let captions = quotaCaptions([tile.title, tile.subtitle].compactMap { visibleText($0) }, in: layout.captions)
-        for caption in captions {
-            drawLine(caption.text, size: caption.size, live: false, in: caption.row, cg: cg)
+        if let row = layout.captions {
+            for caption in quotaCaptions(texts, in: row) {
+                drawLine(caption.text, size: caption.size, live: false, in: caption.row, cg: cg)
+            }
         }
 
         func draw(_ text: String?, in row: NSRect?, color: KeyColor) {
@@ -564,6 +673,8 @@ enum KeyRenderer {
     @MainActor private static func drawSymbol(
         _ name: String, tint: NSColor, in box: NSRect, cg: CGContext
     ) {
+        // No icon was chosen. Only an unknown name gets a replacement.
+        guard !name.isEmpty else { return }
         let config = NSImage.SymbolConfiguration(pointSize: 30, weight: .semibold)
         let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)
             ?? NSImage(systemSymbolName: "questionmark.app", accessibilityDescription: nil)

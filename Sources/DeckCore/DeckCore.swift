@@ -12,6 +12,8 @@ public enum DeckError: Error, Equatable, Sendable {
     case occupiedDestination(Int)
     case invalidTitle
     case invalidSymbol
+    /// Neither a caption nor an icon.
+    case emptyTile
     case invalidColorIndex(Int)
     case invalidSlotCount(profile: Profile, count: Int)
     case unsupportedVersion(Int)
@@ -29,9 +31,11 @@ extension DeckError: LocalizedError {
         case .occupiedDestination(let index):
             return "Slot \(index) is already occupied."
         case .invalidTitle:
-            return "A title must contain 1 to 16 characters after trimming."
+            return "The title is too long, or missing where one is required."
         case .invalidSymbol:
-            return "A symbol must contain 1 to 64 ASCII letters, digits or dots."
+            return "The symbol is not made of up to 64 ASCII letters, digits or dots, or missing where one is required."
+        case .emptyTile:
+            return "A key needs a caption or an icon."
         case .invalidColorIndex(let index):
             return "Color index \(index) is not in 0...5."
         case .invalidSlotCount(let profile, let count):
@@ -46,10 +50,12 @@ extension DeckError: LocalizedError {
     }
 }
 
-/// A plain value. Its contents are validated whenever it enters a `Layout`.
+/// A plain value. Its contents are validated whenever it enters a `Layout` or `Board`.
 public struct Tile: Codable, Hashable, Sendable {
     public static let maxTitleBytes = 1024
+    /// Empty for a key without a name. Files from before v5 always have one.
     public var title: String
+    /// Empty for a key without an icon, which then needs a caption. Files from before v5 always have one.
     public var symbol: String
     public var colorIndex: Int
     /// An optional second caption with the same limits as the title. Stored since v5.
@@ -61,27 +67,39 @@ public struct Tile: Codable, Hashable, Sendable {
         self.colorIndex = colorIndex
     }
 
-    /// Returns a copy with trimmed captions, or throws if any field is invalid.
-    /// A blank second caption becomes nil.
+    /// The first caption that is not blank, for naming things after a key. Nil if it has none.
+    public var firstCaption: String? {
+        [title, subtitle ?? ""].map(Self.trimmed).first { !$0.isEmpty }
+    }
+
+    /// Returns a copy with trimmed captions, or throws if any field is invalid or nothing would be left to see.
+    /// A blank second caption becomes nil. It may also stand alone, and is then not moved to the first line.
     func validated() throws -> Tile {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.utf8.count <= Self.maxTitleBytes, (1...16).contains(trimmed.count) else {
+        let first = Self.trimmed(title), second = Self.trimmed(subtitle ?? "")
+        guard [first, second].allSatisfy({ $0.utf8.count <= Self.maxTitleBytes && $0.count <= 16 }) else {
             throw DeckError.invalidTitle
         }
-        let second = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard second.utf8.count <= Self.maxTitleBytes, second.count <= 16 else {
-            throw DeckError.invalidTitle
-        }
-        guard (1...64).contains(symbol.utf8.count),
-              symbol.utf8.allSatisfy(Self.isSymbolByte) else {
+        guard symbol.utf8.count <= 64, symbol.utf8.allSatisfy(Self.isSymbolByte) else {
             throw DeckError.invalidSymbol
         }
         guard (0...5).contains(colorIndex) else {
             throw DeckError.invalidColorIndex(colorIndex)
         }
-        var tile = Tile(title: trimmed, symbol: symbol, colorIndex: colorIndex)
+        var tile = Tile(title: first, symbol: symbol, colorIndex: colorIndex)
         tile.subtitle = second.isEmpty ? nil : second
+        guard !tile.symbol.isEmpty || tile.firstCaption != nil else { throw DeckError.emptyTile }
         return tile
+    }
+
+    /// The rule from before v5, when every key had both a title and an icon.
+    func legacyValidated() throws -> Tile {
+        guard !Self.trimmed(title).isEmpty else { throw DeckError.invalidTitle }
+        guard !symbol.isEmpty else { throw DeckError.invalidSymbol }
+        return try validated()
+    }
+
+    private static func trimmed(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func isSymbolByte(_ byte: UInt8) -> Bool {
@@ -212,7 +230,7 @@ public struct Layout: Codable, Equatable, Sendable {
     private static func singleCaption(_ tile: Tile) throws -> Tile {
         var tile = tile
         tile.subtitle = nil
-        return try tile.validated()
+        return try tile.legacyValidated()
     }
 }
 

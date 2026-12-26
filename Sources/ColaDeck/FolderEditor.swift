@@ -38,9 +38,9 @@ extension TileDraft {
         }
     }
 
-    /// Fills in a blank key only; existing titles and icons are the user's.
+    /// Fills in a blank key only; existing titles and icons are the user's, and so is the lack of one.
     mutating func suggest(title newTitle: String, symbol newSymbol: String) {
-        if trimmedTitle.isEmpty { title = String(newTitle.prefix(DeckSpec.maxTitleLength)) }
+        suggestTitle(newTitle)
         if symbol == TileDraft.blank.symbol { symbol = newSymbol }
     }
 

@@ -204,7 +204,8 @@ private struct FolderLinksSheet: View {
         func matches(_ link: FolderLinks.Link, _ query: String) -> Bool {
             let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
             guard !needle.isEmpty else { return true }
-            return [tile(link)?.title ?? "", location(link), name(link.folder)].contains {
+            let key = tile(link)
+            return [key?.listName ?? "", key?.subtitle ?? "", location(link), name(link.folder)].contains {
                 $0.precomposedStringWithCanonicalMapping.range(of: needle, options: .caseInsensitive) != nil
             }
         }
@@ -291,12 +292,13 @@ private struct FolderLinksSheet: View {
     }
 
     private func row(_ link: FolderLinks.Link, in snapshot: Snapshot) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: snapshot.tile(link)?.symbol ?? "questionmark")
+        let symbol = snapshot.tile(link)?.symbol ?? "questionmark"
+        return HStack(spacing: 8) {
+            Image(systemName: symbol.isEmpty ? "textformat" : symbol)
                 .frame(width: 22)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(snapshot.tile(link)?.title ?? "")
+                Text(snapshot.tile(link)?.listName ?? "")
                 Text(snapshot.location(link)).font(.caption).foregroundStyle(.secondary)
                 Text("현재 폴더: \(snapshot.name(link.folder))").font(.caption).foregroundStyle(.secondary)
             }

@@ -49,6 +49,12 @@ private struct IconChoice: Identifiable {
         self.name = name
     }
 
+    /// Leaves only the captions on a static key.
+    static let noIcon = IconChoice("", "아이콘 없음")
+
+    /// What the grid draws for this choice.
+    var image: String { symbol.isEmpty ? "nosign" : symbol }
+
     static let all: [IconChoice] = [
         IconChoice("air.conditioner.horizontal.fill", "에어컨"),
         IconChoice("fan.fill", "선풍기"),
@@ -513,8 +519,14 @@ struct KeyPreview: Equatable {
         self.quota = face?.state == nil && shown.title == entry.tile.title ? quota : nil
     }
 
+    var hasIcon: Bool { !tile.symbol.isEmpty }
+
+    /// Without an icon or a title, the rest shares the whole key.
+    var isSparse: Bool { !hasIcon || KeyRenderer.visibleText(tile.title) == nil }
+
     /// Next to a state, the value takes the place of the title. With two captions, both of them stay.
-    private var valueReplacesTitle: Bool { state != nil && value != nil && subtitle == nil }
+    /// A sparse key has room for everything.
+    private var valueReplacesTitle: Bool { state != nil && value != nil && subtitle == nil && !isSparse }
 
     /// The value, if it has a row of its own between the icon and the captions.
     var valueRow: String? { valueReplacesTitle ? nil : value }
@@ -523,11 +535,21 @@ struct KeyPreview: Equatable {
 
     var subtitle: String? { tile.subtitle.flatMap { $0.isEmpty ? nil : $0 } }
 
-    var captions: String { [tile.title, subtitle].compactMap { $0 }.joined(separator: " ") }
+    /// The title and the subtitle, as far as they exist.
+    var captionLines: [String] { [tile.title, tile.subtitle].compactMap { KeyRenderer.visibleText($0) } }
+
+    var captions: String { captionLines.joined(separator: " ") }
+
+    var helpText: String { quota?.detail ?? (captionLines.isEmpty ? Self.nameless : captions) }
 
     var accessibilityText: String {
-        [tile.title, subtitle, state, value, quota?.detail].compactMap { $0 }.joined(separator: ", ")
+        // The usage names its account by itself.
+        let names = captionLines.isEmpty && quota == nil ? [Self.nameless] : captionLines
+        return (names + [state, value, quota?.detail].compactMap { $0 }).joined(separator: ", ")
     }
+
+    /// Never drawn on the key.
+    private static let nameless = "이름 없는 키"
 }
 
 extension Entry {
@@ -704,7 +726,7 @@ private struct SlotView: View {
     }
 
     private var helpText: String {
-        key?.quota?.detail ?? key?.captions ?? "빈 칸"
+        key?.helpText ?? "빈 칸"
     }
 
     private var accessibilityText: String {
@@ -747,6 +769,8 @@ private struct KeyFace: View {
                 filledBackground(shape)
                 if let quota = key.quota {
                     usage(quota, on: key)
+                } else if key.isSparse {
+                    sparse(key)
                 } else {
                     content(key)
                 }
@@ -790,9 +814,35 @@ private struct KeyFace: View {
         }
     }
 
+    /// A key without an icon or without a title. Uses the rows of the device.
+    private func sparse(_ key: KeyPreview) -> some View {
+        let state = KeyRenderer.visibleText(key.state), value = KeyRenderer.visibleText(key.value)
+        let captions = key.captionLines
+        let layout = KeyLayout.sparse(hasIcon: key.hasIcon, hasState: state != nil, hasValue: value != nil,
+                                      captions: captions.count, badge: .none)
+        let scale = size / 72
+        return ZStack {
+            if let icon = layout.icon {
+                Image(systemName: key.tile.symbol)
+                    .resizable()
+                    .scaledToFit()
+                    .font(.system(size: icon.height * scale, weight: .semibold))
+                    .foregroundStyle(Palette.accent(key.tile.colorIndex))
+                    .frame(width: icon.width * scale, height: icon.height * scale)
+                    .position(x: icon.midX * scale, y: (72 - icon.midY) * scale)
+            }
+            if let state, let row = layout.state { usageRow(Text(state), in: row) }
+            if let value, let row = layout.value { usageRow(Text(value), in: row) }
+            ForEach(captions.indices, id: \.self) { line in
+                usageRow(Text(captions[line]), in: layout.captions[line], color: .white.opacity(0.88))
+            }
+        }
+    }
+
     /// Uses the rows of the device.
     private func usage(_ quota: QuotaPresentation, on key: KeyPreview) -> some View {
-        let layout = KeyLayout.quota(hasSecondary: quota.secondary != nil, hasNote: quota.note != nil, badge: .none)
+        let layout = KeyLayout.quota(hasSecondary: quota.secondary != nil, hasNote: quota.note != nil, badge: .none,
+                                     hasIcon: key.hasIcon, hasCaptions: !key.captionLines.isEmpty)
         return ZStack {
             if let icon = layout.icon {
                 usageRow(Text(Image(systemName: key.tile.symbol)), in: icon, color: Palette.accent(key.tile.colorIndex))
@@ -802,7 +852,7 @@ private struct KeyFace: View {
             usageRow(Text(quota.countdown), in: layout.countdown)
             if let secondary = quota.secondary, let row = layout.secondary { usageRow(Text(secondary), in: row) }
             if let note = quota.note, let row = layout.note { usageRow(Text(note), in: row, color: .orange) }
-            usageRow(Text(key.captions), in: layout.captions)
+            if let row = layout.captions { usageRow(Text(key.captions), in: row) }
         }
     }
 
@@ -1009,13 +1059,14 @@ private struct InspectorView: View {
 
     private var captionSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            CaptionField(label: "이름", subject: "이름은", prompt: "키 이름", accessibilityLabel: "키 이름",
+            CaptionField(label: "이름 (선택)", subject: "이름은", prompt: "비우면 이름 없이 표시",
+                         accessibilityLabel: "키 이름, 선택 사항",
                          text: $model.draft.title, trimmed: model.draft.trimmedTitle,
                          isOneOfTwo: !model.draft.trimmedSubtitle.isEmpty, onSubmit: submitCaption)
             CaptionField(label: "둘째 줄 (선택)", subject: "둘째 줄은", prompt: "비우면 한 줄만 표시",
                          accessibilityLabel: "키 이름 둘째 줄, 선택 사항",
                          text: $model.draft.subtitle, trimmed: model.draft.trimmedSubtitle,
-                         isOneOfTwo: true, onSubmit: submitCaption)
+                         isOneOfTwo: !model.draft.trimmedTitle.isEmpty, onSubmit: submitCaption)
         }
     }
 
@@ -1032,10 +1083,17 @@ private struct InspectorView: View {
                 ActionNote(text: "값을 숨길 때 이 아이콘을 표시합니다.")
             } else if let service = model.draft.effectiveService, service.quotaTarget == nil {
                 ActionNote(text: "상태를 표시하는 동안에는 아이콘이나 색이 달라질 수 있습니다.")
+            } else if model.draft.symbol.isEmpty {
+                ActionNote(text: "아이콘 없이 이름과 둘째 줄만 표시합니다.")
             }
             IconGrid(
-                selection: $model.draft.symbol,
-                accent: Palette.accent(model.draft.colorIndex)
+                selection: Binding(get: { model.draft.symbol }, set: { symbol in
+                    let isNew = !model.isSelectionOccupied
+                    model.draft.chooseIcon(symbol, isNew: isNew)
+                }),
+                accent: Palette.accent(model.draft.colorIndex),
+                // Dynamic information needs an icon to fall back on.
+                allowsNone: model.draft.displayInformation == nil
             )
         }
     }
@@ -1600,6 +1658,9 @@ private struct InspectorSummary: View {
 private struct IconGrid: View {
     @Binding var selection: String
     let accent: Color
+    let allowsNone: Bool
+
+    private var choices: [IconChoice] { (allowsNone ? [IconChoice.noIcon] : []) + IconChoice.all }
 
     private static let columns: [GridItem] = Array(
         repeating: GridItem(.fixed(32), spacing: 5),
@@ -1608,7 +1669,7 @@ private struct IconGrid: View {
 
     var body: some View {
         LazyVGrid(columns: Self.columns, alignment: .leading, spacing: 5) {
-            ForEach(IconChoice.all) { choice in
+            ForEach(choices) { choice in
                 IconCell(
                     choice: choice,
                     isSelected: selection == choice.symbol,
@@ -1630,7 +1691,7 @@ private struct IconCell: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         Button(action: action) {
-            Image(systemName: choice.symbol)
+            Image(systemName: choice.image)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(isSelected ? accent : Color.white.opacity(0.7))
                 .frame(width: 32, height: 30)

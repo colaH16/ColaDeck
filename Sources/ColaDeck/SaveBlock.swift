@@ -19,7 +19,9 @@ enum SaveBlock: Equatable, Sendable {
     case awaitsAction
     /// A service was opened without choosing its target, and nothing else changed.
     case awaitsTarget
+    /// Neither a caption nor an icon. The default icon of a new key does not count.
     case missingTitle(isNew: Bool)
+    /// The same, with only spaces in the title.
     case whitespaceTitle
     case titleTooLong(excess: Int)
     /// Few characters, but too many bytes.
@@ -64,8 +66,10 @@ enum SaveBlock: Equatable, Sendable {
         case .unchanged: return "저장할 변경 사항이 없습니다."
         case .awaitsAction: return "바꾼 입력 방식에 맞는 동작을 고르거나 이전 방식으로 돌아가세요."
         case .awaitsTarget: return "고르던 동작의 대상을 아직 정하지 않아 바뀐 내용이 없습니다."
-        case .missingTitle(let isNew): return isNew ? "이름을 입력하면 추가할 수 있습니다." : "이름을 입력하세요."
-        case .whitespaceTitle: return "이름에 공백만 있습니다. 글자를 입력하세요."
+        case .missingTitle(let isNew):
+            return isNew ? "이름을 입력하거나 아이콘을 고르면 추가할 수 있습니다."
+                : "이름과 아이콘이 모두 없습니다. 이름을 입력하거나 아이콘을 고르세요."
+        case .whitespaceTitle: return "이름에 공백만 있습니다. 글자를 입력하거나 다른 아이콘을 고르세요."
         case .titleTooLong(let excess):
             return "이름은 \(DeckSpec.maxTitleLength)자까지 쓸 수 있습니다. \(excess)자를 줄이세요."
         case .titleTooLarge: return "이름의 데이터가 너무 큽니다. 특수 문자나 이모지를 줄이세요."
@@ -132,11 +136,10 @@ private extension TileDraft {
 
     /// Asks `isValid` about the title alone, so the limits stay in one place.
     private func titleProblem(isNew: Bool) -> SaveBlock? {
+        if lacksFace(isNew: isNew) { return title.isEmpty ? .missingTitle(isNew: isNew) : .whitespaceTitle }
         var probe = Self.blank
         probe.title = title
         guard !probe.isValid else { return nil }
-        if title.isEmpty { return .missingTitle(isNew: isNew) }
-        if trimmedTitle.isEmpty { return .whitespaceTitle }
         let excess = trimmedTitle.count - DeckSpec.maxTitleLength
         return excess > 0 ? .titleTooLong(excess: excess) : .titleTooLarge
     }

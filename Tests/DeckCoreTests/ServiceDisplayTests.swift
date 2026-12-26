@@ -130,13 +130,13 @@ final class ServiceDisplayTests: XCTestCase {
         for invalid in [longest + "가", heavy] {
             XCTAssertThrowsError(try stored(invalid)) { XCTAssertEqual($0 as? DeckError, .invalidTitle) }
         }
-        // The first caption stays required.
+        // It may stand alone, and stays in its own line.
         var board = Board(first: []), untitled = key()
         untitled.tile.title = " "
         untitled.tile.subtitle = "둘째"
-        XCTAssertThrowsError(try board.set(untitled, at: 0, on: page)) {
-            XCTAssertEqual($0 as? DeckError, .invalidTitle)
-        }
+        try board.set(untitled, at: 0, on: page)
+        XCTAssertEqual(board.slots(page)[0]?.tile.title, "")
+        XCTAssertEqual(board.slots(page)[0]?.tile.subtitle, "둘째")
     }
 
     // MARK: - Saving
