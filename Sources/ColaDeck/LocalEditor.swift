@@ -6,11 +6,12 @@ import UniformTypeIdentifiers
 // MARK: - Names
 
 enum LocalKind: CaseIterable, Hashable, Sendable {
-    case app, file, folder, url, media, shortcut
+    case app, quit, file, folder, url, media, shortcut
 
     var title: String {
         switch self {
         case .app: "앱 열기"
+        case .quit: "앱 종료"
         case .file: "파일 열기"
         case .folder: "Finder 폴더 열기"
         case .url: "웹 주소 열기"
@@ -19,7 +20,7 @@ enum LocalKind: CaseIterable, Hashable, Sendable {
         }
     }
 
-    /// Nil if the picked item does not fit this kind, so that the previous action stays.
+    /// Syntactic path check. A single-key app pick must still capture the app's identity.
     func action(for url: URL) -> LocalAction? {
         guard url.isFileURL else { return nil }
         let isApp = url.pathExtension.lowercased() == "app"
@@ -102,7 +103,8 @@ extension LocalAction {
 
     var kind: LocalKind {
         switch self {
-        case .app: .app
+        case .app, .openApp: .app
+        case .quit: .quit
         case .file: .file
         case .folder: .folder
         case .url: .url
@@ -116,14 +118,15 @@ extension LocalAction {
         switch self {
         case .media(let media): media.title
         case .shortcut(let binding): "\(kind.title) \(binding.chord.label)"
-        case .app, .file, .folder, .url: kind.title
+        case .app, .openApp, .quit, .file, .folder, .url: kind.title
         }
     }
 
-    /// What the action opens. A shortcut opens nothing, so its receiving app does not count.
+    /// The local target. A shortcut's receiving app is checked separately.
     var path: String? {
         switch self {
         case .app(let path), .file(let path), .folder(let path): path
+        case .openApp(let target), .quit(let target): target.path
         case .url, .media, .shortcut: nil
         }
     }
@@ -131,7 +134,8 @@ extension LocalAction {
     /// Shown after a failed press. Never names the target.
     var failureNotice: String {
         switch self {
-        case .app: "앱을 열지 못했습니다. 편집기에서 앱을 다시 선택하세요."
+        case .app, .openApp: "앱을 열지 못했습니다. 편집기에서 앱을 다시 선택하세요."
+        case .quit: "앱 종료를 확인하지 못했습니다. 실행 중인 앱과 저장 대화상자를 확인하세요."
         case .file: "파일을 열지 못했습니다. 편집기에서 파일을 다시 선택하세요."
         case .folder: "Finder 폴더를 열지 못했습니다. 편집기에서 폴더를 다시 선택하세요."
         case .url: "웹 주소를 열지 못했습니다. 편집기에서 주소를 확인하세요."
@@ -144,9 +148,7 @@ extension LocalAction {
     func targetState(
         using check: @escaping @Sendable (LocalAction) -> LocalPath.State = { LocalPath.state(of: $0) }
     ) async -> LocalPath.State {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: check(self)) }
-        }
+        await localLookup { check(self) }
     }
 
     /// Suggested for a blank key. Names a file or app, but never a web address.
@@ -154,7 +156,9 @@ extension LocalAction {
 
     private var suggestedTitle: String {
         switch self {
-        case .app(let path): ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        case .app(let path): MultiStepOrigin.appName(path)
+        case .openApp(let app): MultiStepOrigin.appName(app.path)
+        case .quit(let app): "\(MultiStepOrigin.appName(app.path)) 종료"
         case .file(let path), .folder(let path): (path as NSString).lastPathComponent
         case .url: "웹 페이지"
         case .media(let media): media.title
@@ -164,7 +168,8 @@ extension LocalAction {
 
     private var symbol: String {
         switch self {
-        case .app: "app.fill"
+        case .app, .openApp: "app.fill"
+        case .quit: "xmark.app.fill"
         case .file: "doc.fill"
         case .folder: "folder.fill"
         case .url: "globe"
@@ -195,13 +200,80 @@ extension TileDraft {
 
 // MARK: - Pick
 
-/// A target picked for one key, waiting for its check.
-struct LocalPick: Equatable {
-    let id = UUID()
+/// A slow or unavailable volume must not block the editor or the cooperative executor.
+private func localLookup<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: work()) }
+    }
+}
+
+extension LocalAction {
+    var selectedApp: AppTarget? {
+        switch self {
+        case .openApp(let target), .quit(let target): target
+        default: nil
+        }
+    }
+}
+
+/// A suggestion is never a change to the key. Only the confirmation button starts a new pick.
+struct LocalTargetReview: Sendable {
     let action: LocalAction
+    let notice: String?
+    let candidates: [AppTarget]
+    let replacement: LocalAction?
+
+    init(_ action: LocalAction, state: LocalPath.State, candidates: [AppTarget]) {
+        self.action = action
+        guard state == .missing, let original = action.selectedApp else {
+            self.candidates = []
+            replacement = nil
+            if state == .missing, case .app = action {
+                notice = "저장된 경로에 앱이 없습니다. 이전 설정에는 앱 식별자가 없어 후보를 찾을 수 없습니다. 앱을 직접 선택하세요."
+            } else if state == .unsupported, action.selectedApp != nil {
+                notice = "앱이 바뀌었거나 확인할 수 없습니다. 앱을 다시 선택하세요."
+            } else {
+                notice = action.kind.notice(for: state)
+            }
+            return
+        }
+        self.candidates = candidates
+        guard candidates.count == 1, let candidate = candidates.first else {
+            replacement = nil
+            notice = candidates.isEmpty
+                ? "기존 위치에서 앱을 찾지 못했고 일치하는 후보도 없습니다. 직접 선택하세요."
+                : "같은 식별자의 앱이 여러 개입니다. 경로를 확인하고 직접 선택하세요."
+            return
+        }
+        guard candidate.isValid, candidate.path != original.path, candidate.bundleID == original.bundleID,
+              candidate.identity == original.identity, candidate.isWebApp == original.isWebApp else {
+            replacement = nil
+            notice = "후보가 기존 앱과 일치하지 않습니다. 대상 앱을 직접 확인하고 선택하세요."
+            return
+        }
+        notice = "기존 위치에 앱이 없습니다. 아래 경로와 식별자를 확인한 뒤 다시 연결하세요."
+        replacement = action.kind == .quit ? .quit(candidate) : .openApp(candidate)
+    }
+
+    static func load(_ action: LocalAction,
+                     check: @escaping @Sendable (LocalAction) -> LocalPath.State = LocalPath.state,
+                     find: @escaping @Sendable (String) -> [AppTarget] = AppTarget.candidates) async -> Self {
+        await localLookup {
+            let state = check(action)
+            let candidates = state == .missing ? action.selectedApp.map { find($0.bundleID) } : nil
+            return Self(action, state: state, candidates: candidates ?? [])
+        }
+    }
+}
+
+/// A target picked for one key, waiting for its check.
+struct LocalPick: Equatable, Sendable {
+    let id = UUID()
+    private(set) var action: LocalAction
     let longPress: Bool
     fileprivate let page: UUID
     fileprivate let selection: Int
+    fileprivate let revision: Int
     fileprivate let previous: KeyAction?
 
     @MainActor
@@ -210,14 +282,35 @@ struct LocalPick: Equatable {
         self.longPress = longPress
         page = model.page
         selection = model.selection
+        revision = model.slotRevision
         previous = model.draft.shownAction(longPress: longPress)
+    }
+
+    /// A panel choice supplies only a path. A confirmed suggestion already names the exact app
+    /// shown to the user, so a new lookup must return that same, still unique candidate.
+    func resolved(for kind: LocalKind,
+                  inspect: @escaping @Sendable (String) -> AppTarget? = AppTarget.inspect,
+                  review: @escaping @Sendable (LocalAction) async -> LocalTargetReview = { await .load($0) }
+    ) async -> LocalPick? {
+        var result = self
+        switch action {
+        case .app(let path):
+            guard let target = await localLookup({ inspect(path) }), target.isValid, target.path == path else { return nil }
+            result.action = kind == .quit ? .quit(target) : .openApp(target)
+        case .openApp, .quit:
+            guard case .local(let old)? = previous, await review(old).replacement == action else { return nil }
+        default: break
+        }
+        return result.action.kind == kind ? result : nil
     }
 }
 
 extension EditorModel {
     /// Assigns a usable target, unless the key or its action changed during the check.
     func assign(_ pick: LocalPick, state: LocalPath.State) {
-        guard state == .usable, !readOnly, page == pick.page, selection == pick.selection, draft.kind != .back,
+        if case .app = pick.action { return } // A path alone cannot authorize a new single-key action.
+        guard state == .usable, !readOnly, page == pick.page, selection == pick.selection,
+              slotRevision == pick.revision, draft.kind != .back, pick.action.isValid,
               pick.previous == draft.shownAction(longPress: pick.longPress),
               pick.previous != .local(pick.action) else { return }
         var updated = draft
@@ -233,10 +326,14 @@ struct LocalActionEditor: View {
     @ObservedObject var model: EditorModel
     let kind: LocalKind
     let longPress: Bool
+    @Binding var modeSwitch: InputModeSwitch
     @State private var failure: String?
-    @State private var picked: LocalPick?
-    /// The state of the current target. Nil while it is being checked.
-    @State private var state: LocalPath.State?
+    @State private var review: LocalTargetReview?
+
+    private var picked: LocalPick? {
+        get { modeSwitch.localPicks[longPress] }
+        nonmutating set { modeSwitch.localPicks[longPress] = newValue }
+    }
 
     /// Nil while the key still has an action of another kind.
     private var current: LocalAction? {
@@ -248,27 +345,58 @@ struct LocalActionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             switch kind {
-            case .app, .file, .folder: targetButton
+            case .app, .quit:
+                targetButton
+                if kind == .quit {
+                    note("실행 중인 앱에 정상 종료를 한 번 요청합니다. 앱에서 저장 여부를 묻거나 종료를 거부할 수 있습니다.")
+                }
+                if let app = current?.selectedApp {
+                    note("\(app.path)\n\(app.bundleID)")
+                }
+            case .file, .folder: targetButton
             case .url: addressField
             case .media: mediaPicker
             case .shortcut: ShortcutActionEditor(model: model, longPress: longPress)
             }
+            if picked != nil { note("대상을 확인하고 있습니다. 확인이 끝나야 저장할 수 있습니다.") }
             if let failure { note(failure, .red) }
-            if let state, let text = kind.notice(for: state) { note(text, .orange) }
+            if let review, current == review.action, let text = review.notice {
+                note(text, .orange)
+                ForEach(review.candidates, id: \.self) { app in
+                    note("\(app.path)\n\(app.bundleID)")
+                }
+                if let replacement = review.replacement {
+                    Button("이 앱으로 다시 연결") {
+                        guard current == review.action, !model.readOnly else { return }
+                        failure = nil
+                        picked = LocalPick(replacement, longPress: longPress, in: model)
+                    }
+                    .disabled(picked != nil)
+                    .accessibilityLabel("\(gesture) \(kind.title) 대상 다시 연결")
+                    .accessibilityHint("표시된 앱을 확인하고 초안에 적용합니다. 저장해야 키가 바뀝니다.")
+                }
+            }
             note("잠금 중에는 실행되지 않습니다.")
         }
         .task(id: current) {
-            state = nil
+            review = nil
             guard let current, current.path != nil else { return }
-            let found = await current.targetState()
-            if !Task.isCancelled { state = found }
+            let found = await LocalTargetReview.load(current)
+            if !Task.isCancelled { review = found }
         }
         .task(id: picked) {
             guard let picked else { return }
-            let found = await picked.action.targetState()
-            guard !Task.isCancelled else { return }
-            failure = kind.notice(for: found)
-            model.assign(picked, state: found)
+            let resolved = await picked.resolved(for: kind)
+            guard !Task.isCancelled, self.picked == picked else { return }
+            if let resolved {
+                let found = await resolved.action.targetState()
+                guard !Task.isCancelled, self.picked == picked else { return }
+                failure = kind.notice(for: found)
+                model.assign(resolved, state: found)
+            } else {
+                failure = "앱이 바뀌었거나 확인할 수 없어 적용하지 않았습니다. 직접 다시 선택하세요."
+                review = nil
+            }
             // Done, so showing this view again must not assign it again.
             self.picked = nil
         }
@@ -297,13 +425,17 @@ struct LocalActionEditor: View {
             }
         }
         .help(current?.path ?? prompt)
-        .accessibilityLabel(prompt)
-        .accessibilityValue(name ?? "선택 안 함")
+        .disabled(picked != nil)
+        .accessibilityLabel("\(gesture) \(prompt)")
+        .accessibilityValue(current?.path ?? "선택 안 함")
     }
+
+    private var gesture: String { longPress ? "길게 누르기" : "짧게 누르기" }
 
     private var prompt: String {
         switch kind {
-        case .app: "앱 선택…"
+        case .app: "열 앱 선택…"
+        case .quit: "종료할 앱 선택…"
         case .file: "파일 선택…"
         default: "Finder 폴더 선택…"
         }
@@ -311,19 +443,23 @@ struct LocalActionEditor: View {
 
     private func pick() {
         guard !model.readOnly else { return }
-        let page = model.page, selection = model.selection
+        let page = model.page, selection = model.selection, revision = model.slotRevision
+        let previous = model.draft.shownAction(longPress: longPress)
         let panel = NSOpenPanel()
         panel.canChooseFiles = kind != .folder
         panel.canChooseDirectories = kind == .folder
         panel.allowsMultipleSelection = false
         panel.prompt = "선택"
-        if kind == .app {
+        if kind == .app || kind == .quit {
+            panel.message = "\(gesture) · \(kind.title)\nSafari에서 Dock에 추가한 웹 앱은 홈 폴더의 응용 프로그램에서 선택하세요."
             panel.allowedContentTypes = [.application]
             panel.directoryURL = URL(filePath: "/Applications", directoryHint: .isDirectory)
         }
         guard panel.runModal() == .OK, let url = panel.url,
-              model.page == page, model.selection == selection else { return }
-        guard let action = kind.action(for: url) else {
+              model.page == page, model.selection == selection, model.slotRevision == revision,
+              previous == model.draft.shownAction(longPress: longPress) else { return }
+        let pathKind = kind == .quit ? LocalKind.app : kind
+        guard let action = pathKind.action(for: url) else {
             picked = nil
             failure = kind == .file ? "이 항목은 쓸 수 없습니다. 앱은 ‘앱 열기’에서 선택하세요."
                 : "이 항목은 쓸 수 없습니다. 다른 항목을 선택하세요."

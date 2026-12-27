@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import DeckCore
+@testable import DeckCore
 @testable import ColaDeck
 
 /// What the review shows, and that approvals count only for exactly what was reviewed.
@@ -122,6 +122,61 @@ struct ElgatoReviewTests {
                 await session.checking?.value
                 #expect(session.isFinished && model.slots[1]?.importIssue == .unapproved)
             }
+        }
+    }
+
+    // AC-053, AC-055. A different app can have exactly the same path, ID and preview text.
+    @Test func appIdentityIsCheckedAtApprovalAndApply() async throws {
+        let page = UUID().uuidString
+        let manifests = [
+            "manifest.json": Data(#"{"Version":"3.0","Pages":{"Pages":["\#(page)"]}}"#.utf8),
+            "Profiles/\(page)/manifest.json": Data("""
+            {"Controllers":[{"Type":"Keypad","Actions":{"1,0":{
+              "UUID":"com.elgato.streamdeck.system.openapp",
+              "Settings":{"is_bundle":true,"bundle_path":"/Old/Example.app",
+                          "bundle_id":"test.example","long_press":"quit"}
+            }}}]}
+            """.utf8)
+        ]
+        func preview(_ identity: String) throws -> ElgatoPreview {
+            let app = AppTarget(path: "/New/Example.app", bundleID: "test.example", identity: identity)
+            return try ElgatoPreview(ElgatoImport(manifests: manifests, environment: .init(
+                inspect: { $0 == app.path ? .app : nil }, media: [:],
+                inspectApp: { $0 == app.path ? app : nil }, isMissing: { $0 == "/Old/Example.app" },
+                candidates: { $0 == app.bundleID ? [app] : [] }
+            )))
+        }
+        let first = try preview("first"), next = try preview("next")
+        #expect(first.rows.first?.after == next.rows.first?.after && !first.isSame(as: next))
+        try await using { model, session, source in
+            let before = model.layout
+            source.set(first)
+            session.reviewAgain()
+            await session.reading?.value
+            source.set(next)
+            session.setApproved(true, row: 0)
+            #expect(session.isChecking && !session.canApply)
+            await session.checking?.value
+            #expect(session.approved.isEmpty && session.notice?.text == ElgatoSession.changedText)
+
+            session.setApproved(true, row: 0)
+            await session.checking?.value
+            #expect(session.approved == [0] && model.layout == before)
+            source.set(first)
+            session.apply()
+            await session.checking?.value
+            #expect(session.approved.isEmpty && model.layout == before && !session.isFinished)
+
+            session.setApproved(true, row: 0)
+            await session.checking?.value
+            session.apply()
+            await session.checking?.value
+            let target = try #require(first.rows.first?.appTarget)
+            #expect(session.isFinished && !source.blockedMain)
+            #expect(model.slots[1]?.action == .local(.openApp(target)))
+            #expect(model.slots[1]?.longAction == .local(.quit(target)))
+            model.undo()
+            #expect(model.layout == before)
         }
     }
 

@@ -28,7 +28,7 @@ struct LocalDispatch {
     }
 }
 
-/// The status text. A late failure replaces only the text that its own request left there.
+/// The status text. A late result replaces only the text that its own request left there.
 struct StatusLine {
     var text: String {
         didSet { request = nil }
@@ -43,7 +43,7 @@ struct StatusLine {
         self.request = request
     }
 
-    mutating func fail(_ request: UUID, with text: String) {
+    mutating func update(_ request: UUID, with text: String) {
         guard self.request == request else { return }
         show(text, for: request)
     }

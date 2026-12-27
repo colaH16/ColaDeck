@@ -6,7 +6,10 @@ public enum MediaAction: String, Codable, Hashable, Sendable, CaseIterable {
 
 /// Something a key does on this Mac. Paths are absolute. Never holds arguments or commands.
 public enum LocalAction: Codable, Hashable, Sendable {
+    /// Existing layouts and multi-action launch steps keep their original path semantics.
     case app(String)
+    case openApp(AppTarget)
+    case quit(AppTarget)
     case file(String)
     case folder(String)
     case url(String)
@@ -18,6 +21,7 @@ public enum LocalAction: Codable, Hashable, Sendable {
         switch self {
         case .app(let path):
             Self.validPath(path) && (path as NSString).pathExtension.lowercased() == "app"
+        case .openApp(let target), .quit(let target): target.isValid
         case .file(let path): Self.validPath(path) && !path.hasSuffix("/")
         case .folder(let path): Self.validPath(path)
         case .url(let text): Self.validURL(text)

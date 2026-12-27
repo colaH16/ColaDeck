@@ -72,6 +72,13 @@ extension ElgatoImport {
             return .file
         }
 
+        /// A refused or unreadable target is not evidence that an app moved.
+        static func isMissing(_ path: String) -> Bool {
+            guard !mayMount(path) else { return false }
+            var info = stat()
+            return lstat(path, &info) != 0 && errno == ENOENT
+        }
+
         /// Merely looking at a path in these folders can make macOS contact the server it names.
         private static func mayMount(_ path: String) -> Bool {
             let path = path.lowercased() + "/"
@@ -89,6 +96,45 @@ extension ElgatoImport {
             guard let real = realpath(path, nil) else { return nil }
             defer { free(real) }
             return String(cString: real)
+        }
+    }
+}
+
+extension ElgatoImport {
+    /// The two gestures in an openapp key refer to a single verified app.
+    struct AppLink: Sendable {
+        let original: String
+        let target: AppTarget
+        let quit: Bool
+
+        enum Failure: Error {
+            case unavailable, ambiguous, mismatch
+        }
+
+        static func resolve(_ path: String, bundleID: String?, _ environment: Environment) -> Result<AppTarget, Failure> {
+            if environment.inspect(path) == .app {
+                guard let app = environment.inspectApp(path), app.isValid, app.path == path else {
+                    return .failure(.unavailable)
+                }
+                guard bundleID == nil || app.bundleID == bundleID else { return .failure(.mismatch) }
+                return .success(app)
+            }
+            guard let bundleID, environment.isMissing(path) else { return .failure(.unavailable) }
+            let candidates = environment.candidates(bundleID)
+            guard let candidate = candidates.first else { return .failure(.unavailable) }
+            guard candidates.count == 1 else { return .failure(.ambiguous) }
+            guard candidate.bundleID == bundleID else { return .failure(.mismatch) }
+            guard candidate.isValid, candidate.path != path, Text.isPlain(candidate.path),
+                  environment.inspect(candidate.path) == .app,
+                  environment.inspectApp(candidate.path) == candidate else { return .failure(.unavailable) }
+            return .success(candidate)
+        }
+
+        func isCurrent(in environment: Environment) -> Bool {
+            guard case .success(let app) = Self.resolve(original, bundleID: target.bundleID, environment) else {
+                return false
+            }
+            return app == target
         }
     }
 }

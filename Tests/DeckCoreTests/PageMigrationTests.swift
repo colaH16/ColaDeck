@@ -83,6 +83,36 @@ final class PageMigrationTests: XCTestCase {
 
     // MARK: - Converting v5
 
+    func testV5LocalAppCannotIntroduceNewCommands() throws {
+        let target = AppTarget(path: "/Demo.app", bundleID: "test.Demo", identity: "sample")
+        func encoded(_ command: LocalAction) throws -> Any {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(KeyAction.local(command)))
+        }
+        for field in ["action", "longAction"] {
+            for command in [LocalAction.openApp(target), .quit(target)] {
+                let data = try editKey(original, slot: 5) { $0[field] = try encoded(command) }
+                try assertRejected(data, "unknownField", "decode", version: 5,
+                                   location: "panels[0].slots[5]", field)
+            }
+        }
+        let legacy = try editKey(original, slot: 5) { $0["action"] = try encoded(.app(target.path)) }
+        try legacy.write(to: url)
+        let board = try store.load()
+        let first = try id(BoardFixtures.first)
+        XCTAssertEqual(board.slots(first)[5]?.action, .local(.app(target.path)))
+        let current = try editKey(Data(contentsOf: url), slot: 5) {
+            $0["action"] = try encoded(.openApp(target))
+            $0["longAction"] = try encoded(.quit(target))
+            $0["suppressDefaultLong"] = false
+        }
+        try current.write(to: url)
+        let updated = try store.load()
+        XCTAssertEqual(updated.slots(first)[5]?.action, .local(.openApp(target)))
+        XCTAssertEqual(updated.slots(first)[5]?.longAction, .local(.quit(target)))
+        try store.save(updated)
+        XCTAssertEqual(try store.load(), updated)
+    }
+
     func testV5ConvertsOnceWithAnExactPrivateBackup() throws {
         try original.write(to: url)
         let loaded = try store.load()

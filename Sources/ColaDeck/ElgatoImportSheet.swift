@@ -71,7 +71,7 @@ struct ElgatoImportSheet: View {
                 Spacer(minLength: 12)
                 if session.isChecking {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text("원본 확인 중…").font(.callout).foregroundStyle(.secondary)
+                    Text("원본과 대상 확인 중…").font(.callout).foregroundStyle(.secondary)
                 }
                 Button("취소", role: .cancel) {
                     // The sheet disappears later, and nothing may be saved until then.
@@ -321,7 +321,7 @@ private struct ElgatoRow: View {
                 line("차이", row.difference, isWarning: true)
                 line("누락", row.missing, isWarning: true)
                 if row.canApprove {
-                    Toggle("이 동작 승인", isOn: $isApproved)
+                    Toggle(row.appTarget == nil ? "이 동작 승인" : "이 앱과 동작 승인", isOn: $isApproved)
                         .toggleStyle(.checkbox)
                         .accessibilityLabel(Text(verbatim: "\(row.location), \(title) 동작 승인"))
                         .accessibilityHint(Text(verbatim: approvalHint))

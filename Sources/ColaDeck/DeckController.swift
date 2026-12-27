@@ -509,6 +509,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private var quotaBoard: AnyCancellable?
     private let launcher = ServiceLauncher()
     private let local = LocalDispatch()
+    private let quitApp = AppQuitDispatch()
     /// Watches the front app only while a device is connected.
     private let shortcutFocus = ShortcutFocus.mac()
     private lazy var shortcuts = ShortcutKeys(focus: shortcutFocus)
@@ -1157,7 +1158,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func updateMulti(_ id: UUID, _ text: String, step: String?) {
         switch multi.update(id, status: text, step: step) {
         case .ignored: break
-        case .late: line.fail(id, with: text)
+        case .late: line.update(id, with: text)
         case .shown:
             // The redraw can replace the text, so it goes first.
             batch { render(onlyIfChanged: true) }
@@ -1282,10 +1283,26 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                 feedback.mark(.cancelled, key: press.key, started: press.started)
             case .ignored: break
             }
+        case .local(.quit(let target)):
+            let request = UUID()
+            let outcome = quitApp.run(target, screen: screen.session, isCurrent: {
+                self.worker?.acceptingInput == true && !self.stopping && !self.isTerminating && self.editor.diagnostic == nil
+            }) { [weak self] result in
+                self?.line.update(request, with: result.rawValue)
+            }
+            switch outcome {
+            case .requested:
+                line.show("앱 종료 요청함", for: request)
+                feedback.mark(.stopRequested, key: press.key, started: press.started)
+            case .failed(let reason):
+                line.show(reason.rawValue, for: request)
+                feedback.mark(.cancelled, key: press.key, started: press.started)
+            case .ignored: break
+            }
         case .local(let action):
             let request = UUID()
             let outcome = local.run(action, screen: screen.session) { [weak self] in
-                self?.line.fail(request, with: action.failureNotice)
+                self?.line.update(request, with: action.failureNotice)
             }
             switch outcome {
             case .sent:

@@ -36,7 +36,11 @@ public enum MultiCommand: Codable, Equatable, Sendable {
     var isValid: Bool {
         switch self {
         case .local(let action, let wait):
-            if case .app = action { return action.isValid }
+            switch action {
+            case .app: return action.isValid
+            case .openApp, .quit: return false
+            default: break
+            }
             return action.isValid && !wait
         case .shortcut(let chord, _): return chord.isSupportedKey
         case .delay(let tenths): return (1...100).contains(tenths)

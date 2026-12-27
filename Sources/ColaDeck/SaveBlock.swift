@@ -85,6 +85,7 @@ enum SaveBlock: Equatable, Sendable {
             switch kind {
             case .url: return "‘\(slot)’에 https://example.com처럼 전체 웹 주소를 입력하세요."
             case .app: return "‘\(slot)’에서 열 앱을 다시 고르세요."
+            case .quit: return "‘\(slot)’에서 종료할 앱을 다시 고르세요."
             case .file: return "‘\(slot)’에서 열 파일을 다시 고르세요."
             case .folder: return "‘\(slot)’에서 열 Finder 폴더를 다시 고르세요."
             case .media: return "‘\(slot)’의 미디어 동작을 다시 고르세요."

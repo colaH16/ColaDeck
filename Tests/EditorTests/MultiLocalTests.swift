@@ -143,6 +143,16 @@ struct MultiLocalTests {
 
     // MARK: Opening
 
+    // AC-055, AC-037. Malformed lists must not route single-key-only commands to an opener.
+    @Test func refusesSingleKeyOnlyAppActions() async {
+        let target = AppTarget(path: "/Apps/Demo.app", bundleID: "test.demo", identity: "fixture")
+        for action: LocalAction in [.quit(target), .openApp(target)] {
+            let step = MultiStep(command: .local(action, wait: false), continueOnFailure: true)
+            #expect(await rig.run(step).isBlocked)
+        }
+        #expect(rig.requests.isEmpty && rig.posts.isEmpty)
+    }
+
     @Test func launchDoesNotWaitAndReportsALateFailure() async {
         #expect(await rig.run(app()) == .requested)
         #expect(rig.requests == ["Demo.app"] && rig.pauses == 0 && rig.lateFailures == 0)

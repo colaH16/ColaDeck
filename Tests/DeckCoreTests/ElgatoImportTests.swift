@@ -13,6 +13,7 @@ final class ElgatoImportTests: XCTestCase {
 
     private let first = UUID(), second = UUID(), folder = UUID()
     private let appPath = "/Applications/Example.app"
+    private var example: AppTarget { AppTarget(path: appPath, bundleID: "test.example", identity: "fixture") }
 
     // MARK: - Helpers
 
@@ -57,7 +58,14 @@ final class ElgatoImportTests: XCTestCase {
     private func load(
         _ files: [String: Data], targets: [String: ElgatoImport.PathKind] = [:], media: [Int: MediaAction] = [:]
     ) throws -> ElgatoImport {
-        try ElgatoImport(manifests: files, environment: .init(inspect: { targets[$0] }, media: media))
+        try ElgatoImport(manifests: files, environment: .init(
+            inspect: { targets[$0] }, media: media,
+            inspectApp: { path in
+                guard targets[path] == .app else { return nil }
+                return AppTarget(path: path, bundleID: "test.example", identity: "fixture")
+            },
+            isMissing: { targets[$0] == nil }, candidates: { _ in [] }
+        ))
     }
 
     /// Imports a page with a single key.
@@ -86,6 +94,7 @@ final class ElgatoImportTests: XCTestCase {
         XCTAssertEqual(value.rows.map(\.canApprove), [false], name, line: line)
         let key = try entry(value, approved: false, line: line)
         XCTAssertNil(key.action, name, line: line)
+        XCTAssertNil(key.longAction, name, line: line)
         XCTAssertEqual(key.importIssue, .unsupported, name, line: line)
         XCTAssertEqual(key.tile.subtitle?.hasPrefix("미지원"), true, name, line: line)
     }
@@ -224,7 +233,8 @@ final class ElgatoImportTests: XCTestCase {
 
     // MARK: - Local targets
 
-    func testAppsNeedApprovalAndLoseTheirLongPress() throws {
+    // AC-005, AC-053, AC-055
+    func testAppsNeedApprovalToImportBothGestures() throws {
         let settings: [String: Any] = [
             "bundle_path": appPath, "is_bundle": true, "args": "", "long_press": "quit", "exec": "/bin/ignored",
         ]
@@ -238,12 +248,15 @@ final class ElgatoImportTests: XCTestCase {
 
         let pending = try entry(value, approved: false)
         XCTAssertNil(pending.action)
+        XCTAssertNil(pending.longAction)
         XCTAssertEqual(pending.tile.subtitle, "미승인: 앱 실행")
         XCTAssertEqual(pending.importIssue, .unapproved)
         let approved = try entry(value, approved: true)
         XCTAssertNil(approved.importIssue)
-        XCTAssertEqual(approved.action, .local(.app(appPath)))
-        XCTAssertNil(approved.longAction)
+        XCTAssertEqual(approved.action, .local(.openApp(example)))
+        XCTAssertEqual(approved.longAction, .local(.quit(example)))
+        XCTAssertTrue(row.missing.isEmpty)
+        XCTAssertTrue(row.after.contains("정상 종료"))
         XCTAssertNil(approved.tile.subtitle)
         XCTAssertFalse(approved.visible)
 
@@ -252,6 +265,7 @@ final class ElgatoImportTests: XCTestCase {
             ("bundle_path", "Example.app"), ("bundle_path", "/Applications/../Example.app"),
             ("bundle_path", "/bin/sh"), ("bundle_path", "/Applications/Missing.app"),
             ("bundle_path", "/Applications/\u{202E}Example.app"),
+            ("bundle_id", "test.other"), ("bundle_id", false), ("bundle_id", "test..example"),
         ]
         for (name, change) in changes {
             var changed = settings
@@ -261,11 +275,104 @@ final class ElgatoImportTests: XCTestCase {
         }
     }
 
+    // AC-055. Use only synthetic targets and never ask Launch Services for apps.
+    func testMovedAppRequiresExactlyOneVerifiedCandidateAndExplicitConsent() throws {
+        let old = "/Old/Example.app"
+        let settings: [String: Any] = ["bundle_path": old, "is_bundle": true,
+                                       "bundle_id": example.bundleID, "long_press": "quit"]
+        let profile = try files([first], [first: ["1,1": system("system.openapp", settings)]])
+        let app = example
+        func preview(_ found: [AppTarget], original: ElgatoImport.PathKind? = nil,
+                     missing: Bool = true) throws -> ElgatoImport {
+            try ElgatoImport(manifests: profile, environment: .init(
+                inspect: { $0 == app.path ? .app : original }, media: [:],
+                inspectApp: { $0 == app.path ? app : nil }, isMissing: { $0 == old && missing },
+                candidates: { $0 == app.bundleID ? found : [] }
+            ))
+        }
+        let value = try preview([app])
+        let row = try XCTUnwrap(value.rows.first)
+        XCTAssertEqual(row.status, .review)
+        XCTAssertTrue(row.difference.contains(old))
+        XCTAssertTrue(row.after.contains(app.path) && row.after.contains(app.bundleID))
+        XCTAssertEqual(row.appTarget, app)
+        let pending = try entry(value, approved: false)
+        XCTAssertNil(pending.action)
+        XCTAssertNil(pending.longAction)
+        XCTAssertEqual(pending.importIssue, .unapproved)
+        let board = try reloaded(value.applying(to: Board(first: []), approved: [0]))
+        let approved = try XCTUnwrap(board.slots(board.pages[1])[6])
+        XCTAssertEqual(approved.action, .local(.openApp(app)))
+        XCTAssertEqual(approved.longAction, .local(.quit(app)))
+        XCTAssertNil(board.slots(board.pages[1], locked: true)[6])
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(board), as: UTF8.self).contains("Old"))
+
+        let duplicate = AppTarget(path: "/Elsewhere/Example.app", bundleID: app.bundleID, identity: "other")
+        let mismatch = AppTarget(path: app.path, bundleID: "test.other", identity: "fixture")
+        let stale = AppTarget(path: app.path, bundleID: app.bundleID, identity: "replaced")
+        for refused in try [preview([]), preview([app, duplicate]), preview([mismatch]), preview([stale]),
+                            preview([app], original: .app, missing: false), preview([app], missing: false)] {
+            try assertUnsupported(refused, "No unambiguous, verified app")
+            XCTAssertThrowsError(try entry(refused, approved: true))
+        }
+    }
+
+    // AC-055. A known extension alone proves neither a valid web app nor a valid native app.
+    func testGenericOpenBindsOnlyTheInspectedAppAndNeverAddsQuit() throws {
+        let web = AppTarget(path: "/Test/Applications/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
+                            identity: "web", isWebApp: true)
+        let item = system("system.open", ["path": web.path, "long_press": "quit"])
+        let profile = try files([first], [first: ["1,1": item]])
+        for app in [web, nil] {
+            let value = try ElgatoImport(manifests: profile, environment: .init(
+                inspect: { _ in .app }, media: [:], inspectApp: { _ in app },
+                isMissing: { _ in false }, candidates: { _ in [] }
+            ))
+            if let app {
+                let key = try entry(value, approved: true)
+                XCTAssertEqual(key.action, .local(.openApp(app)))
+                XCTAssertNil(key.longAction)
+            } else {
+                try assertUnsupported(value, "Rejected by app inspection")
+            }
+        }
+        for longPress in ["none", "unknown", ""] {
+            let key = system("system.openapp", ["bundle_path": appPath, "is_bundle": true, "long_press": longPress])
+            let value = try load(only: key, targets: [appPath: .app])
+            XCTAssertNil(try entry(value, approved: true).longAction)
+        }
+    }
+
+    // AC-053, AC-055. Recheck even if the caller retained the original import object.
+    func testReplacedAppCannotUseEarlierApproval() throws {
+        final class Disk: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: AppTarget?
+            func set(_ value: AppTarget?) { lock.withLock { current = value } }
+            func read() -> AppTarget? { lock.withLock { current } }
+        }
+        let disk = Disk()
+        disk.set(example)
+        let key = system("system.openapp", ["bundle_path": appPath, "is_bundle": true, "long_press": "quit"])
+        let value = try ElgatoImport(manifests: files([first], [first: ["1,1": key]]), environment: .init(
+            inspect: { _ in .app }, media: [:], inspectApp: { _ in disk.read() },
+            isMissing: { _ in false }, candidates: { _ in [] }
+        ))
+        XCTAssertTrue(try XCTUnwrap(value.rows.first).canApprove)
+        for changed in [AppTarget(path: appPath, bundleID: example.bundleID, identity: "new"), nil] {
+            disk.set(changed)
+            XCTAssertThrowsError(try entry(value, approved: true)) {
+                XCTAssertEqual($0 as? ElgatoImport.Failure, .invalidApproval)
+            }
+            XCTAssertEqual(try entry(value, approved: false).importIssue, .unapproved)
+        }
+    }
+
     func testOpensOnlyPlainPathsAndWebAddresses() throws {
         let targets: [String: ElgatoImport.PathKind] = ["/a/note.txt": .file, "/a/My Folder": .folder, appPath: .app]
         let accepted: [(String, LocalAction)] = [
             ("\"/a/note.txt\"", .file("/a/note.txt")), ("/a/My Folder", .folder("/a/My Folder")),
-            ("\"\(appPath)\"", .app(appPath)), ("https://example.com/", .url("https://example.com/")),
+            ("\"\(appPath)\"", .openApp(example)), ("https://example.com/", .url("https://example.com/")),
         ]
         for (text, action) in accepted {
             let value = try load(only: system("system.open", ["path": text]), targets: targets)
@@ -430,10 +537,10 @@ final class ElgatoImportTests: XCTestCase {
         ]), targets: [appPath: .app], media: [5: .volumeUp])
         let rows = value.rows
         XCTAssertEqual(rows.map(\.before),
-                       ["다음 페이지로 이동", "앱 열기", "미디어 · 음량 높이기", "이전 페이지로 이동", "텍스트 입력"])
+                       ["다음 페이지로 이동", "짧게 앱 열기 · 길게 앱 종료", "미디어 · 음량 높이기", "이전 페이지로 이동", "텍스트 입력"])
         XCTAssertTrue(rows.allSatisfy { !$0.after.isEmpty })
         XCTAssertEqual(rows.map { $0.difference.isEmpty }, [true, true, false, true, true])
-        XCTAssertEqual(rows.map { $0.missing.isEmpty }, [true, false, true, false, false])
+        XCTAssertEqual(rows.map { $0.missing.isEmpty }, [true, true, true, false, false])
         XCTAssertTrue(rows[1].after.contains(appPath), "Approval names its exact target")
         XCTAssertFalse(rows.contains { $0.detail.contains("private") })
     }

@@ -1464,6 +1464,8 @@ struct InputModeSwitch: Equatable {
     /// Services whose target is not chosen yet. The current actions stay until then.
     private var tapService: ActionService?
     private var longService: ActionService?
+    /// A path still being verified is an incomplete choice, even when replacing an app with another app.
+    var localPicks: [Bool: LocalPick] = [:]
 
     func choice(for draft: TileDraft) -> InputChoice { requested ?? draft.inputChoice }
 
@@ -1494,6 +1496,7 @@ struct InputModeSwitch: Equatable {
     func service(longPress: Bool) -> ActionService? { longPress ? longService : tapService }
 
     mutating func open(_ service: ActionService?, longPress: Bool) {
+        localPicks[longPress] = nil
         if longPress { longService = service } else { tapService = service }
     }
 
@@ -1504,7 +1507,8 @@ struct InputModeSwitch: Equatable {
     }
 
     func isUnfinished(for draft: TileDraft) -> Bool {
-        isPending(for: draft) || awaitsTarget(in: draft, longPress: false) || awaitsTarget(in: draft, longPress: true)
+        !localPicks.isEmpty || isPending(for: draft)
+            || awaitsTarget(in: draft, longPress: false) || awaitsTarget(in: draft, longPress: true)
     }
 
     mutating func reset() { self = InputModeSwitch() }
@@ -1679,7 +1683,8 @@ private struct ActionSlotEditor: View {
         case .discord: DiscordEditor(model: model, longPress: longPress, mode: mode, onSwitch: onSwitch)
         case .obs: OBSEditor(model: model, longPress: longPress)
         case .folder: FolderTargetEditor(model: model, longPress: longPress)
-        case .local(let kind): LocalActionEditor(model: model, kind: kind, longPress: longPress).id(kind)
+        case .local(let kind):
+            LocalActionEditor(model: model, kind: kind, longPress: longPress, modeSwitch: $modeSwitch).id(kind)
         case .quota: QuotaEditor(model: model, longPress: longPress)
         case .multi: MultiTargetEditor(model: model, home: home, longPress: longPress)
         case .unassigned, .standard, .previousPage, .nextPage: EmptyView()

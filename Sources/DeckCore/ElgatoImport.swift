@@ -28,6 +28,8 @@ public struct ElgatoImport: Sendable {
         public let missing: String
         public let status: Status
         public let canApprove: Bool
+        /// Compared in memory even when the visible path and bundle ID did not change.
+        public let appTarget: AppTarget?
     }
 
     /// Never carries anything from the profile.
@@ -70,6 +72,7 @@ public struct ElgatoImport: Sendable {
     public let folderCount: Int
     /// Identifies the exact manifests, to notice a change after the review. Not reversible, and never stored.
     public let fingerprint: Data
+    private let environment: Environment
     private let pages: [Panel]
     private let folders: [Panel]
 
@@ -78,6 +81,7 @@ public struct ElgatoImport: Sendable {
     }
 
     init(manifests: [String: Data], environment: Environment) throws {
+        self.environment = environment
         let source = try Source(manifests)
         let ordinals = Dictionary(uniqueKeysWithValues: source.folders.enumerated().map { ($1, $0) })
         let names = source.folders.map { id in
@@ -103,7 +107,8 @@ public struct ElgatoImport: Sendable {
                     before: Mapping.original(raw, environment: environment), after: mapping.after,
                     difference: [mapping.difference, shortened].filter { !$0.isEmpty }.joined(separator: " "),
                     missing: [mapping.missing, image].filter { !$0.isEmpty }.joined(separator: " "),
-                    status: mapping.status, canApprove: mapping.status == .review
+                    status: mapping.status, canApprove: mapping.status == .review,
+                    appTarget: mapping.appLink?.target
                 ))
                 keys.append(Key(index: raw.index, row: row, title: caption, mapping: mapping))
             }
@@ -138,8 +143,14 @@ public struct ElgatoImport: Sendable {
     /// Returns a copy of `board` with the profile appended, or throws without a partial result.
     /// Every call creates new pages and folders. Keys that are unsupported or not approved keep
     /// their place, do nothing, and say why in the second caption and in `Entry.importIssue`.
+    /// Checks approved app targets on disk, so call off the main thread.
     public func applying(to board: Board, approved: Set<Int>) throws -> Board {
         guard approved.isSubset(of: rows.filter(\.canApprove).map(\.id)) else { throw Failure.invalidApproval }
+        for panel in pages + folders {
+            for key in panel.keys where approved.contains(key.row) {
+                if let app = key.mapping.appLink, !app.isCurrent(in: environment) { throw Failure.invalidApproval }
+            }
+        }
         // Chosen up front, so keys can link to folders before the board has them.
         let folderIDs = folders.map { _ in UUID() }
         func filled(_ panel: Panel, id: UUID, name: String?) -> Board.NewPanel {
@@ -184,6 +195,9 @@ public struct ElgatoImport: Sendable {
         case .action(let action, let suppressesLong):
             entry.action = action
             entry.suppressDefaultLong = suppressesLong
+        case .app(let link):
+            entry.action = .local(.openApp(link.target))
+            if link.quit { entry.longAction = .local(.quit(link.target)) }
         case .back:
             entry.kind = .back
         case .nothing:

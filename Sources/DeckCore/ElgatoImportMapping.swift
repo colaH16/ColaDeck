@@ -8,6 +8,9 @@ extension ElgatoImport {
         /// Media actions by the `actionIdx` of Stream Deck. Only confirmed numbers belong here;
         /// keys with any other number are not imported.
         var media: [Int: MediaAction]
+        var inspectApp: @Sendable (String) -> AppTarget? = AppTarget.inspect
+        var isMissing: @Sendable (String) -> Bool = PathKind.isMissing
+        var candidates: @Sendable (String) -> [AppTarget] = AppTarget.candidates(forBundleID:)
 
         // Stream Deck 8 system.multimedia settings-schema.json. Stop (3) is not play/pause.
         static let live = Environment(inspect: { PathKind.inspect($0) }, media: [
@@ -29,6 +32,12 @@ extension ElgatoImport {
             /// The position in the list of imported folders.
             case folder(Int)
             case action(KeyAction, suppressesLong: Bool)
+            case app(AppLink)
+        }
+
+        var appLink: AppLink? {
+            if case .app(let link) = plan { return link }
+            return nil
         }
 
         let status: Status
@@ -134,7 +143,8 @@ extension ElgatoImport.Mapping {
         case ElgatoImport.Source.back: return "상위 폴더로 돌아가기"
         case "com.elgato.streamdeck.page.next": return "다음 페이지로 이동"
         case "com.elgato.streamdeck.page.previous": return "이전 페이지로 이동"
-        case "com.elgato.streamdeck.system.openapp": return "앱 열기"
+        case "com.elgato.streamdeck.system.openapp":
+            return key.settings["long_press"] as? String == "quit" ? "짧게 앱 열기 · 길게 앱 종료" : "앱 열기"
         case "com.elgato.streamdeck.system.open": return "파일, 폴더, 앱 또는 주소 열기"
         case "com.elgato.streamdeck.system.website": return "웹사이트 열기"
         case "com.elgato.streamdeck.system.multimedia":
@@ -194,8 +204,7 @@ extension ElgatoImport.Mapping {
         guard isTrue(settings["is_bundle"]), let path = settings["bundle_path"] as? String,
               LocalAction.app(path).isValid, ElgatoImport.Text.isPlain(path)
         else { return .unsupported("앱 형식", "일반 앱(.app)의 절대 경로가 아니어서 가져오지 않습니다.") }
-        guard environment.inspect(path) == .app else { return targetRefused }
-        return launch(path, note: longPressNote(settings["long_press"]))
+        return launch(path, settings: settings, longPress: settings["long_press"], environment)
     }
 
     private static func open(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
@@ -206,10 +215,11 @@ extension ElgatoImport.Mapping {
         guard LocalAction.folder(target).isValid, !target.contains("\""), ElgatoImport.Text.isPlain(target) else {
             return .unsupported("열기 대상", "단순한 절대 경로와 http(s) 주소만 가져올 수 있습니다.")
         }
+        if LocalAction.app(target).isValid {
+            return launch(target, settings: settings, longPress: nil, environment)
+        }
         let name = (target as NSString).lastPathComponent
         switch environment.inspect(target) {
-        case .app? where LocalAction.app(target).isValid:
-            return launch(target, note: "")
         case .file? where LocalAction.file(target).isValid:
             return .review(.local(.file(target)), caption: "파일 열기", "기본 앱으로 파일 열기 · \(target)",
                            label: name, symbol: "doc.fill")
@@ -276,19 +286,41 @@ extension ElgatoImport.Mapping {
         }
     }
 
-    private static func launch(_ path: String, note: String) -> Self {
-        let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-        return .review(.local(.app(path)), caption: "앱 실행", "앱 열기 · \(path)", missing: note,
-                       label: name, symbol: "app.fill")
-    }
-
-    private static func longPressNote(_ value: Any?) -> String {
-        switch value as? String {
-        case "quit"?: return "길게 눌러 앱을 종료하는 기능은 가져오지 않습니다."
-        case ""?, "none"?: return ""
-        case nil where value == nil || value is NSNull: return ""
-        default: return "길게 누르기 설정은 가져오지 않습니다."
+    private static func launch(_ path: String, settings: [String: Any], longPress: Any?,
+                               _ environment: ElgatoImport.Environment) -> Self {
+        let original = path.hasSuffix("/") ? String(path.dropLast()) : path
+        let bundleID = settings["bundle_id"] as? String
+        if settings["bundle_id"] != nil {
+            guard let bundleID, ShortcutTarget.validBundleID(bundleID) else {
+                return .unsupported("앱 식별자", "원본의 앱 식별자를 확인할 수 없습니다.")
+            }
         }
+        let target: AppTarget
+        switch ElgatoImport.AppLink.resolve(original, bundleID: bundleID, environment) {
+        case .success(let found): target = found
+        case .failure(.ambiguous):
+            return .unsupported("앱 후보 중복", "같은 식별자의 앱이 여러 개입니다. 가져온 뒤 직접 지정하세요.")
+        case .failure(.mismatch):
+            return .unsupported("앱 불일치", "원본과 앱의 식별자가 다릅니다. 가져온 뒤 직접 지정하세요.")
+        case .failure(.unavailable):
+            return .unsupported("앱 확인 불가", "앱이 없거나 실행 대상을 검증할 수 없습니다. 가져온 뒤 직접 지정하세요.")
+        }
+        let quit = longPress as? String == "quit"
+        let missing: String
+        switch longPress as? String {
+        case "quit"?, ""?, "none"?: missing = ""
+        case nil where longPress == nil || longPress is NSNull: missing = ""
+        default: missing = "길게 누르기 설정은 가져오지 않습니다."
+        }
+        let link = ElgatoImport.AppLink(original: original, target: target, quit: quit)
+        let name = ((target.path as NSString).lastPathComponent as NSString).deletingPathExtension
+        let action = quit ? "짧게 열기 · 길게 같은 앱에 정상 종료 요청" : "앱 열기"
+        let moved = original != target.path
+        let destination = moved ? "새 경로" : "대상"
+        return Self(status: .review, plan: .app(link), caption: "미승인: 앱 실행",
+                    after: "\(action) · \(destination) \(target.path) · \(target.bundleID)",
+                    difference: moved ? "원래 경로에 앱이 없습니다. 새 경로를 확인하세요. 원래 경로 \(original)" : "",
+                    missing: missing, label: name, symbol: "app.fill")
     }
 
     private static var argumentsRefused: Self {

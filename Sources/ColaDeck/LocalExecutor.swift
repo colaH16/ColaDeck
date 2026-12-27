@@ -59,6 +59,11 @@ struct LocalExecutor {
         switch action {
         case .app(let path):
             return system.resolve(path, as: .app).map { .launch($0) }
+        case .openApp(let target):
+            return system.resolve(target.path, as: .verified(target)).map { .launch($0) }
+        case .quit:
+            // Only a single, decided key may use AppQuitDispatch. No launch request exists for quitting.
+            return nil
         case .file(let path):
             guard let file = system.resolve(path, as: .file), let handler = system.handler(for: file),
                   let id = handler.id?.lowercased(), !Self.runners.contains(id) else { return nil }
@@ -169,7 +174,7 @@ enum MediaKey: CaseIterable {
 
 /// Read-only checks on a target. Opens nothing and never prompts.
 enum LocalPath {
-    enum Kind: Sendable { case app, file, folder }
+    enum Kind: Equatable, Sendable { case app, verified(AppTarget), file, folder }
     enum State: Sendable { case usable, missing, unsupported }
 
     /// Applies the rules of a key press, and tells a missing target from a refused one.
@@ -178,6 +183,7 @@ enum LocalPath {
         let target: URL?
         switch action {
         case .app(let path): target = resolve(path, as: .app)
+        case .openApp(let app), .quit(let app): target = resolve(app.path, as: .verified(app))
         case .file(let path): target = resolve(path, as: .file)
         case .folder(let path): target = resolve(path, as: .folder)
         // A shortcut opens nothing. Whether its app is running only matters at the key press.
@@ -199,9 +205,18 @@ enum LocalPath {
     /// The real location of a readable target of exactly this kind. Links in parent folders are resolved;
     /// a file or folder that is itself a link is refused. An app may be a link, as Safari is on some systems.
     static func resolve(_ path: String, as kind: Kind) -> URL? {
+        switch kind {
+        case .app:
+            // Legacy actions, shortcut receivers and multi steps have no approved web-app identity.
+            return AppTarget.ordinaryApplication(at: path)
+        case .verified(let app):
+            guard app.path == path, app.matchesDisk() else { return nil }
+            return URL(fileURLWithPath: app.resolvedPath, isDirectory: true)
+        case .file, .folder: break
+        }
         var text = path
         while text.count > 1, text.hasSuffix("/") { text.removeLast() }
-        guard let leaf = fileMode(text), kind == .app || leaf & S_IFMT != S_IFLNK,
+        guard let leaf = fileMode(text), leaf & S_IFMT != S_IFLNK,
               let real = realPath(text), let mode = fileMode(real), access(real, R_OK) == 0 else { return nil }
         let url = URL(fileURLWithPath: real, isDirectory: kind != .file)
         let suffix = url.pathExtension.lowercased()
@@ -209,27 +224,15 @@ enum LocalPath {
             forKeys: [.isAliasFileKey, .isPackageKey, .isApplicationKey, .contentTypeKey]
         ), values.isAliasFile != true else { return nil }
 
-        switch kind {
-        case .app:
-            guard mode & S_IFMT == S_IFDIR, suffix == "app", isApp(url, at: real) else { return nil }
-        case .file:
+        if kind == .file {
             guard mode & S_IFMT == S_IFREG, mode & 0o111 == 0, !blocked.contains(suffix),
                   let type = values.contentType, !blockedTypes.contains(where: type.conforms(to:))
             else { return nil }
-        case .folder:
+        } else {
             guard mode & S_IFMT == S_IFDIR, access(real, X_OK) == 0, suffix != "app",
                   values.isPackage != true, values.isApplication != true else { return nil }
         }
         return url
-    }
-
-    /// Requires an executable that really lies inside the bundle.
-    private static func isApp(_ url: URL, at real: String) -> Bool {
-        guard let bundle = Bundle(url: url), let binary = bundle.executableURL.flatMap({ realPath($0.path) }),
-              binary.hasPrefix(real + "/"), let mode = fileMode(binary), mode & S_IFMT == S_IFREG,
-              access(binary, X_OK) == 0 else { return false }
-        guard let type = bundle.infoDictionary?["CFBundlePackageType"] as? String else { return true }
-        return type == "APPL" || type == "FNDR"
     }
 
     private static func fileMode(_ path: String) -> mode_t? {
@@ -237,7 +240,7 @@ enum LocalPath {
         return lstat(path, &info) == 0 ? info.st_mode : nil
     }
 
-    private static func realPath(_ path: String) -> String? {
+    static func realPath(_ path: String) -> String? {
         guard let real = realpath(path, nil) else { return nil }
         defer { free(real) }
         return String(cString: real)

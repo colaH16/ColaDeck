@@ -35,8 +35,14 @@ private final class FakeSystem: LocalSystem {
     var device: FakeOutput? = FakeOutput()
     private(set) var calls: [String] = []
 
+    private(set) var verified: [AppTarget] = []
+
     func resolve(_ path: String, as kind: LocalPath.Kind) -> URL? {
-        missing ? nil : URL(fileURLWithPath: "/real" + path)
+        if case .verified(let target) = kind {
+            verified.append(target)
+            return !missing && target.path == path ? URL(fileURLWithPath: target.resolvedPath) : nil
+        }
+        return missing ? nil : URL(fileURLWithPath: "/real" + path)
     }
     func handler(for file: URL) -> LocalHandler? { app }
     func finder() -> URL? { finderURL }
@@ -86,6 +92,20 @@ struct LocalExecutorTests {
             #expect(system.calls == [call])
             #expect(system.device?.writes == 0)
         }
+    }
+
+    // AC-055. Even a web app goes through the exact application launch API with no browser fallback.
+    @Test func webAppUsesOnlyTheVerifiedBundle() {
+        let system = FakeSystem()
+        let target = AppTarget(path: "/Apps/Example.app", bundleID: "com.apple.Safari.WebApp." + UUID().uuidString,
+                               identity: "fixture", resolvedPath: "/real/Example.app", isWebApp: true)
+        #expect(executor(system).perform(.openApp(target)))
+        for failure in system.failures { failure() }
+        system.missing = true
+        #expect(!executor(system).perform(.openApp(target)))
+        #expect(!executor(system).perform(.quit(target)))
+        #expect(system.verified == [target, target])
+        #expect(system.calls == ["launch /real/Example.app"])
     }
 
     @Test func lateFailureIsReportedWithoutARetry() {
@@ -383,6 +403,24 @@ struct LocalPathTests {
             let data = try target.bookmarkData(options: .suitableForBookmarkFile)
             try URL.writeBookmarkData(data, to: alias)
             #expect(LocalPath.resolve(alias.path, as: .file) == nil)
+        }
+    }
+
+    // AC-055. Selection, preview and execution share a fresh disk check, including linked app paths.
+    @Test func verifiedAppRejectsAReplacementAtTheSamePath() throws {
+        try withRoot { root in
+            let original = try makeApp("Demo.app", in: root)
+            let link = root.appendingPathComponent("Link.app").path
+            try files.createSymbolicLink(atPath: link, withDestinationPath: original)
+            let target = try #require(AppTarget.inspect(link))
+            let actions: [LocalAction] = [.openApp(target), .quit(target)]
+            for action in actions { #expect(LocalPath.state(of: action) == .usable) }
+            #expect(LocalPath.resolve(link, as: .verified(target))?.path == target.resolvedPath)
+            try files.moveItem(atPath: original, toPath: root.appendingPathComponent("Old.app").path)
+            for action in actions { #expect(LocalPath.state(of: action) == .missing) }
+            _ = try makeApp("Demo.app", in: root)
+            for action in actions { #expect(LocalPath.state(of: action) == .unsupported) }
+            #expect(LocalPath.resolve(link, as: .verified(target)) == nil)
         }
     }
 

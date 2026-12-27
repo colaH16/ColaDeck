@@ -124,9 +124,11 @@ extension MultiCommand {
         }
     }
 
-    private static func title(_ action: LocalAction, wait: Bool) -> String {
+    /// Shared by the single-key summary. App termination is only available on a single key.
+    static func title(_ action: LocalAction, wait: Bool) -> String {
         switch action {
         case .app(let path): "\(wait ? "앱 열고 기다리기" : action.kind.title) · \(MultiStepOrigin.appName(path))"
+        case .openApp(let target), .quit(let target): "\(action.kind.title) · \(MultiStepOrigin.appName(target.path))"
         case .file(let path), .folder(let path): "\(action.kind.title) · \((path as NSString).lastPathComponent)"
         case .url(let text): "\(action.kind.title) · \(URL(string: text)?.host() ?? "주소 확인 필요")"
         case .media: "미디어 · \(action.label)"
@@ -151,7 +153,7 @@ enum MultiStepKind: Hashable, Sendable {
     case local(LocalKind)
     case home, discord, obs, delay, folder, page
 
-    static let mac = LocalKind.allCases.map(MultiStepKind.local)
+    static let mac = LocalKind.allCases.filter { $0 != .quit }.map(MultiStepKind.local)
     static let services: [MultiStepKind] = [.home, .discord, .obs]
     static let flow: [MultiStepKind] = [.delay, .folder, .page]
 
@@ -210,6 +212,7 @@ struct MultiStepDraft: Equatable, Sendable {
         var text: String {
             switch self {
             case .target(.app): "열 앱을 고르세요."
+            case .target(.quit): "앱 종료는 짧게 누르기 또는 길게 누르기에 직접 지정하세요."
             case .target(.file): "열 파일을 고르세요."
             case .target: "열 Finder 폴더를 고르세요."
             case .address: "https://example.com처럼 전체 주소를 입력하세요."
@@ -254,6 +257,7 @@ struct MultiStepDraft: Equatable, Sendable {
         case .local(let action, let wait):
             kind = .local(action.kind)
             switch action {
+            case .openApp, .quit: break
             case .app, .file, .folder:
                 choose(action)
                 self.wait = wait && action.kind == .app
@@ -336,6 +340,7 @@ struct MultiStepDraft: Equatable, Sendable {
 
     private func local(_ kind: LocalKind, earlier: [MultiStep]) -> Result<MultiCommand, Problem> {
         switch kind {
+        case .quit: return .failure(.target(.quit))
         case .app, .file, .folder:
             guard let target = targets[kind], target.isValid else { return .failure(.target(kind)) }
             return .success(.local(target, wait: kind == .app && wait))
@@ -364,8 +369,10 @@ struct MultiStepDraft: Equatable, Sendable {
 
     /// Takes an app, a file or a Finder folder. Other actions have fields of their own.
     mutating func choose(_ action: LocalAction) {
-        guard action.path != nil else { return }
-        targets[action.kind] = action
+        switch action {
+        case .app, .file, .folder: targets[action.kind] = action
+        default: break
+        }
     }
 
     /// Keeps the chosen power if the new device supports it too.
@@ -478,6 +485,7 @@ struct MultiStepSheet: View {
             targetButton(.app, "앱 선택…")
             Toggle("앱이 열릴 때까지 기다리기", isOn: $draft.wait)
             note("켜면 앱이 맨 앞에 나온 것을 확인한 뒤 다음 단계로 넘어갑니다.")
+        case .local(.quit): EmptyView()
         case .local(.file): targetButton(.file, "파일 선택…")
         case .local(.folder): targetButton(.folder, "Finder 폴더 선택…")
         case .local(.url):

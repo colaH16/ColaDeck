@@ -96,6 +96,22 @@ struct LocalKeyTests {
         }
     }
 
+    // AC-055. A long quit never also launches the app, even after a cancellation or repeat report.
+    @Test func pairedAppActionsAreExclusive() throws {
+        let target = AppTarget(path: "/Apps/Test.app", bundleID: "test.demo", identity: "fixture")
+        let open = LocalAction.openApp(target), quit = LocalAction.quit(target)
+        for (tap, long) in [(open, quit), (quit, open)] {
+            for (end, expected) in [(10.2, [tap]), (11.0, [long]), (12.5, [])] {
+                let rig = try LocalRig([entry(tap, long: long)])
+                rig.report([0], at: 10)
+                if end > 10.8 { rig.timer(at: 10.8) }
+                rig.report([], at: end)
+                rig.report([], at: end + 1)
+                #expect(rig.sent == expected)
+            }
+        }
+    }
+
     @Test func longActionNeedsNoTapAction() throws {
         let cases: [(TimeInterval, [LocalAction])] = [(10.2, []), (11.0, [app])]
         for (end, expected) in cases {
@@ -182,21 +198,21 @@ struct LocalKeyTests {
         let first = UUID(), second = UUID()
         var line = StatusLine("대기")
         line.show("요청함", for: first)
-        line.fail(first, with: "실패")
+        line.update(first, with: "실패")
         #expect(line.text == "실패")
 
         // A second press shows the same text, but the first one no longer owns it.
         line.show("요청함", for: first)
         line.show("요청함", for: second)
-        line.fail(first, with: "실패")
+        line.update(first, with: "실패")
         #expect(line.text == "요청함")
-        line.fail(second, with: "실패")
+        line.update(second, with: "실패")
         #expect(line.text == "실패")
 
         for later in ["USB 반납 완료", "요청함"] {
             line.show("요청함", for: first)
             line.text = later
-            line.fail(first, with: "실패")
+            line.update(first, with: "실패")
             #expect(line.text == later)
         }
     }
@@ -218,7 +234,7 @@ struct LocalKeyTests {
         line.show("요청함", for: request)
         line.showPage("페이지 1", valuesOnly: values, imageFailed: false)
         #expect(line.text == "요청함")
-        line.fail(request, with: "실패")
+        line.update(request, with: "실패")
         #expect(line.text == "실패")
         line.showPage("페이지 1", valuesOnly: values, imageFailed: false)
         #expect(line.text == "실패")
@@ -227,14 +243,14 @@ struct LocalKeyTests {
         for other in [valuesOnly(face("21 °C"), onlyIfChanged: false), valuesOnly(face("21 °C", state: "켜짐"))] {
             line.show("요청함", for: request)
             line.showPage("페이지 2", valuesOnly: other, imageFailed: false)
-            line.fail(request, with: "실패")
+            line.update(request, with: "실패")
             #expect(line.text == "페이지 2")
         }
 
         // So does an image error, which goes away once the images are fine again.
         line.show("요청함", for: request)
         line.showPage("페이지 1", valuesOnly: values, imageFailed: true)
-        line.fail(request, with: "실패")
+        line.update(request, with: "실패")
         #expect(line.text == "페이지 1 · 이미지 오류")
         line.showPage("페이지 1", valuesOnly: values, imageFailed: false)
         #expect(line.text == "페이지 1")

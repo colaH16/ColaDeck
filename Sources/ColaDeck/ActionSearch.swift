@@ -110,7 +110,10 @@ extension ActionSearchItem {
     /// Media keys are listed one by one instead.
     private static let mac = LocalKind.allCases.filter { $0 != .media }.map { kind in
         let (detail, symbol, aliases): (String, String, [String]) = switch kind {
-        case .app: ("이어서 앱 선택", "app.fill", ["프로그램", "애플리케이션", "앱 실행", "app", "application"])
+        case .app: ("이어서 앱 선택", "app.fill",
+                    ["프로그램", "애플리케이션", "앱 실행", "app", "application", "Safari", "사파리", "Dock", "웹 앱", "open"])
+        case .quit: ("실행 중인 앱에 정상 종료 요청 · 이어서 앱 선택", "xmark.app.fill",
+                     ["프로그램", "애플리케이션", "앱 닫기", "앱 끄기", "app", "application", "quit", "close"])
         case .file: ("이어서 파일 선택", "doc.fill", ["문서", "file", "document"])
         case .folder: ("Mac의 폴더를 Finder에서 열기 · 이어서 폴더 선택", "folder", ["파인더", "맥 폴더", "folder"])
         case .url: ("이어서 주소 입력", "globe", ["URL", "링크", "웹사이트", "인터넷", "브라우저", "link", "website"])
@@ -293,7 +296,7 @@ extension EditorModel {
         case .multi(let id):
             return layout.multi(id).map { "다중 동작 ‘\($0.name)’" } ?? "다중 동작 · 찾을 수 없음"
         case .local(let action):
-            return MultiCommand.local(action, wait: false).multiTitle
+            return MultiCommand.title(action, wait: false)
         case .preset, .previousPage, .nextPage, .quota:
             return summary(of: action)
         }

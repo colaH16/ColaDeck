@@ -226,6 +226,15 @@ struct StoredBoard {
                 guard let entry = entry as? [String: Any] else { continue }
                 let location = "panels[\(panelIndex)].slots[\(slotIndex)]"
                 try require(entry, only: entryFields, version: 5, at: location)
+                // v5 local actions predate identity-bound launches and termination.
+                for field in ["action", "longAction"] {
+                    if let action = entry[field] as? [String: Any],
+                       let local = action["local"] as? [String: Any],
+                       let payload = local["_0"] as? [String: Any] {
+                        try require(payload, only: ["app", "file", "folder", "url", "media", "shortcut"],
+                                    version: 5, at: location)
+                    }
+                }
                 if let tile = entry["tile"] as? [String: Any] {
                     try require(tile, only: ["title", "symbol", "colorIndex", "subtitle"], version: 5, at: location)
                 }

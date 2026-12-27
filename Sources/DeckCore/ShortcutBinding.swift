@@ -15,7 +15,7 @@ public enum ShortcutTarget: Codable, Hashable, Sendable {
     }
 
     /// Dots are not required, and underscores are allowed, because real apps have such identifiers.
-    private static func validBundleID(_ text: String) -> Bool {
+    static func validBundleID(_ text: String) -> Bool {
         guard text.utf8.count <= 255 else { return false }
         return text.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false).allSatisfy { part in
             !part.isEmpty && part.allSatisfy { byte in

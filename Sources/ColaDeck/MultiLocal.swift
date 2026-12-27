@@ -145,6 +145,8 @@ final class MultiLocal {
                 return .failed("미디어 동작을 실행하지 못했습니다.")
             }
             return isEvent ? .requested : .done
+        case .local(.quit, wait: _), .local(.openApp, wait: _):
+            return .blocked("단일 키에서만 실행할 수 있는 앱 동작입니다.")
         case .local(let action, wait: let waits):
             return await open(action, for: step.id, waits: waits, isValid: isValid, lateFailure: lateFailure)
         case .shortcut(let chord, openedBy: let source):
