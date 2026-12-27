@@ -81,11 +81,15 @@ public struct MultiStep: Codable, Equatable, Identifiable, Sendable {
 /// A named list of steps that any number of keys may run. Kept in the board's library, where it can
 /// also stay unused. Lists hold no other lists, and never run while locked.
 public struct MultiAction: Codable, Equatable, Identifiable, Sendable {
+    public static let timeoutSeconds = 60
     private static let stepCounts = 2...10
 
     public var id: UUID
     public var name: String
     public var steps: [MultiStep]
+    /// Imported lists check every verifiable local target before issuing the first command.
+    /// Absent on older boards and on lists created manually.
+    public var requiresTargetPreflight: Bool? = nil
 
     public init(id: UUID = UUID(), name: String, steps: [MultiStep]) {
         self.id = id

@@ -1,3 +1,4 @@
+import ImageIO
 import Foundation
 import XCTest
 @testable import DeckCore
@@ -256,5 +257,125 @@ final class ElgatoSourceTests: XCTestCase {
             .notFound, .unreadable, .unsafeItem, .corrupt, .tooLarge, .unsupported, .multipleProfiles, .changed
         ]
         for error in all { XCTAssertTrue(error.localizedDescription.contains("프로필")) }
+    }
+}
+
+// AC-056 · D-046-2. Synthetic, local fixtures only.
+extension ElgatoSourceTests {
+    private var imageRoot: Data {
+        Data(#"{"Version":"3.0","Pages":{"Pages":["6f9619ff-8b86-d011-b42d-00c04fc964ff"]}}"#.utf8)
+    }
+
+    private func imagePanel(_ names: [String]) throws -> Data {
+        var actions: [String: Any] = [:]
+        for (index, name) in names.enumerated() {
+            actions["\(index % 5),\(index / 5)"] = [
+                "UUID": "com.elgato.streamdeck.system.multimedia", "State": 1,
+                "States": [["Image": "Images/unused.png"], ["Title": "Selected", "Image": name]]
+            ]
+        }
+        return try JSONSerialization.data(withJSONObject: ["Controllers": [["Type": "Keypad", "Actions": actions]]])
+    }
+
+    private func artwork(jpeg: Bool = false, width: Int = 48) throws -> Data {
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: width, height: 24, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        canvas.setFillColor(red: 1, green: 0, blue: 0, alpha: jpeg ? 1 : 0.5)
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: 24))
+        let bytes = NSMutableData()
+        let type = jpeg ? "public.jpeg" : "public.png"
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, type as CFString, 1, nil))
+        let properties = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFArtist: "private-artist"]]
+        CGImageDestinationAddImage(destination, try XCTUnwrap(canvas.makeImage()), properties as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return bytes as Data
+    }
+
+    func testSelectedImagePersistsAsPixelsAndChangesFingerprint() throws {
+        let path = page.replacingOccurrences(of: "manifest.json", with: "Images/private.png")
+        try put(imageRoot, "manifest.json")
+        try put(imagePanel(["Images/private.png"]), page)
+        try put(artwork(), path)
+        try put(artwork(jpeg: true), "Images/unused.png")
+        let files = try ElgatoSource.read(folder)
+        XCTAssertEqual(Set(files.keys), ["manifest.json", page, path])
+        let preview = try ElgatoImport(manifests: files)
+        let row = try XCTUnwrap(preview.rows.first)
+        let icon = try XCTUnwrap(row.icon)
+        XCTAssertEqual(row.title, "Selected")
+        XCTAssertFalse(row.difference.isEmpty)
+        XCTAssertEqual(icon.rgba[3], 0, "The area above a 2:1 picture stays clear")
+        XCTAssertEqual(Int(icon.rgba[(32 * 64 + 32) * 4 + 3]), 128, accuracy: 1)
+        let board = try preview.applying(to: Board(first: []), approved: [])
+        let saved = try JSONEncoder().encode(board)
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("private"))
+        let restored = try JSONDecoder().decode(Board.self, from: saved)
+        let entry = try XCTUnwrap(restored.slots(restored.pages[1])[0])
+        XCTAssertEqual(entry.tile.appIcon, icon)
+        XCTAssertNil(entry.action)
+        try put(artwork(jpeg: true), path)
+        let changed = try ElgatoImport(manifests: ElgatoSource.read(folder))
+        XCTAssertNotEqual(preview.fingerprint, changed.fingerprint)
+        XCTAssertNotEqual(icon, try XCTUnwrap(changed.rows.first?.icon))
+    }
+
+    func testUnsafeLinksPathsCorruptAndOversizedPicturesOnlyLoseTheirIcons() throws {
+        try put(imageRoot, "manifest.json")
+        let names = ["Images/link.png", "Images/hard.png", "../secret.png", "Images/../secret.png",
+                     "Images/\u{301}../secret.png", "/secret.png", "file:///secret.png", "https://secret.png",
+                     "Images/broken.png", "Images/huge.png", "Images/wide.png", "Images/ok.png"]
+        try put(imagePanel(names), page)
+        let png = try artwork()
+        try put(png, "secret.png")
+        try put(png, "Images/ok.png")
+        try put(png.dropLast(), "Images/broken.png")
+        try put(Data(count: ElgatoSourceBudget.manifestLimit + 1), "Images/huge.png")
+        try put(artwork(width: 2049), "Images/wide.png")
+        let source = folder.appending(path: "secret.png")
+        try FileManager.default.createSymbolicLink(at: folder.appending(path: "Images/link.png"),
+                                                   withDestinationURL: source)
+        try FileManager.default.linkItem(at: source, to: folder.appending(path: "Images/hard.png"))
+        let files = try ElgatoSource.read(folder)
+        XCTAssertEqual(files.count, 5)
+        let preview = try ElgatoImport(manifests: files)
+        XCTAssertTrue(preview.rows.dropLast().allSatisfy { $0.icon == nil && !$0.missing.isEmpty })
+        XCTAssertNotNil(preview.rows.last?.icon)
+        let board = try preview.applying(to: Board(first: []), approved: [0], edits: [0: .media(.volumeUp)])
+        XCTAssertEqual(board.slots(board.pages[1])[0]?.action, .local(.media(.volumeUp)))
+    }
+
+    func testBlockedPanelItemDoesNotFallBackToSharedImage() throws {
+        let name = "Images/key.png"
+        let panelImage = page.replacingOccurrences(of: "manifest.json", with: name)
+        try put(imageRoot, "manifest.json")
+        try put(imagePanel([name]), page)
+        try put(artwork(), name)
+        let link = folder.appending(path: panelImage).deletingLastPathComponent()
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder.appending(path: "Images"))
+        let files = try ElgatoSource.read(folder)
+        XCTAssertEqual(Set(files.keys), ["manifest.json", page])
+        XCTAssertNil(try ElgatoImport(manifests: files).rows.first?.icon)
+    }
+
+    func testArchiveImageFailureDoesNotHideValidJPEG() throws {
+        let prefix = "Profiles/A.sdProfile/"
+        let names = ["Images/good.jpg", "Images/bad.jpg", "Images/oversized.png", "Images/vector.svg"]
+        let jpeg = try artwork(jpeg: true)
+        let archive = try zip([
+            Item(name: prefix + "manifest.json", data: imageRoot),
+            Item(name: prefix + page, data: imagePanel(names)),
+            Item(name: prefix + names[0], data: jpeg, deflated: true),
+            Item(name: prefix + names[1], data: jpeg, crc: 1),
+            Item(name: prefix + names[2], claimedSize: ElgatoSourceBudget.manifestLimit + 1),
+            Item(name: prefix + names[3], data: Data("<svg/>".utf8)),
+            Item(name: prefix + "Images/unused.png", data: jpeg)
+        ])
+        let files = try readArchive(archive)
+        XCTAssertEqual(files.count, 4)
+        let preview = try ElgatoImport(manifests: files)
+        XCTAssertNotNil(preview.rows.first?.icon)
+        XCTAssertTrue(preview.rows.dropFirst().allSatisfy { $0.icon == nil && !$0.missing.isEmpty })
+        XCTAssertTrue(preview.rows.last?.missing.contains("SVG") == true)
     }
 }

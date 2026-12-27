@@ -658,3 +658,149 @@ final class ElgatoImportTests: XCTestCase {
         }
     }
 }
+
+extension ElgatoImportTests {
+    private func routine(_ steps: [[String: Any]]) -> [String: Any] {
+        var key = system("multiactions.routine")
+        key["Actions"] = [["Actions": steps]]
+        return key
+    }
+
+    // AC-056, AC-053. Multiple reasons are independent of approval and execution.
+    func testReasonsSeparateLossAppearanceTargetsAndConnections() throws {
+        var pictured = system("system.multimedia", ["actionIdx": 1])
+        pictured["States"] = [["Title": "12345678901234567", "Image": "Images/private.png"]]
+        let app = system("system.openapp", ["bundle_path": appPath, "is_bundle": true, "long_press": "unknown"])
+        let profile = try files([first], [first: [
+            "0,0": pictured, "1,0": app, "2,0": key("com.elgato.discord.mute"),
+            "3,0": key("com.elgato.obsstudio.replaybuffer"), "4,0": system("system.text"),
+            "0,1": system("system.open", ["path": "/Example.pdf"]),
+            "1,1": system("system.open", ["path": "/Example"]),
+            "2,1": system("system.website", ["path": "https://example.com"]),
+        ]])
+        let value = try load(profile, targets: [appPath: .app, "/Example.pdf": .file, "/Example": .folder],
+                             media: [1: .playPause])
+        XCTAssertEqual(value.rows.map { $0.reasons.map(\.kind) }, [
+            [.appearance, .appearance], [.targetCheck, .actionLoss], [.behaviorChange, .connection],
+            [.behaviorChange, .connection], [.unsupported], [.targetCheck], [.targetCheck], [.targetCheck],
+        ])
+        XCTAssertEqual(value.rows.map(\.canApprove), [false, true, true, true, false, true, true, true])
+        let board = try value.applying(to: Board(first: []), approved: [])
+        let slots = board.slots(board.pages[1])
+        XCTAssertEqual(slots[0]?.action, .local(.media(.playPause)))
+        XCTAssertEqual(slots[1]?.importIssue, .unapproved)
+        XCTAssertEqual(slots[4]?.importIssue, .unsupported)
+    }
+
+    // AC-056. No guess for stop, missing or invalid media. A selection alone cannot activate it.
+    func testManualMediaNeedsApprovalAndCanBeSavedInactive() throws {
+        for settings in [[:], ["actionIdx": 3], ["actionIdx": false], ["actionIdx": "1"]] as [[String: Any]] {
+            let value = try load(only: system("system.multimedia", settings), media: [0: .previous, 1: .playPause])
+            XCTAssertEqual(value.rows.first?.draft, .media(nil))
+            XCTAssertThrowsError(try entry(value, approved: true))
+            XCTAssertEqual(try entry(value, approved: false).importDraft, .media(nil))
+            for action in MediaAction.allCases {
+                let edits = [0: ImportDraft.media(action)]
+                let pending = try reloaded(value.applying(to: Board(first: []), approved: [], edits: edits))
+                let key = try XCTUnwrap(pending.slots(pending.pages[1])[6])
+                XCTAssertNil(key.action)
+                XCTAssertEqual(key.importIssue, .unapproved)
+                XCTAssertEqual(key.importDraft, .media(action))
+                let saved = try reloaded(value.applying(to: Board(first: []), approved: [0], edits: edits))
+                let active = try XCTUnwrap(saved.slots(saved.pages[1])[6])
+                XCTAssertEqual(active.action, .local(.media(action)))
+                XCTAssertNil(active.importDraft)
+                XCTAssertFalse(active.visible)
+            }
+        }
+        let ordinary = try load(only: system("system.text"))
+        XCTAssertThrowsError(try ordinary.applying(to: Board(first: []), approved: [0], edits: [0: .media(.mute)]))
+    }
+
+    // AC-056, AC-037. Missing middle target blocks both shortcuts, including after reload.
+    func testRoutinePreservesUnresolvedStepsThenCreatesIndependentApprovedLists() throws {
+        let shortcut = system("system.hotkey", ["press": ["key": "F18"]])
+        let missing = system("system.open", ["path": "/private-unverified"])
+        let key = routine([shortcut, missing, shortcut])
+        let profile = try files([first], [first: ["0,0": key, "1,0": key]])
+        let value = try load(profile)
+        let original = try XCTUnwrap(value.rows.first?.draft)
+        XCTAssertEqual(try load(profile).rows.first?.draft, original)
+        guard case .multi(var steps) = original else { return XCTFail() }
+        XCTAssertEqual(steps.map(\.kind), [.shortcut, .open, .shortcut])
+        XCTAssertTrue(steps.allSatisfy { $0.command == nil })
+        XCTAssertEqual(value.rows[0].reasons.map(\.stepIndex), [0, 1, 2])
+        XCTAssertTrue(value.rows[0].reasons.contains { $0.message.contains("2단계") })
+        let chord = try XCTUnwrap(steps[0].suggestedChord)
+        XCTAssertEqual(chord.label, "F18")
+        let base = Board(first: [])
+        let inactive = try reloaded(value.applying(to: base, approved: []))
+        XCTAssertTrue(inactive.multis.isEmpty)
+        XCTAssertEqual(inactive.slots(inactive.pages[1])[0]?.importDraft, original)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(inactive), as: UTF8.self).contains("private-unverified"))
+        steps[0].command = .local(.shortcut(ShortcutBinding(chord: chord)), wait: false)
+        steps[2].command = steps[0].command
+        XCTAssertThrowsError(try value.applying(to: base, approved: [0], edits: [0: .multi(steps)]))
+        steps[1].command = .local(.url("https://example.com"), wait: false)
+        XCTAssertThrowsError(try value.applying(to: base, approved: [0], edits: [0: .multi(steps.reversed())]))
+        let edits: [Int: ImportDraft] = [0: .multi(steps), 1: .multi(steps)]
+        let pending = try reloaded(value.applying(to: base, approved: [], edits: edits))
+        XCTAssertTrue(pending.multis.isEmpty)
+        let plan = try BoardRestore.plan(current: base, backup: pending, pages: nil, trusted: false)
+        let restored = try XCTUnwrap(plan.board.slots(plan.board.pages[1])[0])
+        guard case .multi(let cleaned) = restored.importDraft else { return XCTFail("Lost step structure") }
+        XCTAssertEqual(cleaned.map(\.kind), steps.map(\.kind))
+        XCTAssertTrue(cleaned.allSatisfy { $0.command == nil && $0.suggestedChord == nil })
+        XCTAssertEqual(restored.importIssue, .unsupported)
+        XCTAssertTrue(plan.warnings.contains { $0.contains("초안") })
+        var unsafe = steps
+        unsafe[1].command = .local(.url("https://example.com/private"), wait: false)
+        XCTAssertFalse(ImportDraft.multi(unsafe).isValid)
+        XCTAssertEqual(pending.slots(pending.pages[1])[0]?.importIssue, .unapproved)
+        let board = try reloaded(value.applying(to: base, approved: [0, 1], edits: edits))
+        XCTAssertEqual(board.multis.count, 2)
+        XCTAssertNotEqual(board.multis[0].id, board.multis[1].id)
+        XCTAssertTrue(Set(board.multis[0].steps.map(\.id)).isDisjoint(with: board.multis[1].steps.map(\.id)))
+        for (index, list) in board.multis.enumerated() {
+            XCTAssertEqual(list.steps.map(\.command), steps.compactMap(\.command))
+            XCTAssertEqual(board.slots(board.pages[1])[index]?.action, .multi(list.id))
+        }
+        let appended = try value.applying(to: board, approved: [0], edits: edits)
+        XCTAssertEqual(appended.multis.count, 3)
+        XCTAssertTrue(appended.multis.starts(with: board.multis))
+    }
+
+    // AC-056. Only exact tenths and single groups of 2...10 steps are representable.
+    func testRoutineLimitsAndUnrecognizedActionsNeverDropSteps() throws {
+        func delay(_ ms: Any) -> [String: Any] { system("multiactions.delay", ["delay": ms]) }
+        for last in [9_900, 10_000] {
+            let sequence = Array(repeating: delay(10_000), count: 5) + [delay(last)]
+            let value = try load(only: routine(sequence))
+            XCTAssertEqual(value.rows[0].canApprove, last < 10_000)
+            if last == 10_000 {
+                XCTAssertThrowsError(try entry(value, approved: true))
+                XCTAssertNotNil(try entry(value, approved: false).importDraft)
+            }
+        }
+        for count in [1, 2, 10, 11] {
+            let value = try load(only: routine(Array(repeating: delay(100), count: count)))
+            if (2...10).contains(count) {
+                XCTAssertTrue(value.rows[0].canApprove)
+                let result = try value.applying(to: Board(first: []), approved: [0])
+                XCTAssertEqual(result.multis.first?.steps.map(\.command), Array(repeating: .delay(1), count: count))
+            } else {
+                XCTAssertNil(value.rows[0].draft)
+                XCTAssertThrowsError(try entry(value, approved: true))
+            }
+        }
+        for invalid in [delay(0), delay(150), delay(10_100), delay(true), delay("100"),
+                        system("system.text", ["pastedText": "private"]), routine([delay(100), delay(200)])] {
+            let value = try load(only: routine([delay(10_000), invalid]))
+            guard case .multi(let steps) = value.rows[0].draft else { return XCTFail() }
+            XCTAssertEqual(steps.first?.command, .delay(100))
+            XCTAssertNil(steps.last?.command)
+            XCTAssertThrowsError(try entry(value, approved: true))
+            XCTAssertNil(try entry(value, approved: false).action)
+        }
+    }
+}

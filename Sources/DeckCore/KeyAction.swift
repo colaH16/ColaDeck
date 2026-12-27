@@ -44,7 +44,7 @@ struct UnknownEntryField: Error {
 
 private enum EntryField: String, CodingKey {
     case tile, kind, visible, child, action, longAction, suppressDefaultLong, cancelOverride
-    case display, serviceDisplay, serviceLocked, showStatus, importIssue, appBackground
+    case display, serviceDisplay, serviceLocked, showStatus, importIssue, importDraft, appBackground
     case homeStatusLocked, longHomeStatusLocked
 }
 
@@ -88,6 +88,7 @@ extension Entry {
         serviceDisplay = try fields.decodeIfPresent(ServiceDisplay.self, forKey: .serviceDisplay)
         serviceLocked = try fields.decodeIfPresent(Bool.self, forKey: .serviceLocked)
         importIssue = try fields.decodeIfPresent(ImportIssue.self, forKey: .importIssue)
+        importDraft = try fields.decodeIfPresent(ImportDraft.self, forKey: .importDraft)
         showStatus = try fields.decodeIfPresent(Bool.self, forKey: .showStatus)
         do {
             appBackground = try fields.decodeIfPresent(AppBackground.self, forKey: .appBackground)

@@ -26,7 +26,7 @@ public enum ElgatoSourceError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Reads the manifests of one Elgato profile. The source is only ever opened for reading.
+/// Reads the manifests and referenced images of one Elgato profile. The source is only ever opened for reading.
 public enum ElgatoSource {
     static let manifestName = "manifest.json"
     static let pagesName = "Profiles"
@@ -97,7 +97,17 @@ public enum ElgatoSource {
             guard let manifest = try page.child(manifestName) else { continue }
             result["\(pagesName)/\(name)/\(manifestName)"] = try contents(manifest)
         }
-        return result
+        return includingImages(in: result, budget: budget) { path, budget in
+            var node = root
+            for part in path {
+                guard node.isFolder else { throw ElgatoSourceError.unsafeItem }
+                guard let next = try node.child(part) else { return nil }
+                node = next
+            }
+            guard node.isSingleFile else { throw ElgatoSourceError.unsafeItem }
+            try budget.take(node.size)
+            return try node.contents()
+        }
     }
 
     private static func profileRoot(in selected: ElgatoSourceNode) throws -> ElgatoSourceNode {

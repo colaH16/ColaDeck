@@ -186,7 +186,9 @@ private extension MultiAction {
             }
             return step
         }
-        return MultiAction(name: name, steps: steps)
+        var copy = MultiAction(name: name, steps: steps)
+        copy.requiresTargetPreflight = requiresTargetPreflight
+        return copy
     }
 }
 
@@ -216,6 +218,18 @@ private extension Entry {
         action = tap
         longAction = hold
         if !lost.isEmpty, tap == nil, hold == nil { importIssue = .unapproved }
+        if !trusted, let draft = importDraft {
+            switch draft {
+            case .media: importDraft = .media(nil)
+            case .multi(let steps):
+                importDraft = .multi(steps.map { step in
+                    let safe = step.kind == .delay ? step.command : nil
+                    return ImportDraftStep(id: step.id, kind: step.kind, command: safe)
+                })
+            }
+            importIssue = .unsupported
+            lost.append("가져온 초안의 동작 재지정")
+        }
         if !trusted, appBackground != nil {
             appBackground = nil
             lost.append("앱 배경")

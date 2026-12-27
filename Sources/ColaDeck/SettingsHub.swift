@@ -469,8 +469,8 @@ struct SettingsHub: View {
         case .quota: QuotaSettings(quota: device.quota, home: device.home)
         case .permissions: LockPermissions(model: model, device: device)
         case .lockPreview: LockPreview(model: model, device: device)
-        case .elgato: ElgatoImportSheet(model: model)
-        case .importedKeys: ImportResolutionSheet(model: model) { navigation.leaveFromEditor() }
+        case .elgato: ElgatoImportSheet(model: model).environmentObject(device.home)
+        case .importedKeys: ImportResolutionSheet(model: model) { navigation.leaveFromEditor() }.environmentObject(device.home)
         case .connections(let service):
             ConnectionSettings(home: device.home, discord: device.discord, obs: device.obs, selection: service)
         }

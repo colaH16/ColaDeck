@@ -17,17 +17,7 @@ extension AppIcon {
     private static let pixelFormat = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
     init?(snapshot: CGImage) {
-        let side = Self.side
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let canvas = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
-                                     bytesPerRow: 4 * side, space: space, bitmapInfo: Self.pixelFormat),
-              let pixels = canvas.data else { return nil }
-        canvas.clear(CGRect(x: 0, y: 0, width: side, height: side))
-        canvas.interpolationQuality = .high
-        let factor = CGFloat(side) / CGFloat(max(snapshot.width, snapshot.height))
-        let w = CGFloat(snapshot.width) * factor, h = CGFloat(snapshot.height) * factor
-        canvas.draw(snapshot, in: CGRect(x: (CGFloat(side) - w) / 2, y: (CGFloat(side) - h) / 2, width: w, height: h))
-        self.init(rgba: Data(bytes: pixels, count: side * side * 4))
+        self.init(rendering: snapshot)
     }
 
     var bitmap: CGImage? {

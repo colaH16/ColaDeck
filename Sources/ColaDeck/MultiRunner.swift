@@ -49,6 +49,8 @@ struct MultiPeers {
     var discord: @MainActor (MultiVoice, @escaping Check) async -> MultiResult
     /// Releases everything the local steps still wait for.
     var cancelLocal: @MainActor () -> Void
+    /// Must still be the exact recipient recorded at key-down. Missing evidence fails closed.
+    var recipientMatches: @MainActor (ShortcutBinding) -> Bool = { _ in false }
 }
 
 extension MultiPeers {
@@ -81,7 +83,11 @@ extension MultiPeers {
             home: { await home.multiPower($0, serverID: $1, entityID: $2, isValid: $3) },
             obs: { await obs.multiOutput($0, isValid: $1) },
             discord: { await discord.multiVoice($0, isValid: $1) },
-            cancelLocal: { local.cancel() }
+            cancelLocal: { local.cancel() },
+            recipientMatches: { binding in
+                guard let expected = captured.recipients[binding.target] else { return false }
+                return ShortcutDispatch().capture(binding) == expected
+            }
         )
     }
 }
@@ -90,7 +96,7 @@ extension MultiPeers {
 @MainActor
 final class MultiRunner {
     /// For the whole list, including everything it waits for.
-    nonisolated static let limit: TimeInterval = 60
+    nonisolated static let limit = TimeInterval(MultiAction.timeoutSeconds)
     /// How long a service opened by the list may take to connect.
     static let readyLimit: TimeInterval = 30
     static let readyPoll: TimeInterval = 0.1
@@ -218,8 +224,41 @@ final class MultiRunner {
 
     // MARK: Steps
 
+    /// Inspect metadata off the main actor. Cancellation also stops the worker between targets.
+    private func unavailableTarget(in steps: [MultiStep]) async -> Int? {
+        let worker = Task.detached(priority: .userInitiated) { () -> Int? in
+            for (index, step) in steps.enumerated() {
+                guard !Task.isCancelled else { return nil }
+                if !ImportDraft.targetIsAvailable(step.command) { return index }
+            }
+            return nil
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
     private func execute(_ run: Run) async {
         let steps = run.list.steps
+        if run.list.requiresTargetPreflight == true {
+            guard current === run, !Task.isCancelled else { return }
+            guard isPermitted(run) else { return stop(run, .blocked(Self.changed)) }
+            let unavailable = await unavailableTarget(in: steps)
+            guard current === run, !Task.isCancelled else { return }
+            guard isPermitted(run) else { return stop(run, .blocked(Self.changed)) }
+            // Look up running recipients after slow disk checks. A shortcut bound to a prior
+            // launch has no recipient at key-down and is checked by MultiLocal after launch.
+            let missingRecipient = steps.firstIndex { step in
+                guard case .local(.shortcut(let binding), _) = step.command else { return false }
+                return !run.peers.recipientMatches(binding)
+            }
+            if let index = [unavailable, missingRecipient].compactMap({ $0 }).min() {
+                run.index = index
+                return stop(run, .blocked("실행 대상을 확인할 수 없어 어느 단계도 실행하지 않았습니다."))
+            }
+        }
         for (index, step) in steps.enumerated() {
             // Set before the boundary, so a deadline in between does not cast doubt on the finished step.
             run.index = index

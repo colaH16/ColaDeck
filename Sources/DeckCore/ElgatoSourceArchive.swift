@@ -1,7 +1,7 @@
 import Compression
 import Foundation
 
-/// Reads manifests straight out of a ZIP file. Only the directory and the manifests themselves are
+/// Reads manifests straight out of a ZIP file. Only the directory and the requested files are
 /// loaded, nothing is extracted to disk, and anything readers could disagree about is rejected.
 enum ElgatoSourceArchive {
     private struct Entry {
@@ -33,7 +33,24 @@ enum ElgatoSourceArchive {
         let manifests = try select(entries)
         var budget = ElgatoSourceBudget()
         for entry in manifests.values { try budget.take(entry.size) }
-        return try manifests.mapValues { Data(try contents(of: $0, in: node, before: end)) }
+        let files = try manifests.mapValues { Data(try contents(of: $0, in: node, before: end)) }
+        guard let root = manifests[ElgatoSource.manifestName] else { throw ElgatoSourceError.notFound }
+        let prefix = root.components.dropLast()
+        // select() rejected duplicate paths and non-regular entries.
+        var compressed = ElgatoSourceBudget()
+        let index = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+        return ElgatoSource.includingImages(in: files, budget: budget) { path, budget in
+            let parts = Array(prefix) + path
+            for depth in 1..<parts.count {
+                let parent = parts.prefix(depth).joined(separator: "/").lowercased()
+                if index[parent]?.isFolder == false { throw ElgatoSourceError.corrupt }
+            }
+            guard let entry = index[parts.joined(separator: "/").lowercased()] else { return nil }
+            guard !entry.isFolder else { throw ElgatoSourceError.unsafeItem }
+            try budget.take(entry.size)
+            try compressed.take(entry.compressedSize)
+            return Data(try contents(of: entry, in: node, before: end))
+        }
     }
 
     // MARK: - Directory

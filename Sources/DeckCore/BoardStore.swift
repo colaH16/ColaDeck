@@ -45,6 +45,13 @@ public struct BoardStore: Sendable {
     /// For v6 files. Twice the v5 limit, so a v5 file of any accepted size has room for the page
     /// settings it gains.
     private static let sizeLimit = 2 * v5SizeLimit
+
+    /// Use the same representation and budget as writeStaged, including inline icon pixels.
+    public static func fitsStorage(_ board: Board) -> Bool {
+        guard let data = try? StoredBoard.encode(board) else { return false }
+        return data.count <= sizeLimit
+    }
+
     /// Converting a board from before v5 repeats the climate and title for every preset, so
     /// the result can be several times larger than its source.
     private static let v5SizeLimit = 8 * 1024 * 1024

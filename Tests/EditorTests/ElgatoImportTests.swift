@@ -45,12 +45,12 @@ struct ElgatoImportTests {
             .init(id: 0, location: "페이지 1 · 1번", title: "폴더", before: "폴더 열기", after: "새 폴더 열기",
                   status: .ready, canApprove: false),
             .init(id: 1, location: "페이지 1 · 8번", title: "미지원", before: "플러그인 동작", after: "동작 없음",
-                  missing: "지원하지 않는 동작", status: .unsupported, canApprove: false),
+                  reasons: [.init(kind: .unsupported, message: "지원하지 않는 동작")], status: .unsupported, canApprove: false),
             .init(id: 2, location: "페이지 1 · 15번", title: "승인", before: "다음 페이지", after: "다음 페이지",
                   status: .review, canApprove: true)
         ]
         return ElgatoPreview(rows: rows, pageCount: 1, folderCount: 1,
-                             applying: { try append(to: $0, approved: $1) })
+                             applying: { board, approved, _ in try append(to: board, approved: approved) })
     }
 
     private func importPage(into model: EditorModel, expected: Board) -> Bool {
@@ -68,7 +68,7 @@ struct ElgatoImportTests {
     private func makeSession(_ model: EditorModel) -> ElgatoSession {
         ElgatoSession(model: model, reader: ElgatoReader(
             list: { [ElgatoProfile(url: URL(filePath: "/synthetic/a"), name: "가")] },
-            preview: { url in
+            preview: { url, _ in
                 if url.lastPathComponent == "bad" { throw ReadFailure() }
                 return Self.preview
             }
@@ -410,7 +410,7 @@ struct ElgatoImportTests {
         let preview = ElgatoPreview(source)
         #expect(preview.pageCount == 1 && preview.count(.unsupported) == 1 && preview.approvable.isEmpty)
         try await using { model, store, _ in
-            let isApplied = model.applyElgatoImport(expected: model.layout) { try preview.applying($0, []) }
+            let isApplied = model.applyElgatoImport(expected: model.layout) { try preview.applying($0, [], [:]) }
             #expect(isApplied)
             let key = try #require(model.slots[7])
             #expect(key.action == nil && key.longAction == nil && !key.visible && key.importIssue == .unsupported)

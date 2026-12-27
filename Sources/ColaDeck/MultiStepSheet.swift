@@ -193,7 +193,7 @@ struct MultiStepOrigin: Identifiable, Equatable, Sendable {
 }
 
 enum MultiStepReceiver: Hashable, Sendable {
-    case current, application
+    case unassigned, current, application
     /// The app opened by the earlier step with this ID.
     case step(UUID)
 }
@@ -351,6 +351,7 @@ struct MultiStepDraft: Equatable, Sendable {
             guard let media else { return .failure(.media) }
             return .success(.local(.media(media), wait: false))
         case .shortcut:
+            guard receiver != .unassigned else { return .failure(.receiver) }
             guard let chord = shortcut.chord else { return .failure(.key) }
             if case .step(let id) = receiver {
                 guard MultiStepOrigin.all(in: earlier).contains(where: { $0.id == id }) else {
@@ -428,6 +429,8 @@ struct MultiStepSheet: View {
         !ShortcutChord(keyCode: $0, modifiers: []).isFunctionKey
     }
 
+    private let imported: ImportDraftStep?
+    private let importedOrigins: [MultiStepOrigin]?
     private let isNew: Bool
     private let earlier: [MultiStep]
     private let board: Board
@@ -442,14 +445,29 @@ struct MultiStepSheet: View {
     @State private var showsDevices = false
 
     init(step: MultiStep?, earlier: [MultiStep], board: Board, home: HomeAssistant, model: EditorModel,
+         imported: ImportDraftStep? = nil, importedOrigins: [MultiStepOrigin]? = nil,
          onApply: @escaping (MultiStep) -> Void) {
+        self.imported = imported
+        self.importedOrigins = importedOrigins
         isNew = step == nil
         self.earlier = earlier
         self.board = board
         self.home = home
         self.model = model
         self.onApply = onApply
-        _draft = State(initialValue: MultiStepDraft(step))
+        var initial = MultiStepDraft(step)
+        if let imported, step == nil {
+            switch imported.kind {
+            case .shortcut:
+                initial.kind = .local(.shortcut)
+                initial.receiver = .unassigned
+                if let chord = imported.suggestedChord { initial.shortcut.record(chord) }
+            case .media: initial.kind = .local(.media)
+            case .delay: initial.kind = .delay
+            case .open, .unsupported: break
+            }
+        }
+        _draft = State(initialValue: initial)
     }
 
     var body: some View {
@@ -473,7 +491,8 @@ struct MultiStepSheet: View {
                     }
                     if case .success(let command) = command, let text = command.multiWarning { note(text, .orange) }
                     Divider().padding(.vertical, 4)
-                    failurePolicy
+                    if imported == nil { failurePolicy }
+                    else { note("가져온 단계는 실패하면 중지합니다.") }
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -498,12 +517,21 @@ struct MultiStepSheet: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(isNew ? "단계 추가" : "단계 편집").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Picker("동작", selection: $draft.kind) {
-                Section("이 Mac") { kinds(MultiStepKind.mac) }
-                Section("서비스") { kinds(MultiStepKind.services) }
-                Section("흐름과 이동") { kinds(MultiStepKind.flow) }
+            if let imported {
+                if imported.kind == .open {
+                    Picker("동작", selection: $draft.kind) {
+                        kinds([.local(.app), .local(.file), .local(.folder), .local(.url)])
+                    }.disabled(picked != nil)
+                } else {
+                    Text(draft.kind.title)
+                }
+            } else {
+                Picker("동작", selection: $draft.kind) {
+                    Section("이 Mac") { kinds(MultiStepKind.mac) }
+                    Section("서비스") { kinds(MultiStepKind.services) }
+                    Section("흐름과 이동") { kinds(MultiStepKind.flow) }
+                }.disabled(picked != nil)
             }
-            .disabled(picked != nil)
         }
     }
 
@@ -636,8 +664,9 @@ struct MultiStepSheet: View {
     }
 
     @ViewBuilder private var receiverFields: some View {
-        let origins = MultiStepOrigin.all(in: earlier)
+        let origins = importedOrigins ?? MultiStepOrigin.all(in: earlier)
         Picker("받는 앱", selection: $draft.receiver) {
+            if draft.receiver == .unassigned { Text("받는 앱 선택").tag(MultiStepReceiver.unassigned) }
             Text("현재 앱").tag(MultiStepReceiver.current)
             Text("지정한 앱").tag(MultiStepReceiver.application)
             if case .step(let id) = draft.receiver, !origins.contains(where: { $0.id == id }) {
@@ -650,6 +679,8 @@ struct MultiStepSheet: View {
             }
         }
         switch draft.receiver {
+        case .unassigned:
+            note("이 단축키를 받을 앱을 직접 선택하세요.", .orange)
         case .current:
             note("키를 누른 순간 맨 앞에 있던 앱으로 보냅니다. 앞 단계에서 다른 앱이 앞으로 나오면 보내지 않고 중지합니다.")
         case .application:

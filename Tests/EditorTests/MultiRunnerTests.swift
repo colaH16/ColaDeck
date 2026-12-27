@@ -72,6 +72,8 @@ private final class Bench {
     var late: [UUID: @MainActor (String) -> Void] = [:]
     var check: MultiPeers.Check?
     var localCancels = 0
+    var checkedRecipients: [ShortcutTarget] = []
+    var recipientMatches = false
     /// While true, every step stays in progress until `release`, even if its task is cancelled.
     var holds = false
     private var held: [CheckedContinuation<Void, Never>] = []
@@ -116,7 +118,11 @@ private final class Bench {
                 await self.record(voice.rawValue, check)
                 return self.sent
             },
-            cancelLocal: { self.localCancels += 1 }
+            cancelLocal: { self.localCancels += 1 },
+            recipientMatches: { binding in
+                self.checkedRecipients.append(binding.target)
+                return self.recipientMatches
+            }
         )
     }
 
@@ -144,7 +150,11 @@ private final class Bench {
     }
 
     func start(_ steps: [MultiStep], key: Int = 3) {
-        runner.start(MultiAction(name: "Demo", steps: steps), key: key, peers: peers, isValid: { self.valid },
+        startList(MultiAction(name: "Demo", steps: steps), key: key)
+    }
+
+    func startList(_ list: MultiAction, key: Int = 3) {
+        runner.start(list, key: key, peers: peers, isValid: { self.valid },
                      navigate: { _ in
                          self.calls.append("navigate")
                          self.onNavigate()
@@ -191,6 +201,75 @@ struct MultiRunnerTests {
     private func light() -> MultiStep { MultiStep(command: .ha(UUID(), "light.desk", .on)) }
     private func folder(goesOn: Bool = false) -> MultiStep {
         MultiStep(command: .folder(UUID()), continueOnFailure: goesOn)
+    }
+
+    // AC-056, AC-037. The middle target is gone. Even the first local call must not occur.
+    @Test func importedListPreflightsEveryTargetBeforeAnyCommand() async throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let app = AppTarget(path: missing + ".app", bundleID: "test.missing", identity: "fixture")
+        for target in [LocalAction.folder(missing), .file(missing), .openApp(app)] {
+            let draft = ImportDraft.multi([
+                .init(id: UUID(), kind: .media, command: media().command),
+                .init(id: UUID(), kind: .open, command: .local(target, wait: false)),
+                .init(id: UUID(), kind: .media, command: media().command),
+            ])
+            let list = try #require(draft.multiAction(name: "Demo"))
+            let restored = try JSONDecoder().decode(MultiAction.self, from: JSONEncoder().encode(list))
+            let bench = Bench()
+            bench.startList(restored)
+            await bench.wait { bench.runner.key == nil }
+            #expect(bench.calls.isEmpty)
+            #expect(bench.updates.last?.text.contains("2/3 중단") == true)
+            #expect(bench.updates.last?.text.contains(missing) == false)
+
+            let manual = Bench()
+            _ = await manual.finish(list.steps)
+            #expect(manual.calls == ["media", "media", "media"])
+        }
+    }
+
+    // AC-056. A missing or changed recipient must block even unrelated earlier commands.
+    @Test func importedShortcutsRequireCapturedRecipientsBeforeStepOne() async {
+        let chord = ShortcutChord(keyCode: 79, modifiers: [])
+        let fixed = ShortcutTarget.application(bundleID: "test.demo", path: "/Applications/Fixture.app")
+        for target in [ShortcutTarget.current, fixed] {
+            let binding = ShortcutBinding(chord: chord, target: target)
+            let step = MultiStep(command: .local(.shortcut(binding), wait: false), continueOnFailure: true)
+            var list = MultiAction(name: "Demo", steps: [media(), step, media()])
+            list.requiresTargetPreflight = true
+            let bench = Bench()
+            bench.startList(list)
+            await bench.wait { bench.runner.key == nil }
+            #expect(bench.checkedRecipients == [target])
+            #expect(bench.calls.isEmpty)
+            #expect(bench.updates.last?.text.contains("2/3 중단") == true)
+        }
+
+        let opener = app()
+        let current = MultiStep(command: .local(.shortcut(ShortcutBinding(chord: chord)), wait: false))
+        var list = MultiAction(name: "Demo", steps: [current, opener, shortcut(opener)])
+        list.requiresTargetPreflight = true
+        let bench = Bench()
+        bench.recipientMatches = true
+        bench.startList(list)
+        await bench.wait { bench.runner.key == nil }
+        #expect(bench.checkedRecipients == [.current])
+        #expect(bench.calls == ["media", "app", "shortcut"])
+    }
+
+    // AC-056. A preflight never bypasses cancellation or ordinary step execution.
+    @Test func importedListHonorsCancellationAndRunsValidSteps() async {
+        var list = MultiAction(name: "Demo", steps: [media(), media()])
+        list.requiresTargetPreflight = true
+        let bench = Bench()
+        bench.startList(list)
+        bench.runner.cancel()
+        await bench.settle()
+        #expect(bench.calls.isEmpty)
+        #expect(bench.updates.isEmpty)
+        bench.startList(list)
+        await bench.wait { bench.runner.key == nil }
+        #expect(bench.calls == ["media", "media"])
     }
 
     // MARK: Order and results

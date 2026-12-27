@@ -11,6 +11,7 @@ final class ElgatoSourceNode {
 
     var isFolder: Bool { info.st_mode & S_IFMT == S_IFDIR }
     var isFile: Bool { info.st_mode & S_IFMT == S_IFREG }
+    var isSingleFile: Bool { isFile && info.st_nlink == 1 }
     var size: Int { Int(info.st_size) }
 
     private init(_ descriptor: Int32) throws {

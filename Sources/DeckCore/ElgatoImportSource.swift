@@ -10,15 +10,19 @@ extension ElgatoImport {
             let name: String
             let title: String
             let settings: [String: Any]
-            /// Whether the shown state has a picture of its own.
-            let hasImage: Bool
+            let actions: Any?
+            let multipleStates: Bool
+            let image: String?
+            var hasImage: Bool { image != nil }
+            var icon: AppIcon?
+            var imageIssue: String?
             /// The folder this key opens.
             let child: UUID?
         }
 
         struct RawPanel {
             let name: String
-            let keys: [RawKey]
+            var keys: [RawKey]
         }
 
         static let openFolder = "com.elgato.streamdeck.profile.openchild"
@@ -45,7 +49,7 @@ extension ElgatoImport {
         private var heights: [UUID: Int] = [:]
         private var active: Set<UUID> = []
 
-        init(_ manifests: [String: Data]) throws {
+        init(_ manifests: [String: Data], resolveImages: Bool = true) throws {
             guard manifests.count <= Self.maxFiles, manifests.values.allSatisfy({ $0.count <= Self.maxFileSize }),
                   manifests.values.reduce(0, { $0 + $1.count }) <= Self.maxTotalSize
             else { throw Failure.tooLarge }
@@ -74,6 +78,19 @@ extension ElgatoImport {
             }
             guard Set(pages).count == pages.count else { throw Failure.malformed }
             for page in pages { _ = try visit(page) }
+            if resolveImages {
+                var renderer = ElgatoImageRenderer(manifests)
+                for id in pages + folders {
+                    guard var panel = panels[id] else { continue }
+                    for index in panel.keys.indices {
+                        guard let name = panel.keys[index].image else { continue }
+                        let result = renderer.render(name, page: id, in: manifests)
+                        panel.keys[index].icon = result.icon
+                        panel.keys[index].imageIssue = result.issue
+                    }
+                    panels[id] = panel
+                }
+            }
         }
 
         /// Returns the height of the panel. Each one is read once, however many keys share it.
@@ -165,6 +182,7 @@ extension ElgatoImport {
             let stored = object["State"] as? Int ?? 0
             let current = states.indices.contains(stored) ? stored : 0
             let state = states.dropFirst(current).first as? [String: Any]
+            let image = state?["Image"] as? String
             var child: UUID?
             if action == openFolder {
                 child = (settings["ProfileUUID"] as? String).flatMap(UUID.init(uuidString:))
@@ -172,7 +190,8 @@ extension ElgatoImport {
             }
             return RawKey(index: index, action: action, name: object["Name"] as? String ?? "",
                           title: state?["Title"] as? String ?? "", settings: settings,
-                          hasImage: (state?["Image"] as? String)?.isEmpty == false, child: child)
+                          actions: object["Actions"], multipleStates: states.count > 1,
+                          image: image?.isEmpty == false ? image : nil, child: child)
         }
     }
 }

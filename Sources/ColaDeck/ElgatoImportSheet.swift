@@ -1,5 +1,6 @@
 import Accessibility
 import AppKit
+import DeckCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -27,7 +28,8 @@ struct ElgatoImportSheet: View {
             switch session.phase {
             case .choosing: ElgatoChooser(session: session)
             case .reading(let name): reading(name)
-            case .review(let review): ElgatoReview(session: session, review: review)
+            case .review(let review): ElgatoReview(session: session, review: review, model: model)
+                .id(review.id)
             }
             Divider()
             footer
@@ -61,8 +63,11 @@ struct ElgatoImportSheet: View {
     }
 
     private var footer: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             message
+            if session.canExcludeIcons {
+                Button("원본 아이콘 제외 후 다시 검토") { session.reviewWithoutIcons() }
+            }
             if let review = session.review { totals(review.preview.totals(approved: session.approved)) }
             HStack(spacing: 10) {
                 if !session.isChoosing {
@@ -88,12 +93,14 @@ struct ElgatoImportSheet: View {
                 }
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .layoutPriority(1)
     }
 
     private func totals(_ totals: ElgatoPreview.Totals) -> some View {
-        Text(verbatim: "적용하면 새 페이지 \(totals.pages)개 · 새 폴더 \(totals.folders)개 · "
-            + "연결할 키 \(totals.linked)개 · 비활성 키 \(totals.disabled)개")
+        Text(verbatim: "전체 결과 · 새 페이지 \(totals.pages)개 · 새 폴더 \(totals.folders)개 · 연결할 키 \(totals.linked)개\n"
+            + "비활성 키 \(totals.disabled)개 (미승인 \(totals.unapproved)개 · 실행 불가 \(totals.unsupported)개)")
             .font(.callout.monospacedDigit())
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -215,11 +222,13 @@ private struct ElgatoChooser: View {
 private struct ElgatoReview: View {
     @ObservedObject var session: ElgatoSession
     let review: ElgatoSession.Review
+    let model: EditorModel
 
     private var preview: ElgatoPreview { review.preview }
 
     var body: some View {
         let rows = preview.rows(in: session.filter)
+        let disabled = session.isChecking || session.isStale
         ScrollView(.vertical) {
             LazyVStack(alignment: .leading, spacing: 8) {
                 summary.padding(.bottom, 8)
@@ -228,11 +237,14 @@ private struct ElgatoReview: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(rows) { row in
-                    ElgatoRow(row: row, isApproved: Binding(
+                    ElgatoRow(row: row, model: model, onChange: { session.edit($0, row: row, in: review.id) }, isApproved: Binding(
                         get: { session.approved.contains(row.id) },
-                        set: { session.setApproved($0, row: row.id) }
+                        set: { value in
+                            guard session.review?.id == review.id, session.review?.preview.rows.contains(row) == true else { return }
+                            session.setApproved(value, row: row.id)
+                        }
                     ))
-                    .disabled(session.isChecking)
+                    .disabled(disabled)
                 }
             }
             .padding(20)
@@ -244,11 +256,14 @@ private struct ElgatoReview: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(verbatim: review.name).font(.headline).lineLimit(2)
+            if !session.keepingIcons {
+                Text("원본 아이콘을 제외하고 가져옵니다.").font(.callout.bold())
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Label("가져올 동작을 확인하세요", systemImage: "exclamationmark.triangle.fill")
                     .font(.callout.bold())
                     .foregroundStyle(.orange)
-                Text("‘확인 필요’ 키는 승인한 경우에만 동작을 연결합니다. 나머지는 원래 자리에 표시만 남깁니다. 가져오는 동안에는 아무 동작도 실행하지 않습니다.")
+                Text("‘승인 대상’에서 가져올 동작을 하나씩 승인하세요. 미승인 키와 실행 불가 키는 원래 자리에 표시만 남습니다. 가져오는 동안에는 아무 동작도 실행하지 않습니다.")
                 Text("끝에 새 페이지를 추가하고 같은 이름의 폴더도 따로 복사합니다. 새 페이지는 잠금 중 페이지 이동에서 제외됩니다. 잠금 중 사용하려면 키의 잠금 중 표시를 허용한 뒤 페이지 관리에서 해당 페이지를 켜세요.")
             }
             .font(.callout)
@@ -256,39 +271,42 @@ private struct ElgatoReview: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
-            Picker("보기", selection: $session.filter) {
-                ForEach(ElgatoPreview.Filter.allCases, id: \.self) { filter in
-                    Text(verbatim: "\(filter.title) \(preview.rows(in: filter).count)").tag(filter)
-                }
-            }
-            .pickerStyle(.segmented)
-            .accessibilityHint("목록만 바꿉니다. 승인과 가져올 범위는 그대로입니다.")
             HStack {
-                Text("필터는 목록만 바꿉니다. 승인과 가져올 범위는 그대로입니다.")
+                Picker("보기", selection: $session.filter) {
+                    ForEach(ElgatoPreview.Filter.allCases, id: \.self) { filter in
+                        Text(verbatim: "\(filter.title) · \(preview.rows.lazy.filter(filter.includes).count)개").tag(filter)
+                    }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+                .accessibilityHint("목록만 바꿉니다. 승인과 가져올 범위는 그대로입니다.")
                 Spacer(minLength: 8)
-                if !preview.approvable.isEmpty {
-                    Text(verbatim: "승인함 \(session.approved.count)/\(preview.approvable.count)").monospacedDigit()
+                let eligible = preview.approvable
+                if !eligible.isEmpty {
+                    Text(verbatim: "승인함 \(session.approved.intersection(eligible).count)/\(eligible.count)").monospacedDigit()
                 }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            Text("한 키에 여러 사유가 있을 수 있습니다. 필터를 바꿔도 승인과 가져올 범위는 그대로입니다.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
 
 private struct ElgatoRow: View {
     let row: ElgatoPreview.Row
+    let model: EditorModel
+    let onChange: (ImportDraft) -> Void
     @Binding var isApproved: Bool
 
     private var title: String { row.title.isEmpty ? "이름 없는 키" : row.title }
-    private var isLinked: Bool { row.status == .ready || (row.canApprove && isApproved) }
-
-    /// Read with the checkbox, so approving never depends on having heard the rest of the row.
-    private var approvalHint: String {
-        var parts = ["승인하면: \(row.after)"]
-        if !row.difference.isEmpty { parts.append("차이: \(row.difference)") }
-        if !row.missing.isEmpty { parts.append("누락: \(row.missing)") }
-        return parts.joined(separator: " ")
+    private var result: String {
+        switch row.status {
+        case .ready: "연결"
+        case .review: isApproved ? "승인함 · 연결" : "미승인 · 비활성"
+        case .unsupported: row.draft == nil ? "미지원 · 비활성" : "미완성 · 비활성"
+        }
     }
 
     @ViewBuilder private func line(_ name: String, _ text: String, isWarning: Bool = false) -> some View {
@@ -312,19 +330,30 @@ private struct ElgatoRow: View {
                 .frame(width: 20)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: title).fontWeight(.medium)
-                Text(verbatim: "\(row.location) · \(row.status.title) · \(isLinked ? "연결" : "비활성")")
+                HStack {
+                    if let icon = row.icon {
+                        Image(nsImage: icon.image).resizable().frame(width: 32, height: 32)
+                            .accessibilityLabel("원본 정지 아이콘")
+                    }
+                    Text(verbatim: title).fontWeight(.medium)
+                }
+                Text(verbatim: "\(row.location) · \(result)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 line("원본", row.before)
                 line(row.canApprove && !isApproved ? "승인하면" : "가져온 뒤", row.after)
-                line("차이", row.difference, isWarning: true)
-                line("누락", row.missing, isWarning: true)
+                ForEach(row.reasons.indices, id: \.self) { index in
+                    let reason = row.reasons[index]
+                    line(reason.title, reason.message, isWarning: reason.kind != .appearance && reason.kind != .connection)
+                }
+                if let draft = row.draft {
+                    ImportDraftEditor(draft: draft, model: model, onChange: onChange)
+                }
                 if row.canApprove {
                     Toggle(row.appTarget == nil ? "이 동작 승인" : "이 앱과 동작 승인", isOn: $isApproved)
                         .toggleStyle(.checkbox)
                         .accessibilityLabel(Text(verbatim: "\(row.location), \(title) 동작 승인"))
-                        .accessibilityHint(Text(verbatim: approvalHint))
+                        .accessibilityHint(Text(verbatim: row.approvalHint))
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -341,22 +370,17 @@ private extension ElgatoPreview.Filter {
     var title: String {
         switch self {
         case .all: "전체"
-        case .review: "확인 필요"
-        case .changed: "차이·누락"
-        case .unsupported: "지원 안 함"
+        case .review: "승인 대상"
+        case .changed: "동작 변경·누락"
+        case .targetCheck: "대상 확인"
+        case .appearance: "표시 차이"
+        case .connection: "연결 안내"
+        case .unsupported: "실행 불가"
         }
     }
 }
 
 private extension ElgatoPreview.Status {
-    var title: String {
-        switch self {
-        case .ready: "가져올 수 있음"
-        case .review: "확인 필요"
-        case .unsupported: "지원 안 함"
-        }
-    }
-
     var symbol: String {
         switch self {
         case .ready: "checkmark.circle.fill"

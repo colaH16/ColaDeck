@@ -74,6 +74,7 @@ public struct Entry: Codable, Equatable, Sendable {
     public var showStatus: Bool? = nil
     /// Why an imported key does nothing yet. Regular keys only; `Board.set` clears it once the key has an action.
     public var importIssue: ImportIssue? = nil
+    public var importDraft: ImportDraft? = nil
 
     public init(tile: Tile, kind: KeyKind = .regular, visible: Bool = false) {
         self.tile = tile
@@ -592,6 +593,7 @@ public struct Board: Codable, Equatable, Sendable {
                 new?.visible = isShown || keepsDisplay
             }
             if entry.kind != .regular || entry.action != nil || entry.longAction != nil { new?.importIssue = nil }
+            if new?.importIssue == nil { new?.importDraft = nil }
         }
         draft.panels[position].slots[index] = new
         self = try draft.validated()
@@ -701,8 +703,9 @@ public struct Board: Codable, Equatable, Sendable {
     /// Appends filled pages and folders for `ElgatoImport`, all or nothing. Validates the whole board
     /// only once, where separate edits would do so for every key. Slots cannot be filled twice, and
     /// a back entry can only replace the back key that each folder starts with.
-    mutating func append(_ added: [NewPanel]) throws {
+    mutating func append(_ added: [NewPanel], lists: [MultiAction] = []) throws {
         var draft = self
+        draft.multis += lists
         draft.appendPages(added.filter { $0.name == nil }.map { $0.id })
         try draft.add(added.map { new -> Panel in
             var panel = new.name.map { Panel.folder(id: new.id, named: $0) } ?? Panel(id: new.id)
@@ -1000,6 +1003,9 @@ public struct Board: Codable, Equatable, Sendable {
 
     /// Checks which action may be where, and that no permission exceeds the key's visibility.
     private static func validateActions(of entry: inout Entry, in source: HABinding?) throws {
+        if let draft = entry.importDraft {
+            guard draft.isValid, entry.importIssue != nil else { throw BoardError.invalidStructure }
+        }
         guard entry.kind == .regular else {
             guard entry.action == nil, entry.longAction == nil, !entry.suppressDefaultLong,
                   entry.cancelOverride == nil, entry.importIssue == nil,
@@ -1159,7 +1165,7 @@ public struct Board: Codable, Equatable, Sendable {
                 guard entry.action == nil || entry.kind == .regular,
                       entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
                       entry.display == nil, entry.serviceDisplay == nil, entry.serviceLocked == nil,
-                      entry.showStatus == nil, entry.importIssue == nil, entry.tile.subtitle == nil,
+                      entry.showStatus == nil, entry.importIssue == nil, entry.importDraft == nil, entry.tile.subtitle == nil,
                       !entry.homeStatusLocked, !entry.longHomeStatusLocked,
                       (entry.child != nil) == (entry.kind == .folder)
                 else { throw BoardError.invalidStructure }

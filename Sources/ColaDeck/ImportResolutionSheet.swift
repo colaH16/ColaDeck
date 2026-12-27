@@ -10,6 +10,7 @@ struct ImportResolutionSheet: View {
     let onOpenKey: () -> Void
 
     @State private var selection = ImportSelection()
+    @State private var repairing: UnresolvedImport?
     @State private var notice: EditorStatus?
     @Environment(\.dismiss) private var dismiss
 
@@ -39,6 +40,11 @@ struct ImportResolutionSheet: View {
         }
         .padding(20)
         .frame(width: 560, height: 480)
+        .sheet(item: $repairing) { key in
+            if let draft = key.entry.importDraft {
+                ImportRepairSheet(model: model, key: key, draft: draft) { report() }
+            }
+        }
         .onAppear { if selection.key == nil { selection.advance(to: 0, in: keys) } }
         .onChange(of: keys) { selection.refresh(model.layout.unresolvedImports) }
     }
@@ -89,6 +95,10 @@ struct ImportResolutionSheet: View {
 
     private var buttons: some View {
         HStack {
+            if let key = selection.key, key.entry.importDraft != nil {
+                Button("동작 검토…") { repairing = key }
+                    .disabled(model.readOnly || model.hasUnsavedInput)
+            }
             Button("표시 전용으로 해결") { if let key = selection.key { resolve(key) } }
                 .disabled(selection.key == nil || model.saveAllBlock != nil)
                 .help("이름, 아이콘과 저장하지 않은 입력은 그대로 두고 목록에서만 뺍니다.")
@@ -117,5 +127,53 @@ struct ImportResolutionSheet: View {
     private func report() {
         notice = model.status
         AccessibilityNotification.Announcement(model.status.text).post()
+    }
+}
+
+/// Edits are local until the user chooses an explicit save action.
+private struct ImportRepairSheet: View {
+    @ObservedObject var model: EditorModel
+    let key: UnresolvedImport
+    @State var draft: ImportDraft
+    let report: () -> Void
+    @State private var saving = false
+    @State private var failure: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(verbatim: key.entry.tile.listName).font(.title2.bold())
+            Text("승인 전까지 이 키는 실행되지 않습니다. 저장할 때도 명령을 보내지 않습니다.")
+                .font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                ImportDraftEditor(draft: draft, model: model) { draft = $0; failure = nil }
+                    .padding(4)
+            }
+            if let failure { Text(failure).foregroundStyle(.orange) }
+            HStack {
+                Button("취소", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("초안 저장") { save(false) }.disabled(draft == key.entry.importDraft)
+                Button("이 키 승인 및 저장") { save(true) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!draft.isComplete)
+            }
+        }
+        .padding(20)
+        .frame(width: 530, height: 440)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func save(_ approve: Bool) {
+        guard !saving else { return }
+        saving = true
+        Task {
+            if await model.saveImportDraft(draft, for: key, approve: approve) {
+                report()
+                dismiss()
+            } else { failure = model.status.text }
+            saving = false
+        }
     }
 }

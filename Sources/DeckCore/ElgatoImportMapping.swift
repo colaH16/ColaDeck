@@ -33,6 +33,12 @@ extension ElgatoImport {
             case folder(Int)
             case action(KeyAction, suppressesLong: Bool)
             case app(AppLink)
+            case draft(ImportDraft)
+        }
+
+        var draft: ImportDraft? {
+            if case .draft(let draft) = plan { return draft }
+            return nil
         }
 
         var appLink: AppLink? {
@@ -46,29 +52,29 @@ extension ElgatoImport {
         let caption: String
         /// What the key does here, how that differs from the original, and what is left behind.
         let after: String
-        let difference: String
-        let missing: String
+        let reasons: [Reason]
         /// Names a key without a title.
         let label: String?
         let symbol: String
 
         private static func ready(_ plan: Plan, _ after: String, label: String, symbol: String) -> Mapping {
-            Mapping(status: .ready, plan: plan, caption: "", after: after, difference: "", missing: "",
+            Mapping(status: .ready, plan: plan, caption: "", after: after, reasons: [],
                     label: label, symbol: symbol)
         }
 
         private static func review(
             _ action: KeyAction, suppressesLong: Bool = false, caption: String, _ after: String,
-            difference: String = "", missing: String = "", label: String, symbol: String
+            reasons: [Reason], label: String, symbol: String
         ) -> Mapping {
             Mapping(status: .review, plan: .action(action, suppressesLong: suppressesLong),
-                    caption: "미승인: " + caption, after: after, difference: difference, missing: missing,
+                    caption: "미승인: " + caption, after: after, reasons: reasons,
                     label: label, symbol: symbol)
         }
 
-        private static func unsupported(_ caption: String, _ reason: String) -> Mapping {
+        static func unsupported(_ caption: String, _ reason: String) -> Mapping {
             Mapping(status: .unsupported, plan: .nothing, caption: "미지원: " + caption,
-                    after: "동작 없이 자리와 제목만 남습니다.", difference: "", missing: reason,
+                    after: "동작 없이 자리와 제목만 남습니다.",
+                    reasons: [Reason(.unsupported, reason, legacy: .missing)],
                     label: nil, symbol: "nosign")
         }
     }
@@ -93,6 +99,8 @@ extension ElgatoImport.Mapping {
             self = Self.turn(forward: true, place)
         case "com.elgato.streamdeck.page.previous":
             self = Self.turn(forward: false, place)
+        case "com.elgato.streamdeck.multiactions.routine":
+            self = Self.routine(key.actions, environment)
         case "com.elgato.streamdeck.system.openapp":
             self = Self.app(settings, environment)
         case "com.elgato.streamdeck.system.open":
@@ -193,13 +201,14 @@ extension ElgatoImport.Mapping {
         case .folder:
             warning = "폴더를 나가 \(label) 페이지로 이동하며, 기존 보드의 페이지일 수 있습니다."
         }
-        return .review(action, caption: "페이지 이동", "보드의 \(label) 페이지로 이동합니다.", difference: warning,
+        return .review(action, caption: "페이지 이동", "보드의 \(label) 페이지로 이동합니다.",
+                       reasons: [.init(.behaviorChange, warning, legacy: .difference)],
                        label: label, symbol: symbol)
     }
 
     // MARK: - Targets on this Mac
 
-    private static func app(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
+    static func app(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
         guard hasNoArguments(settings) else { return argumentsRefused }
         guard isTrue(settings["is_bundle"]), let path = settings["bundle_path"] as? String,
               LocalAction.app(path).isValid, ElgatoImport.Text.isPlain(path)
@@ -207,7 +216,7 @@ extension ElgatoImport.Mapping {
         return launch(path, settings: settings, longPress: settings["long_press"], environment)
     }
 
-    private static func open(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
+    static func open(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
         guard hasNoArguments(settings) else { return argumentsRefused }
         let target = unquoted(settings["path"] as? String ?? "")
         if isWebAddress(target) { return web(target) }
@@ -222,20 +231,26 @@ extension ElgatoImport.Mapping {
         switch environment.inspect(target) {
         case .file? where LocalAction.file(target).isValid:
             return .review(.local(.file(target)), caption: "파일 열기", "기본 앱으로 파일 열기 · \(target)",
+                           reasons: [.init(.targetCheck, "열 파일의 경로를 확인하세요.")],
                            label: name, symbol: "doc.fill")
         case .folder?:
             return .review(.local(.folder(target)), caption: "폴더 열기", "Finder 폴더 열기 · \(target)",
+                           reasons: [.init(.targetCheck, "열 폴더의 경로를 확인하세요.")],
                            label: name, symbol: "folder")
         default:
             return targetRefused
         }
     }
 
-    private static func website(_ settings: [String: Any]) -> Self {
+    static func website(_ settings: [String: Any]) -> Self {
         if let value = settings["openInBrowser"], !isTrue(value) {
             return .unsupported("웹 요청", "브라우저를 열지 않고 요청만 보내는 동작은 가져오지 않습니다.")
         }
         return web(unquoted(settings["path"] as? String ?? ""))
+    }
+
+    static func acceptsDraftAddress(_ address: String) -> Bool {
+        web(address).status == .review
     }
 
     private static func web(_ address: String) -> Self {
@@ -253,17 +268,22 @@ extension ElgatoImport.Mapping {
             return .unsupported("주소 재지정", "경로나 추가 값이 있거나 긴 주소입니다. 비밀 값이 없는지 확인한 뒤 직접 지정하세요.")
         }
         return .review(.local(.url(address)), caption: "웹사이트", "기본 브라우저로 열기 · \(address)",
+                       reasons: [.init(.targetCheck, "브라우저에서 열 주소를 확인하세요.")],
                        label: URL(string: address)?.host() ?? "웹사이트", symbol: "globe")
     }
 
-    private static func media(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
+    static func media(_ settings: [String: Any], _ environment: ElgatoImport.Environment) -> Self {
         guard let action = mediaAction(settings, environment) else {
-            return .unsupported("미디어 키", "어떤 미디어 동작인지 확실하지 않아 가져오지 않습니다. ColaDeck에서 직접 지정하세요.")
+            return Self(status: .unsupported, plan: .draft(.media(nil)), caption: "미지원: 미디어 키",
+                        after: "미디어 동작을 고르고 승인해야 실행할 수 있습니다.",
+                        reasons: [.init(.unsupported, "원본 미디어 동작을 확인할 수 없습니다. 직접 선택하세요.", legacy: .missing)],
+                        label: nil, symbol: "playpause.fill")
         }
         let face = Self.face(of: action)
         if action == .volumeUp || action == .volumeDown {
             return .review(.local(.media(action)), caption: "음량 조절", "시스템 \(face.label) · 한 번에 5%p씩",
-                           difference: "원래 키와 조절 폭이 다를 수 있습니다.", label: face.label, symbol: face.symbol)
+                           reasons: [.init(.behaviorChange, "원래 키와 조절 폭이 다를 수 있습니다.", legacy: .difference)],
+                           label: face.label, symbol: face.symbol)
         }
         return .ready(.action(.local(.media(action)), suppressesLong: false), "미디어 · \(face.label)",
                       label: face.label, symbol: face.symbol)
@@ -306,21 +326,26 @@ extension ElgatoImport.Mapping {
             return .unsupported("앱 확인 불가", "앱이 없거나 실행 대상을 검증할 수 없습니다. 가져온 뒤 직접 지정하세요.")
         }
         let quit = longPress as? String == "quit"
-        let missing: String
+        let moved = original != target.path
+        var reasons: [ElgatoImport.Reason] = []
+        if moved {
+            reasons.append(.init(.targetCheck, "원래 경로에 앱이 없습니다. 새 경로를 확인하세요. 원래 경로 \(original)",
+                                 legacy: .difference))
+        } else {
+            reasons.append(.init(.targetCheck, "앱 경로와 식별자를 확인하세요."))
+        }
         switch longPress as? String {
-        case "quit"?, ""?, "none"?: missing = ""
-        case nil where longPress == nil || longPress is NSNull: missing = ""
-        default: missing = "길게 누르기 설정은 가져오지 않습니다."
+        case "quit"?, ""?, "none"?: break
+        case nil where longPress == nil || longPress is NSNull: break
+        default: reasons.append(.init(.actionLoss, "길게 누르기 설정은 가져오지 않습니다.", legacy: .missing))
         }
         let link = ElgatoImport.AppLink(original: original, target: target, quit: quit)
         let name = ((target.path as NSString).lastPathComponent as NSString).deletingPathExtension
         let action = quit ? "짧게 열기 · 길게 같은 앱에 정상 종료 요청" : "앱 열기"
-        let moved = original != target.path
         let destination = moved ? "새 경로" : "대상"
         return Self(status: .review, plan: .app(link), caption: "미승인: 앱 실행",
                     after: "\(action) · \(destination) \(target.path) · \(target.bundleID)",
-                    difference: moved ? "원래 경로에 앱이 없습니다. 새 경로를 확인하세요. 원래 경로 \(original)" : "",
-                    missing: missing, label: name, symbol: "app.fill")
+                    reasons: reasons, label: name, symbol: "app.fill")
     }
 
     private static var argumentsRefused: Self {
@@ -335,15 +360,21 @@ extension ElgatoImport.Mapping {
 
     private static func discord(_ action: DiscordAction, _ label: String, _ effect: String, symbol: String) -> Self {
         .review(.discord(DiscordBinding(action)), caption: "Discord", effect,
-                difference: "ColaDeck의 Discord 기능으로 바꿉니다. Discord PTB만 지원하며 꺼져 있으면 첫 누름에는 앱만 엽니다.",
-                missing: "계정과 설정은 가져오지 않습니다. ColaDeck에서 따로 연결하세요.",
+                reasons: [
+                    .init(.behaviorChange, "ColaDeck의 Discord 기능으로 바꿉니다. Discord PTB만 지원하며 꺼져 있으면 첫 누름에는 앱만 엽니다.",
+                          legacy: .difference),
+                    .init(.connection, "계정과 설정은 가져오지 않습니다. ColaDeck에서 따로 연결하세요.", legacy: .missing),
+                ],
                 label: label, symbol: symbol)
     }
 
     private static func replay(savesOnly: Bool, _ effect: String, difference: String) -> Self {
         .review(.obs(.buffer), suppressesLong: savesOnly, caption: "OBS 리플레이", effect,
-                difference: "\(difference) OBS가 꺼져 있으면 첫 누름은 OBS를 실행합니다.",
-                missing: "OBS 연결 정보는 가져오지 않습니다. ColaDeck에서 따로 연결하세요.",
+                reasons: [
+                    .init(.behaviorChange, "\(difference) OBS가 꺼져 있으면 첫 누름은 OBS를 실행합니다.",
+                          legacy: .difference),
+                    .init(.connection, "OBS 연결 정보는 가져오지 않습니다. ColaDeck에서 따로 연결하세요.", legacy: .missing),
+                ],
                 label: savesOnly ? "리플레이 저장" : "리플레이 버퍼", symbol: "arrow.triangle.2.circlepath")
     }
 
@@ -374,7 +405,7 @@ extension ElgatoImport.Mapping {
 
     // MARK: - Settings
 
-    private static func isBoolean(_ value: Any?) -> Bool {
+    static func isBoolean(_ value: Any?) -> Bool {
         (value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false
     }
 

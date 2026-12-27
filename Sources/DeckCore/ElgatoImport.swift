@@ -13,6 +13,35 @@ public struct ElgatoImport: Sendable {
         case unsupported
     }
 
+    /// A preview detail, independent of whether the key requires approval.
+    public struct Reason: Sendable {
+        public enum Kind: CaseIterable, Hashable, Sendable {
+            case unsupported
+            case behaviorChange
+            /// Part of the original action is lost even if the key is approved.
+            case actionLoss
+            case targetCheck
+            case appearance
+            /// A service must be connected separately.
+            case connection
+        }
+
+        public let kind: Kind
+        public let message: String
+        /// Zero-based when this reason describes a single step.
+        public let stepIndex: Int?
+
+        enum LegacyField: Sendable { case difference, missing }
+        let legacyField: LegacyField?
+
+        init(_ kind: Kind, _ message: String, legacy: LegacyField? = nil, stepIndex: Int? = nil) {
+            self.kind = kind
+            self.message = message
+            legacyField = legacy
+            self.stepIndex = stepIndex
+        }
+    }
+
     /// One key of the profile.
     public struct Row: Identifiable, Sendable {
         public let id: Int
@@ -22,14 +51,21 @@ public struct ElgatoImport: Sendable {
         public let before: String
         /// What the key does here, once approved if it needs approval.
         public let after: String
-        /// How `after` behaves differently. Empty if it does not.
-        public let difference: String
-        /// What is left behind, and why. Empty if nothing is.
-        public let missing: String
+        public let reasons: [Reason]
+        /// Original text fields for existing clients. Use reasons for classification.
+        public var difference: String { legacyText(.difference) }
+        public var missing: String { legacyText(.missing) }
+
+        private func legacyText(_ field: Reason.LegacyField) -> String {
+            reasons.filter { $0.legacyField == field }.map(\.message).joined(separator: " ")
+        }
+
         public let status: Status
         public let canApprove: Bool
         /// Compared in memory even when the visible path and bundle ID did not change.
         public let appTarget: AppTarget?
+        public let draft: ImportDraft?
+        public let icon: AppIcon?
     }
 
     /// Never carries anything from the profile.
@@ -76,11 +112,11 @@ public struct ElgatoImport: Sendable {
     private let pages: [Panel]
     private let folders: [Panel]
 
-    public init(manifests: [String: Data]) throws {
-        try self.init(manifests: manifests, environment: .live)
+    public init(manifests: [String: Data], keepingIcons: Bool = true) throws {
+        try self.init(manifests: manifests, environment: .live, keepingIcons: keepingIcons)
     }
 
-    init(manifests: [String: Data], environment: Environment) throws {
+    init(manifests: [String: Data], environment: Environment, keepingIcons: Bool = true) throws {
         self.environment = environment
         let source = try Source(manifests)
         let ordinals = Dictionary(uniqueKeysWithValues: source.folders.enumerated().map { ($1, $0) })
@@ -100,15 +136,25 @@ public struct ElgatoImport: Sendable {
                     .map { Text.clean($0, limit: 64) }.first { !$0.isEmpty } ?? "이름 없음"
                 let caption = Text.clean(title, limit: 16)
                 let row = rows.count
-                let shortened = caption == title ? "" : "제목은 16자로 줄입니다."
-                let image = raw.hasImage ? "원본 아이콘 이미지는 가져오지 않습니다." : ""
+                var reasons = mapping.reasons
+                if caption != title {
+                    reasons.append(Reason(.appearance, "제목은 16자로 줄입니다.", legacy: .difference))
+                }
+                if raw.multipleStates {
+                    reasons.append(Reason(.appearance, "현재 상태만 표시하며 상태 전환은 가져오지 않습니다.", legacy: .difference))
+                }
+                let icon = keepingIcons ? raw.icon : nil
+                if let issue = raw.imageIssue {
+                    reasons.append(Reason(.appearance, issue, legacy: .missing))
+                } else if raw.hasImage && icon == nil {
+                    reasons.append(Reason(.appearance, "저장 용량 제한으로 원본 아이콘 대신 기본 표시를 사용합니다.", legacy: .missing))
+                }
                 rows.append(Row(
                     id: row, location: "\(heading) · \(raw.index + 1)번 키", title: title,
                     before: Mapping.original(raw, environment: environment), after: mapping.after,
-                    difference: [mapping.difference, shortened].filter { !$0.isEmpty }.joined(separator: " "),
-                    missing: [mapping.missing, image].filter { !$0.isEmpty }.joined(separator: " "),
+                    reasons: reasons,
                     status: mapping.status, canApprove: mapping.status == .review,
-                    appTarget: mapping.appLink?.target
+                    appTarget: mapping.appLink?.target, draft: mapping.draft, icon: icon
                 ))
                 keys.append(Key(index: raw.index, row: row, title: caption, mapping: mapping))
             }
@@ -144,19 +190,43 @@ public struct ElgatoImport: Sendable {
     /// Every call creates new pages and folders. Keys that are unsupported or not approved keep
     /// their place, do nothing, and say why in the second caption and in `Entry.importIssue`.
     /// Checks approved app targets on disk, so call off the main thread.
-    public func applying(to board: Board, approved: Set<Int>) throws -> Board {
-        guard approved.isSubset(of: rows.filter(\.canApprove).map(\.id)) else { throw Failure.invalidApproval }
+    public func applying(to board: Board, approved: Set<Int>, edits: [Int: ImportDraft] = [:]) throws -> Board {
+        for (id, edit) in edits {
+            guard rows.indices.contains(id), let source = rows[id].draft,
+                  edit.isValid, edit.matchesShape(of: source) else { throw Failure.invalidApproval }
+        }
+        guard approved.allSatisfy(rows.indices.contains) else { throw Failure.invalidApproval }
+        var lists: [MultiAction] = []
+        var actions: [Int: KeyAction] = [:]
         for panel in pages + folders {
             for key in panel.keys where approved.contains(key.row) {
-                if let app = key.mapping.appLink, !app.isCurrent(in: environment) { throw Failure.invalidApproval }
+                let row = rows[key.row]
+                if let draft = edits[key.row] ?? row.draft {
+                    guard draft.isValid, draft.isComplete, draft.validatesTargets() else { throw Failure.invalidApproval }
+                    switch draft {
+                    case .media(let action?):
+                        actions[key.row] = .local(.media(action))
+                    case .multi:
+                        guard let list = draft.multiAction(name: key.title) else { throw Failure.invalidApproval }
+                        lists.append(list)
+                        actions[key.row] = .multi(list.id)
+                    case .media(nil):
+                        throw Failure.invalidApproval
+                    }
+                } else {
+                    guard row.canApprove else { throw Failure.invalidApproval }
+                    if let app = key.mapping.appLink, !app.isCurrent(in: environment) { throw Failure.invalidApproval }
+                }
             }
         }
         // Chosen up front, so keys can link to folders before the board has them.
         let folderIDs = folders.map { _ in UUID() }
         func filled(_ panel: Panel, id: UUID, name: String?) -> Board.NewPanel {
             (id: id, name: name, keys: panel.keys.map { key in
-                (index: key.index,
-                 entry: Self.entry(for: key, isApproved: approved.contains(key.row), folders: folderIDs))
+                var entry = Self.entry(for: key, isApproved: approved.contains(key.row), folders: folderIDs,
+                                       draft: edits[key.row] ?? rows[key.row].draft, action: actions[key.row])
+                entry.tile.appIcon = rows[key.row].icon
+                return (index: key.index, entry: entry)
             })
         }
         var added = pages.map { filled($0, id: UUID(), name: nil) }
@@ -164,7 +234,7 @@ public struct ElgatoImport: Sendable {
 
         var draft = board
         do {
-            try draft.append(added)
+            try draft.append(added, lists: lists)
         } catch BoardError.panelLimitExceeded {
             throw Failure.noRoom
         } catch BoardError.depthLimitExceeded {
@@ -172,20 +242,32 @@ public struct ElgatoImport: Sendable {
         } catch {
             throw Failure.notApplied
         }
-        guard Self.isKept(board, in: draft) else { throw Failure.notApplied }
+        guard Self.isKept(board, in: draft, adding: lists) else { throw Failure.notApplied }
         return draft
     }
 
     /// Always a hidden regular key, since folder and page keys would show while locked by themselves.
     /// The one exception is a folder's back key, which differs from the board's own only in its caption.
-    private static func entry(for key: Key, isApproved: Bool, folders: [UUID]) -> Entry {
+    private static func entry(for key: Key, isApproved: Bool, folders: [UUID],
+                              draft: ImportDraft?, action: KeyAction?) -> Entry {
         let mapping = key.mapping
+        if let action {
+            var entry = Entry(tile: Tile(title: key.title, symbol: mapping.symbol, colorIndex: 0))
+            entry.action = action
+            return entry
+        }
         guard mapping.status == .ready || (mapping.status == .review && isApproved) else {
-            let issue: ImportIssue = mapping.status == .review ? .unapproved : .unsupported
+            let canApprove = draft?.isComplete ?? (mapping.status == .review)
+            let issue: ImportIssue = canApprove ? .unapproved : .unsupported
             var tile = Tile(title: key.title, symbol: issue == .unapproved ? "hourglass" : "nosign", colorIndex: 0)
-            tile.subtitle = mapping.caption
+            switch draft {
+            case .media: tile.subtitle = canApprove ? "미승인: 미디어 키" : "미지원: 미디어 키"
+            case .multi: tile.subtitle = canApprove ? "미승인: 다중 동작" : "미지원: 다중 동작"
+            case nil: tile.subtitle = mapping.caption
+            }
             var entry = Entry(tile: tile)
             entry.importIssue = issue
+            entry.importDraft = draft
             return entry
         }
         var entry = Entry(tile: Tile(title: key.title, symbol: mapping.symbol, colorIndex: 0))
@@ -200,7 +282,7 @@ public struct ElgatoImport: Sendable {
             if link.quit { entry.longAction = .local(.quit(link.target)) }
         case .back:
             entry.kind = .back
-        case .nothing:
+        case .nothing, .draft:
             break
         }
         return entry
@@ -208,12 +290,12 @@ public struct ElgatoImport: Sendable {
 
     /// Whether everything that was on the old board is still there unchanged. Equal `lockedPages`
     /// also mean that no added page is switched on for the lock screen.
-    private static func isKept(_ old: Board, in new: Board) -> Bool {
+    private static func isKept(_ old: Board, in new: Board, adding lists: [MultiAction]) -> Bool {
         guard new.pages.starts(with: old.pages), Set(old.folderIDs).isSubset(of: new.folderIDs),
               new.normalStart == old.normalStart, new.lockedStart == old.lockedStart,
               new.activeLockedStart == old.activeLockedStart, new.lockedPages == old.lockedPages,
               new.usesCommonTiming == old.usesCommonTiming, new.timing == old.timing,
-              new.multis == old.multis else { return false }
+              new.multis == old.multis + lists else { return false }
         for id in old.pages + old.folderIDs {
             guard new.slots(id) == old.slots(id), new.folderName(id) == old.folderName(id),
                   new.pageName(id) == old.pageName(id),

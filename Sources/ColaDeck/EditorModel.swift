@@ -111,7 +111,7 @@ struct TileDraft: Equatable, Sendable {
     }
 
     /// The key to store. A preset always carries the visibility of its key, and the title if there is one.
-    /// `importIssue` belongs to the saved key and not to the draft, so `EditorModel.apply` adds it.
+    /// `EditorModel.apply` preserves the saved key's unresolved import issue and repair draft together.
     fileprivate var entry: Entry {
         var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
         tile.appIcon = appIcon
@@ -974,7 +974,7 @@ final class EditorModel: ObservableObject {
     var hasUnsavedInput: Bool { !drafts.isEmpty || pendingSave != nil || timingComparison != nil }
 
     /// Saves reviewed Elgato pages at once and opens the first of them, only if the board is still
-    /// `expected` and no input is unsaved. `change` may only add pages and folders.
+    /// `expected` and no input is unsaved. `change` may only add reviewed lists, pages and folders.
     func applyElgatoImport(expected: Board, change: (Board) throws -> Board) -> Bool {
         guard !isProtected else {
             status = protectedStatus
@@ -1041,6 +1041,61 @@ final class EditorModel: ObservableObject {
         }
         guard saved else { return false }
         status = EditorStatus(kind: .success, text: "\(place) 키를 표시 전용으로 해결했습니다.")
+        return true
+    }
+
+    /// AC-056. Completing the review is one board transaction, including a fresh independent list.
+    /// A draft can also be saved without attaching any action or creating a runnable list.
+    func saveImportDraft(_ draft: ImportDraft, for key: UnresolvedImport, approve: Bool) async -> Bool {
+        guard let original = key.entry.importDraft, draft.isValid, draft.matchesShape(of: original) else {
+            return reject("가져온 단계와 일치하지 않습니다. 다시 확인하세요.")
+        }
+        let expected = layout
+        guard canChangePages(), isCurrent(key), !hasUnsavedInput else {
+            return reject("키나 편집 상태가 바뀌었습니다. 저장 후 다시 확인하세요.")
+        }
+        if approve {
+            let checked = await Task.detached(priority: .userInitiated) { draft.validatesTargets() }.value
+            guard checked else { return reject("확인하지 못한 단계나 대상이 있습니다. 다시 지정하세요.") }
+        }
+        guard !Task.isCancelled, canChangePages(), expected == layout, !hasUnsavedInput else { return false }
+        let slot = key.slot
+        var entry = key.entry
+        var list: MultiAction?
+        if approve {
+            let name: String
+            switch draft {
+            case .media(let action?):
+                name = "미디어 키"
+                entry.action = .local(.media(action))
+            case .media(nil):
+                return false
+            case .multi:
+                name = "다중 동작"
+                guard let action = draft.multiAction(name: entry.tile.title) else { return false }
+                list = action
+                entry.action = .multi(action.id)
+            }
+            if entry.tile.subtitle == "미승인: \(name)" || entry.tile.subtitle == "미지원: \(name)" { entry.tile.subtitle = nil }
+            if ["hourglass", "nosign"].contains(entry.tile.symbol) {
+                entry.tile.symbol = list == nil ? "music.note" : "list.number"
+            }
+            entry.importIssue = nil
+            entry.importDraft = nil
+        } else {
+            entry.importDraft = draft
+            entry.importIssue = draft.isComplete ? .unapproved : .unsupported
+            let name = switch draft { case .media: "미디어 키"; case .multi: "다중 동작" }
+            if entry.tile.subtitle == "미승인: \(name)" || entry.tile.subtitle == "미지원: \(name)" {
+                entry.tile.subtitle = draft.isComplete ? "미승인: \(name)" : "미지원: \(name)"
+            }
+        }
+        let title = approve ? "가져온 키 승인" : "가져온 키 초안 저장"
+        guard commit(title, { next in
+            if let list { try next.saveMulti(list) }
+            try next.set(entry, at: slot.index, on: slot.page)
+        }) else { return false }
+        status = EditorStatus(kind: .success, text: approve ? "동작을 승인하고 저장했습니다." : "실행하지 않는 초안으로 저장했습니다.")
         return true
     }
 
@@ -1155,8 +1210,9 @@ final class EditorModel: ObservableObject {
         }
         let slot = key(selection)
         // Step IDs only have to be unique within a list, and shortcuts refer to them.
-        let copy = MultiAction(name: Self.copyName(for: source.name, avoiding: layout.multis.map(\.name)),
+        var copy = MultiAction(name: Self.copyName(for: source.name, avoiding: layout.multis.map(\.name)),
                                steps: source.steps)
+        copy.requiresTargetPreflight = source.requiresTargetPreflight
         if longPress { entry.longAction = .multi(copy.id) } else { entry.action = .multi(copy.id) }
         let saved = commit("다중 동작 복사", input: .replaces(slot)) { next in
             try next.saveMulti(copy)
@@ -1558,6 +1614,7 @@ final class EditorModel: ObservableObject {
         // Read from the saved key, so older input never brings back an issue that was resolved.
         if entry.kind == .regular, entry.action == nil, entry.longAction == nil {
             entry.importIssue = old?.importIssue
+            entry.importDraft = old?.importDraft
         }
         if switchingTiming { board.usesCommonTiming = true }
         try board.set(entry, at: slot.index, on: slot.page)
