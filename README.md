@@ -1,3 +1,5 @@
+<a href="https://dev.cola16.app/#coladeck"><img src="icon.png" width="96" height="96" alt="ColaDeck"></a>
+
 # ColaDeck
 
 macOS 메뉴 막대에서 Stream Deck MK.2 한 대의 키 배치를 편집하고 USB로 표시합니다. 지원 대상은 15키 USB 모델(VID 0x0FD9, PID 0x0080)입니다. 현재 버전은 개발 채널의 0.12.0(빌드 17)이며 실제 장치에서의 통합 시험은 진행 중입니다.
