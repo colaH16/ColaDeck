@@ -27,6 +27,8 @@ struct EditorHistory {
         var slot: EditorSlot?
         /// Where that key was dropped. The input of both keys traded places as well.
         var destination: EditorSlot?
+        /// A different visible key at the same position can expose different content.
+        var pastedSlots: [EditorSlot] = []
         /// Other effects on unsaved input, by the slots from before the change.
         var drafts: [EditorSlot: DraftChange] = [:]
     }

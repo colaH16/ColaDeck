@@ -85,6 +85,8 @@ struct MultiListEdit: Equatable {
     /// The stored list this started from, or nil for a new one. Saving compares it again.
     let original: MultiAction?
     private(set) var list: MultiAction
+    /// Removing from the source is deferred until both lists are saved at once.
+    var moving: StepMove?
 
     init(new name: String) {
         original = nil
@@ -575,6 +577,9 @@ private struct MultiListEditor: View {
     @State private var request: StepRequest?
     @State private var selection: UUID?
     @State private var failure: String?
+    @State private var clipNotice: String?
+    @State private var choosingKey: EditorClip?
+    @State private var testing = false
     @State private var confirmingClose = false
 
     init(model: EditorModel, home: HomeAssistant, edit: MultiListEdit, onSaved: @escaping (UUID) -> Void) {
@@ -586,6 +591,7 @@ private struct MultiListEditor: View {
 
     var body: some View {
         let problem = edit.problem(in: model.layout)
+        let moveProblem = edit.moveProblem(in: model.layout, clipboard: model.clipboard)
         VStack(alignment: .leading, spacing: 12) {
             Text(edit.original == nil ? "새 다중 동작" : "다중 동작 편집").font(.title2.bold())
             TextField("이름", text: $edit.name)
@@ -595,18 +601,33 @@ private struct MultiListEditor: View {
             steps.frame(maxWidth: .infinity, maxHeight: .infinity)
             MultiNote(text: "위에서부터 차례로 실행합니다. 대상이 막혔거나 결과를 알 수 없으면 실패 설정과 관계없이 멈춥니다.")
             if edit.list.sensitive { MultiSensitiveNote() }
+            if let move = edit.moving { moveNotice(move) }
             impact
             if let tester {
                 Divider()
-                MultiTestBar(tester: tester, list: edit.result, canRun: problem == nil && !model.readOnly)
+                MultiTestBar(tester: tester, list: edit.result,
+                             canRun: problem == nil && moveProblem == nil && !model.readOnly)
+                    .onReceive(tester.$report) { testing = $0?.isRunning == true }
                 Divider()
             }
-            footer(problem)
+            footer(problem, moveProblem: moveProblem)
         }
         .padding(20)
         .frame(width: 600, height: tester == nil ? 600 : 660)
+        .background { ClipKeys(enabled: acceptsClip && choosingKey == nil) { handleClip($0) } }
+        .confirmationDialog("붙여 넣을 키 동작을 선택하세요", isPresented: Binding(
+            get: { choosingKey != nil }, set: { if !$0 { choosingKey = nil } }
+        ), titleVisibility: .visible, presenting: choosingKey) { clip in
+            ForEach(model.pasteOptions(for: clip)) { option in
+                Button(option.title) { pasteKey(clip, option: option) }
+            }
+            Button("취소", role: .cancel) {}
+        } message: { _ in
+            Text("원본 키는 그대로 두고 한 동작만 복사합니다.")
+        }
         .onChange(of: edit) {
             failure = nil
+            clipNotice = nil
             tester?.listChanged(to: edit.result)
         }
         .onDisappear { tester?.leave(edit.list.id) }
@@ -620,11 +641,107 @@ private struct MultiListEditor: View {
         HStack {
             Text("단계 \(edit.steps.count)/\(MultiListEdit.stepCounts.upperBound)").font(.headline)
             Spacer()
+            Menu("복사·이동") {
+                clipButtons(selection)
+                Divider()
+                Button("붙여넣기  ⌘V / Ctrl+V") { handleClip(.paste) }
+                    .disabled(model.clipboard == nil)
+                if case .step(_, _, false)? = model.clipboard {
+                    Button("이동하여 붙여넣기  ⌥⌘V") { handleClip(.move) }
+                }
+            }
+            .fixedSize()
+            .disabled(!acceptsClip)
             shiftButton("arrow.up", "위로 이동", "⌥⌘↑", by: -1).keyboardShortcut(.upArrow, modifiers: [.command, .option])
             shiftButton("arrow.down", "아래로 이동", "⌥⌘↓", by: 1).keyboardShortcut(.downArrow, modifiers: [.command, .option])
             Button { request = StepRequest() } label: { Label("단계 추가…", systemImage: "plus") }
                 .disabled(!edit.canAdd)
                 .help(edit.canAdd ? "단계를 추가합니다." : MultiListProblem.tooManySteps.text)
+        }
+    }
+
+    // MARK: Clipboard
+
+    /// Keep per-row rendering free of console lookups. Check the session again
+    /// at the point of use, including after the key choice dialog.
+    private var acceptsClip: Bool {
+        !testing && tester?.isRunning != true && !model.readOnly && request == nil && !confirmingClose
+    }
+
+    private var canUseClipboard: Bool { acceptsClip && model.canUseClipboard }
+
+    @ViewBuilder private func clipButtons(_ id: UUID?) -> some View {
+        Button("단계 복사  ⌘C / Ctrl+C") { handleClip(.copy, row: id) }.disabled(id == nil || !acceptsClip)
+        Button("단계 잘라내기  ⌘X / Ctrl+X") { handleClip(.cut, row: id) }.disabled(id == nil || !acceptsClip)
+    }
+
+    private func clipFailure(_ message: String) {
+        failure = message
+        clipNotice = nil
+        Spoken.say(message)
+    }
+
+    private func handleClip(_ command: ClipCommand, row: UUID? = nil) {
+        guard acceptsClip, choosingKey == nil else { return }
+        guard model.canUseClipboard else { return clipFailure("Mac 잠금을 해제한 뒤 다시 시도하세요.") }
+        switch command {
+        case .copy, .cut:
+            guard let id = row ?? selection else { return clipFailure(MultiPasteProblem.missingStep.text) }
+            let cut = command == .cut
+            do {
+                model.clipboard = try edit.stepClip(id, cut: cut, in: model.layout)
+                selection = id
+                failure = nil
+                let message = cut ? "다른 목록에 붙여 넣고 저장하면 원본에서 이동합니다." : "단계를 복사했습니다. 다른 목록에 붙여 넣으세요."
+                clipNotice = message
+                Spoken.say(message)
+            } catch { clipFailure(error.text) }
+        case .paste, .move:
+            guard let clip = model.clipboard else { return clipFailure("복사한 키나 단계가 없습니다.") }
+            switch clip {
+            case .key:
+                guard !model.pasteOptions(for: clip).isEmpty else {
+                    return clipFailure("붙여 넣을 수 있는 키 동작이 없습니다. 원본과 동작 종류를 확인하세요.")
+                }
+                choosingKey = clip
+            case .step(let source, let id, let cut):
+                let move = command == .move || cut
+                do {
+                    var next = edit
+                    let inserted = try next.pasteStep(source, id: id, move: move, in: model.layout)
+                    edit = next
+                    selection = inserted
+                    announce(inserted, in: next)
+                } catch { clipFailure(error.text) }
+            }
+        }
+    }
+
+    private func pasteKey(_ clip: EditorClip, option: StepOption) {
+        guard canUseClipboard, model.clipboard == clip,
+              model.pasteOptions(for: clip).contains(where: { $0.id == option.id && $0.command == option.command }) else {
+            return clipFailure("키가 바뀌어 붙여 넣지 않았습니다. 다시 복사하세요.")
+        }
+        let step = MultiStep(command: option.command)
+        do {
+            var next = edit
+            try next.pasteSteps([step], in: model.layout)
+            edit = next
+            selection = step.id
+            announce(step.id, in: next)
+        } catch { clipFailure(error.text) }
+    }
+
+    private func moveNotice(_ move: StepMove) -> some View {
+        let count = model.multiUsage(move.original.id).count
+        let extra = move.inserted.count > 1 ? " 앱 열기는 양쪽에 남습니다." : ""
+        return HStack {
+            MultiNote(text: "저장하면 ‘\(move.original.name)’(연결 \(count)곳)에서 한 단계를 옮깁니다.\(extra)", color: .orange)
+            Spacer()
+            Button("원본 유지") { if canUseClipboard { edit.moving = nil } }
+                .controlSize(.small)
+                .disabled(!acceptsClip)
+                .help("이동을 취소하고 이 목록에 남아 있는 단계는 복사본으로 유지합니다.")
         }
     }
 
@@ -680,6 +797,8 @@ private struct MultiListEditor: View {
         if edit.steps.isEmpty {
             ContentUnavailableView("단계 없음", systemImage: "list.number",
                                    description: Text("앱 열기, 단축키, 기다리기 등을 순서대로 추가하세요."))
+                .focusable()
+                .accessibilityHint("복사한 키나 단계를 붙여 넣으려면 Command와 V를 누르세요.")
         } else {
             List(selection: $selection) {
                 ForEach(Array(edit.steps.enumerated()), id: \.element.id) { index, step in
@@ -702,6 +821,8 @@ private struct MultiListEditor: View {
                      onDuplicate: { duplicate(step.id) },
                      onDelete: { remove(step.id) })
             .contextMenu {
+                clipButtons(step.id)
+                Divider()
                 Button("위로 이동") { shift(step.id, by: -1) }.disabled(!edit.canShift(step.id, by: -1))
                 Button("아래로 이동") { shift(step.id, by: 1) }.disabled(!edit.canShift(step.id, by: 1))
             }
@@ -732,12 +853,16 @@ private struct MultiListEditor: View {
         }
     }
 
-    private func footer(_ problem: MultiListProblem?) -> some View {
+    private func footer(_ problem: MultiListProblem?, moveProblem: MultiPasteProblem?) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             if let failure {
                 MultiNote(text: failure, color: .red)
+            } else if let moveProblem {
+                MultiNote(text: moveProblem.text, color: .orange)
             } else if let problem {
                 MultiNote(text: problem.text, color: problem.isNeutral ? .secondary : .orange)
+            } else if let clipNotice {
+                MultiNote(text: clipNotice)
             }
             Spacer(minLength: 8)
             Button("취소", role: .cancel) {
@@ -750,15 +875,22 @@ private struct MultiListEditor: View {
             }
             Button("저장", action: save)
                 .buttonStyle(.borderedProminent)
-                .disabled(problem != nil || !edit.isChanged || model.readOnly)
+                .disabled(problem != nil || moveProblem != nil || !edit.isChanged || model.readOnly
+                          || (edit.moving != nil && !acceptsClip))
                 .help(model.readOnly ? "지금은 편집할 수 없습니다."
-                      : problem?.text ?? (edit.isChanged ? "다중 동작을 저장합니다." : "바뀐 내용이 없습니다."))
+                      : moveProblem?.text ?? problem?.text ?? (edit.isChanged ? "다중 동작을 저장합니다." : "바뀐 내용이 없습니다."))
         }
     }
 
     private func save() {
+        if edit.moving != nil, !canUseClipboard {
+            return clipFailure("이동을 저장할 수 없습니다. 잠금과 편집 상태를 확인하세요.")
+        }
+        if let problem = edit.moveProblem(in: model.layout, clipboard: model.clipboard) {
+            return clipFailure(problem.text)
+        }
         let list = edit.result
-        guard model.saveMulti(list, replacing: edit.original) else {
+        guard model.saveMulti(list, replacing: edit.original, moving: edit.moving) else {
             failure = model.status.text
             return Spoken.status(of: model)
         }

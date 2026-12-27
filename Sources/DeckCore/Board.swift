@@ -613,6 +613,21 @@ public struct Board: Codable, Equatable, Sendable {
         self = try draft.validated()
     }
 
+    /// Copies a stored key or exchanges it with the destination, possibly on another panel.
+    /// Validate the final graph once. An intermediate removal could revoke folder or page permissions.
+    public mutating func transferKey(from source: Int, on origin: UUID, to destination: Int, on target: UUID,
+                                     moving: Bool) throws {
+        let from = try position(of: origin, containing: [source])
+        let to = try position(of: target, containing: [destination])
+        guard let original = panels[from].slots[source] else { throw DeckError.emptySource(source) }
+        let replaced = panels[to].slots[destination]
+        guard original.kind != .back, replaced?.kind != .back else { throw BoardError.protectedBackKey }
+        var draft = self
+        draft.panels[to].slots[destination] = original
+        if moving { draft.panels[from].slots[source] = replaced }
+        self = try draft.validated()
+    }
+
     // MARK: - Folder edits
 
     /// Creates a folder that no key opens yet. With `climate`, it can hold that climate's presets.
@@ -754,8 +769,15 @@ public struct Board: Codable, Equatable, Sendable {
     // MARK: - Multi-action edits
 
     /// Adds a multi-action, or replaces the one with the same ID for every key that runs it.
-    public mutating func saveMulti(_ list: MultiAction) throws {
+    public mutating func saveMulti(_ list: MultiAction, alsoUpdating source: MultiAction? = nil) throws {
         var draft = self
+        // A step transfer is one graph change. Never normalize permissions on a partial move.
+        if let source {
+            guard source.id != list.id, let index = multis.firstIndex(where: { $0.id == source.id }) else {
+                throw BoardError.invalidStructure
+            }
+            draft.multis[index] = source
+        }
         if let index = multis.firstIndex(where: { $0.id == list.id }) {
             draft.multis[index] = list
         } else {

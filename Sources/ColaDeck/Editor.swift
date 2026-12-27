@@ -412,6 +412,18 @@ private struct DeckPreview: View {
                 .minimumScaleFactor(0.8)
         }
         .padding(22)
+        .background(ClipKeys(enabled: isGridFocused && !model.readOnly && activeMove == nil) {
+            transfer($0, at: model.selection)
+        })
+        .alert("키를 붙여넣을까요?", isPresented: Binding(
+            get: { model.pasteQuestion != nil }, set: { _ in }
+        ), presenting: model.pasteQuestion) { _ in
+            Button("취소", role: .cancel) { model.cancelPaste() }
+            Button("붙여넣기") {
+                if model.confirmPaste() { voiceFocus = model.selection }
+                GridVoice.say(model.status.text)
+            }
+        } message: { Text($0) }
         .onChange(of: isGridFocused) { if !isGridFocused { move = nil } }
         .onChange(of: link.returns) {
             isGridFocused = true
@@ -429,6 +441,10 @@ private struct DeckPreview: View {
         }
         if model.preview {
             return "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요. 길게 누르기는 오른쪽 클릭으로 엽니다."
+        }
+        if case .key(_, _, let cut) = model.clipboard, !model.readOnly {
+            return cut ? "붙여넣을 칸을 선택하고 ⌘V 또는 Ctrl+V로 이동하세요. 키가 있으면 서로 교환합니다."
+                : "⌘V 또는 Ctrl+V로 복사 · ⌥⌘V로 이동 · 다른 페이지나 폴더에도 붙여넣을 수 있습니다."
         }
         let fixed = model.slots.contains { $0?.kind == .back } ? " 뒤로 키는 움직이지 않습니다." : ""
         return "키를 끌거나 ⌥방향키로 위치를 고른 뒤 Return으로 이동·교환하세요.\(fixed)\n"
@@ -463,6 +479,32 @@ private struct DeckPreview: View {
             announcePlace()
         }
         return .handled
+    }
+
+    private func transfer(_ command: ClipCommand, at index: Int) {
+        move = nil
+        switch command {
+        case .copy, .cut: model.copyKey(at: index, cut: command == .cut)
+        case .paste, .move:
+            if model.pasteKey(at: index, move: command == .move) { voiceFocus = model.selection }
+        }
+        if model.pasteQuestion == nil { GridVoice.say(model.status.text) }
+    }
+
+    @ViewBuilder private func clipActions(at index: Int) -> some View {
+        if model.canMoveKey(at: index) {
+            Button("키 복사  ⌘C / Ctrl+C") { transfer(.copy, at: index) }
+            Button("키 잘라내기  ⌘X / Ctrl+X") { transfer(.cut, at: index) }
+        }
+        if model.acceptsKey(at: index), case .key(_, _, let cut) = model.clipboard {
+            let exchange = model.slots[index] != nil
+            Button((cut ? (exchange ? "키 교환" : "키 이동") : "키 붙여넣기") + "  ⌘V / Ctrl+V") {
+                transfer(.paste, at: index)
+            }
+            if !cut {
+                Button((exchange ? "키 교환" : "이동하여 붙여넣기") + "  ⌥⌘V") { transfer(.move, at: index) }
+            }
+        }
     }
 
     private func select(_ direction: MoveCommandDirection) {
@@ -580,11 +622,13 @@ private struct DeckPreview: View {
                 link.request = request
             }
             SlotLinks(model: model, index: index)
+            clipActions(at: index)
             KeyMoveActions(model: model, source: index) { voiceFocus = model.selection }
         }
         .accessibilityFocused($voiceFocus, equals: index)
         .contextMenu {
             SlotLinks(model: model, index: index)
+            clipActions(at: index)
             if model.canMoveKey(at: index) {
                 Menu("키 옮기기") { KeyMoveItems(model: model, source: index) }
             }

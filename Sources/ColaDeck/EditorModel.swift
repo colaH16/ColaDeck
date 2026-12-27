@@ -274,7 +274,11 @@ final class EditorModel: ObservableObject {
     /// Retire outstanding Finder and panel selections across a session break, even if the
     /// same key is still selected on return. Keep the draft and undo history intact.
     @Published private var pickGeneration = 0
-    func invalidateTargetPicks() { pickGeneration &+= 1 }
+    func invalidateTargetPicks() {
+        pickGeneration &+= 1
+        clipboard = nil
+        dismissPaste()
+    }
     var pickScope: TargetPickScope { TargetPickScope(key: modeScope, generation: pickGeneration) }
 
     /// Set when saving needs consent to common timing. Nothing is saved until it is confirmed.
@@ -288,6 +292,11 @@ final class EditorModel: ObservableObject {
     /// Unsaved input is kept per slot, so changing the selection never discards it.
     /// A shared folder has the same drafts, whichever key opened it.
     @Published private var drafts: [SlotKey: TileDraft] = [:]
+
+    @Published var clipboard: EditorClip?
+    @Published private(set) var pasteQuestion: String?
+    private var pendingPaste: KeyPaste?
+    private let clipboardSession: () -> ConsoleSession
 
     /// Only set while blocked. Kept in memory and apart from the empty board; only its count is shown.
     @Published private var preservedInput: PreservedInput?
@@ -338,11 +347,13 @@ final class EditorModel: ObservableObject {
     /// Without `confirmPageExposure`, no save may open more pages to the lock screen.
     /// Tests may replace `load` to simulate migration failures.
     init(store: BoardStore, confirmPageExposure: @escaping ([String]) -> Bool = { _ in false },
+         clipboardSession: @escaping () -> ConsoleSession = ConsoleSession.current,
          load: (() throws -> Board)? = nil) {
         let load = load ?? { try store.load() }
         self.store = store
         self.load = load
         self.confirmPageExposure = confirmPageExposure
+        self.clipboardSession = clipboardSession
         switch Self.read(load) {
         case .loaded(let saved):
             page = saved.normalStart
@@ -1082,7 +1093,7 @@ final class EditorModel: ObservableObject {
     /// Adds a multi-action, or replaces `original` for every key that runs it. Keys hold only its ID,
     /// so none of them changes. Fails if the stored one is not `original` anymore.
     @discardableResult
-    func saveMulti(_ list: MultiAction, replacing original: MultiAction?) -> Bool {
+    func saveMulti(_ list: MultiAction, replacing original: MultiAction?, moving: StepMove? = nil) -> Bool {
         guard !readOnly else {
             if isProtected { status = protectedStatus }
             return false
@@ -1090,13 +1101,32 @@ final class EditorModel: ObservableObject {
         guard layout.multi(list.id) == original else {
             return reject("그사이 다중 동작이 바뀌어 저장하지 않았습니다. 닫고 다시 여세요.")
         }
+        var remaining: MultiAction?
+        if let moving {
+            guard canUseClipboard,
+                  let source = moving.remaining(afterSaving: list, replacing: original, clip: clipboard, in: layout) else {
+                return reject("이동할 단계나 목록이 바뀌었습니다. 원본을 유지하고 다시 시도하세요.")
+            }
+            remaining = source
+        }
         guard list != original else {
             status = EditorStatus(kind: .info, text: "다중 동작에 바뀐 내용이 없습니다.")
             return true
         }
         let failure = "다중 동작의 이름과 단계를 확인하세요. 이동할 폴더 안의 키가 이 다중 동작을 쓰면 저장할 수 없습니다."
-        let title = original == nil ? "다중 동작 만들기" : "다중 동작 저장"
-        guard commit(title, failure: failure, { try $0.saveMulti(list) }) else { return false }
+        let title = moving != nil ? "다중 동작 단계 이동" : (original == nil ? "다중 동작 만들기" : "다중 동작 저장")
+        let clip = clipboard
+        guard commit(title, failure: failure, stillAllowed: {
+            moving == nil || (canUseClipboard && clipboard == clip)
+        }, { board in
+            try board.saveMulti(list, alsoUpdating: remaining)
+            // A saved list can also be used by a key whose link still exists only in a draft.
+            if !drafts.isEmpty, case .folder(let folder)? = list.steps.last?.command,
+               FolderLinks.panels(leadingTo: folder, in: board, drafts: draftEntries, requireEdge: true).contains(folder) {
+                throw BoardError.invalidStructure
+            }
+        }) else { return false }
+        if moving != nil { clipboard = nil }
         let count = layout.multiReferences(to: list.id).count
         let verb = original == nil ? "만들었습니다" : "저장했습니다"
         let scope = count == 0 ? "" : " 연결된 \(count)곳에 모두 적용됩니다."
@@ -1851,7 +1881,7 @@ final class EditorModel: ObservableObject {
 
     /// Where a saved step or the input that returns with it would allow more while locked.
     private func widenedPanels(_ change: EditorHistory.BoardChange, to board: Board, isUndo: Bool) -> Set<UUID> {
-        var panels = LockGrants(board).panels(exceeding: LockGrants(layout))
+        var panels = exposure(in: board, checking: change.pastedSlots)
         for (slot, draft) in change.drafts {
             let (current, restored) = isUndo ? (draft.after, draft.before) : (draft.before, draft.after)
             if let restored, widensLock(restored, replacing: current, stored: storedEntry(slot, in: board)) {
@@ -1928,7 +1958,8 @@ final class EditorModel: ObservableObject {
     /// The change can be undone as one step, unless it has no title.
     /// With `isReviewed`, the user already confirmed which pages it opens to the lock screen.
     private func commit(_ title: String?, failure: String? = nil, input effect: InputEffect = .none,
-                        isReviewed: Bool = false, isRestore: Bool = false, _ change: (inout Board) throws -> Void) -> Bool {
+                        isReviewed: Bool = false, isRestore: Bool = false, pastedSlots: [SlotKey] = [],
+                        stillAllowed: () -> Bool = { true }, _ change: (inout Board) throws -> Void) -> Bool {
         guard !readOnly else {
             if isProtected { status = protectedStatus }
             return false
@@ -1945,11 +1976,14 @@ final class EditorModel: ObservableObject {
             status = EditorStatus(kind: .failure, text: failure ?? Self.message(for: error))
             return false
         }
-        guard isReviewed || allowsExposure(of: next), persist(next) else { return false }
+        guard isReviewed || allowsExposure(of: next) else { return false }
+        guard stillAllowed() else { return reject(Self.lockedSessionText) }
+        guard persist(next) else { return false }
 
         let previous = layout, input = drafts, shown = key(selection)
         publish(next)
         var step = EditorHistory.BoardChange(before: previous, after: next, isRestore: isRestore)
+        step.pastedSlots = pastedSlots
         step.drafts = draftChanges(since: input)
         // Undo and redo show a single page again once it is back.
         let changedPages = Set(previous.pages).symmetricDifference(next.pages)
@@ -2223,5 +2257,168 @@ extension EditorModel {
         guard canAcceptBackup, diagnostic != nil else { throw BackupProblem.changed }
         let restored = try store.applyRepair(plan, check: check)
         replaceLayout(restored, message: "복구한 배치를 확인했습니다.")
+    }
+}
+
+// MARK: - Key clipboard
+
+extension EditorModel {
+    /// The exact transaction being reviewed. Navigation and edits retire the destination, not the copy.
+    private struct KeyPaste {
+        let from: SlotKey
+        let to: SlotKey
+        let moving: Bool
+        let clip: EditorClip
+        let before: Board
+        let after: Board
+        let drafts: [SlotKey: TileDraft]
+        let selection: Int
+        let nonce: String
+
+        var reviewSlots: [SlotKey] {
+            if !moving { return [to] }
+            return from.page == to.page ? [] : [from, to]
+        }
+    }
+
+    var canUseClipboard: Bool { !readOnly && clipboardSession() == .unlocked }
+
+    /// Key-to-step conversion uses the same saved source as key-to-key transfer.
+    func validClipKey(_ slot: EditorSlot, entry: Entry) -> Bool {
+        canUseClipboard && isSlot(slot.index) && entry.kind != .back && layout.contains(slot.page)
+            && storedEntry(slot, in: layout) == entry && drafts[slot] == nil && incompleteSlot != slot
+    }
+
+    private static let pasteDraftWarning = "저장하지 않은 입력이 있습니다. 먼저 해당 키를 저장하거나 되돌리세요."
+    private static let pasteChanged = "복사한 키나 붙여넣을 위치가 바뀌었습니다. 다시 확인하세요."
+
+    private func canStartTransfer() -> Bool {
+        guard canChangePages() else { return false }
+        guard canUseClipboard else { return reject(Self.lockedSessionText) }
+        guard canTravel, pendingHistory == nil, pendingPaste == nil else {
+            return reject("먼저 열려 있는 확인에 답하세요.")
+        }
+        return true
+    }
+
+    @discardableResult
+    func copyKey(at index: Int, cut: Bool) -> Bool {
+        guard canStartTransfer(), isSlot(index) else { return false }
+        let source = key(index)
+        guard drafts[source] == nil, incompleteSlot != source else { return reject(Self.pasteDraftWarning) }
+        guard let entry = slots[index] else { return reject("빈 칸은 복사하거나 잘라낼 수 없습니다.") }
+        guard entry.kind != .back else { return reject("뒤로 키는 복사하거나 잘라낼 수 없습니다.") }
+        clipboard = .key(source, entry, cut: cut)
+        status = EditorStatus(kind: .info, text: cut
+            ? "\(location(source)) 키를 잘라냈습니다. 붙여넣을 때 이동합니다."
+            : "\(location(source)) 키를 복사했습니다.")
+        return true
+    }
+
+    /// A draft can link back to a pasted folder directly or through a multi-action. Check both
+    /// sides of a swap against the final graph, so an edge removed by the swap no longer counts.
+    private func createsDraftCycle(at slot: SlotKey, in board: Board) -> Bool {
+        guard !drafts.isEmpty, let entry = storedEntry(slot, in: board) else { return false }
+        let ancestors = FolderLinks.panels(leadingTo: slot.page, in: board, drafts: draftEntries)
+        for longPress in [false, true] {
+            if let id = entry.folderTarget(longPress: longPress), ancestors.contains(id) { return true }
+            if case .multi(let id)? = longPress ? entry.longAction : entry.action,
+               case .folder(let end)? = board.multi(id)?.steps.last?.command, ancestors.contains(end) { return true }
+        }
+        return false
+    }
+
+    @discardableResult
+    func pasteKey(at index: Int, move: Bool) -> Bool {
+        guard canStartTransfer(), isSlot(index) else { return false }
+        guard let clip = clipboard, case .key(let from, let entry, let cut) = clip else {
+            return reject("붙여넣을 키를 먼저 복사하세요.")
+        }
+        let to = key(index), moving = cut || move
+        guard from != to else { return reject("원본과 다른 칸을 선택하세요.") }
+        guard drafts[from] == nil, drafts[to] == nil, incompleteSlot == nil else {
+            return reject(Self.pasteDraftWarning)
+        }
+        guard validClipKey(from, entry: entry) else { return reject(Self.pasteChanged) }
+        let previous = slots[index]
+        guard previous?.kind != .back else { return reject("뒤로 키에는 붙여넣을 수 없습니다.") }
+        var next = layout
+        do {
+            try next.transferKey(from: from.index, on: from.page, to: index, on: to.page, moving: moving)
+        } catch {
+            return reject(Self.message(for: error))
+        }
+        guard layout != next else { return reject("두 칸의 키가 같습니다.") }
+        guard !createsDraftCycle(at: to, in: next), !moving || !createsDraftCycle(at: from, in: next) else {
+            return reject("저장하지 않은 키와 폴더 연결이 순환합니다. 먼저 해당 키를 확인하세요.")
+        }
+        // Removing the last visible key of a folder can also affect drafts of its parent keys.
+        guard drafts.allSatisfy({ slot, draft in
+            Self.settled(draft, at: slot, from: layout, to: next) == draft
+        }) else { return reject(Self.pasteDraftWarning) }
+
+        let plan = KeyPaste(from: from, to: to, moving: moving, clip: clip, before: layout, after: next,
+                            drafts: drafts, selection: selection, nonce: dragNonce)
+        var details: [String] = []
+        if !moving, previous != nil { details.append("\(location(to))의 기존 키를 교체합니다.") }
+        let wider = exposure(in: next, checking: plan.reviewSlots)
+        if !wider.isEmpty {
+            let names = (next.pages + next.folderIDs).filter(wider.contains).map { Self.label(for: $0, in: next) }
+            details.append("잠금 중에 보이거나 쓸 수 있는 항목이 늘어날 수 있습니다.\n" + names.joined(separator: ", "))
+        }
+        guard !details.isEmpty else { return applyPaste(plan) }
+        guard canUseClipboard else { return reject(Self.lockedSessionText) }
+        let operation = moving ? (previous == nil ? "이동" : "교환") : "복사"
+        pendingPaste = plan
+        pasteQuestion = (["\(location(from)) → \(location(to)) 키 \(operation)"] + details).joined(separator: "\n")
+        return false
+    }
+
+    @discardableResult
+    func confirmPaste() -> Bool {
+        guard let plan = pendingPaste else { return false }
+        dismissPaste()
+        return applyPaste(plan)
+    }
+
+    func cancelPaste() {
+        guard pendingPaste != nil else { return }
+        dismissPaste()
+        status = EditorStatus(kind: .info, text: "붙여넣기를 취소했습니다. 기존 키를 유지합니다.")
+    }
+
+    private func dismissPaste() {
+        pendingPaste = nil
+        pasteQuestion = nil
+    }
+
+    private func exposure(in board: Board, checking slots: [SlotKey]) -> Set<UUID> {
+        var panels = LockGrants(board).panels(exceeding: LockGrants(layout))
+        for slot in slots {
+            if let visible = board.slots(slot.page, locked: true)[slot.index],
+               visible != layout.slots(slot.page, locked: true)[slot.index] {
+                panels.insert(slot.page)
+            }
+        }
+        return panels
+    }
+
+    private func applyPaste(_ plan: KeyPaste) -> Bool {
+        let from = plan.from, to = plan.to
+        let swap = plan.moving && storedEntry(to, in: plan.before) != nil
+        let operation = plan.moving ? (swap ? "교환" : "이동") : "복사"
+        let effect: InputEffect = plan.moving ? .exchanges(from, to) : .replaces(to)
+        // No more modal questions between the last live session check and the store's conflict check.
+        guard canUseClipboard else { return reject(Self.lockedSessionText) }
+        guard canTravel, pendingHistory == nil, clipboard == plan.clip, dragNonce == plan.nonce,
+              page == to.page, selection == plan.selection, layout == plan.before,
+              drafts == plan.drafts, incompleteSlot == nil else { return reject(Self.pasteChanged) }
+        guard commit("키 \(operation)", input: effect, isReviewed: true, pastedSlots: plan.reviewSlots,
+                     { $0 = plan.after }) else { return false }
+        if plan.moving { clipboard = nil }
+        reveal(to)
+        slotRevision += 1
+        status = EditorStatus(kind: .success, text: "\(location(from)) → \(location(to)) 키 \(operation) 완료")
+        return true
     }
 }

@@ -158,7 +158,9 @@ enum FolderLinks {
     /// `target` and every page and folder with a route into it. A key on `target` that opened one of
     /// these would form a cycle. Unsaved links count in addition to the saved ones they may replace,
     /// because keys can be saved in any order.
-    static func panels(leadingTo target: UUID, in board: Board, drafts: [FolderUsage.DraftEntry]) -> Set<UUID> {
+    /// Set requireEdge to include the target itself only if a non-empty path returns to it.
+    static func panels(leadingTo target: UUID, in board: Board, drafts: [FolderUsage.DraftEntry],
+                       requireEdge: Bool = false) -> Set<UUID> {
         var origins: [UUID: [UUID]] = [:]
         for panel in board.pages + board.folderIDs {
             for entry in board.slots(panel).compactMap({ $0 }) {
@@ -171,7 +173,7 @@ enum FolderLinks {
                 if let id = destination(of: action, in: board) { origins[id, default: []].append(item.page) }
             }
         }
-        var seen: Set = [target]
+        var seen: Set<UUID> = requireEdge ? [] : [target]
         var queue = [target]
         while let next = queue.popLast() {
             for panel in origins[next] ?? [] where seen.insert(panel).inserted { queue.append(panel) }
