@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import Security
 
-/// The application confirmed for a single key. A path or a bundle identifier alone
+/// The application confirmed for a key or list step. A path or a bundle identifier alone
 /// is insufficient: a different copy can later appear at the same location.
 public struct AppTarget: Codable, Hashable, Sendable {
     public let path: String
@@ -24,7 +24,9 @@ public struct AppTarget: Codable, Hashable, Sendable {
         Self.validPath(path) && Self.validPath(resolvedPath) && ShortcutTarget.validBundleID(bundleID)
             && !identity.isEmpty && identity.utf8.count <= 128
             && identity.utf8.allSatisfy { (33...126).contains($0) }
-            && (!isWebApp || Self.webUUID(bundleID) != nil)
+            // A forged flag must not bypass the UUID check or disguise a web identity as an app.
+            && (isWebApp ? Self.webUUID(bundleID) != nil && identity != Self.webVersion
+                         : !bundleID.hasPrefix(Self.webPrefix) && !identity.hasPrefix(Self.webVersion))
     }
 
     public func matchesDisk() -> Bool {
@@ -97,7 +99,7 @@ public struct AppTarget: Codable, Hashable, Sendable {
     }
 
     /// Keep the path-only behavior of keys created before app identities were stored,
-    /// as well as shortcuts and multi steps. Those never had a web app identity.
+    /// as well as shortcuts and legacy multi steps. Those never had a web app identity.
     public static func ordinaryApplication(at path: String) -> URL? {
         guard !path.utf8.contains(0), let real = canonical(path),
               attributes(real, type: S_IFDIR) != nil, access(real, R_OK) == 0 else { return nil }

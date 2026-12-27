@@ -51,6 +51,7 @@ final class MultiLocal {
         var result: LocalOpening?
         var wasFront = false
         var url: URL?
+        var target: AppTarget?
         var isChecking = false
         /// The answer of the signature check, which is made only for services.
         var isTrusted: Bool?
@@ -61,6 +62,7 @@ final class MultiLocal {
     private let files: any LocalSystem
     private let opener: any MultiSystem
     private let processes: any ShortcutSystem
+    private let quitter: AppQuitDispatch?
     /// The process that must never get a shortcut. Set only for a test, which starts in the editor itself.
     private let forbidden: pid_t?
     private let clock: () -> TimeInterval
@@ -69,6 +71,10 @@ final class MultiLocal {
     private var isCancelled = false
     private var started: Set<UUID> = []
     private var launches: [UUID: Launch] = [:]
+    /// Keep attempts in step order, including a failed lookup of a legacy path. At most ten per list.
+    private var appLaunches: [(path: String, launch: Launch)] = []
+    /// A later explicit open may start a new instance, but references to the old one stay retired.
+    private var confirmedQuits: [(target: AppTarget, process: ShortcutSnapshot)] = []
     /// The latest step of this list that opened the service.
     private var opened: [DeckService: Launch] = [:]
     /// The process that this run controls. Never replaced by another one that merely appears.
@@ -76,18 +82,19 @@ final class MultiLocal {
 
     convenience init(focus: ShortcutFocus, forbidden: pid_t? = nil) {
         self.init(focus: focus, session: ConsoleSession.current, files: MacSystem(), opener: MacSystem(),
-                  processes: MacShortcutSystem(), forbidden: forbidden, clock: { HIDReport.now },
+                  processes: MacShortcutSystem(), quitter: AppQuitDispatch(), forbidden: forbidden, clock: { HIDReport.now },
                   pause: { try? await Task.sleep(for: .milliseconds(50)) })
     }
 
     init(focus: ShortcutFocus, session: @escaping () -> ConsoleSession, files: any LocalSystem,
-         opener: any MultiSystem, processes: any ShortcutSystem, forbidden: pid_t? = nil,
+         opener: any MultiSystem, processes: any ShortcutSystem, quitter: AppQuitDispatch? = nil, forbidden: pid_t? = nil,
          clock: @escaping () -> TimeInterval, pause: @escaping @MainActor () async -> Void) {
         self.focus = focus
         self.session = session
         self.files = files
         self.opener = opener
         self.processes = processes
+        self.quitter = quitter
         self.forbidden = forbidden
         self.clock = clock
         self.pause = pause
@@ -145,10 +152,11 @@ final class MultiLocal {
                 return .failed("미디어 동작을 실행하지 못했습니다.")
             }
             return isEvent ? .requested : .done
-        case .local(.quit, wait: _), .local(.openApp, wait: _):
-            return .blocked("단일 키에서만 실행할 수 있는 앱 동작입니다.")
+        case .local(.quit(let target), wait: let waits):
+            guard !waits, target.isValid else { return Self.unidentified }
+            return await quit(target, isValid: isValid)
         case .local(let action, wait: let waits):
-            return await open(action, for: step.id, waits: waits, isValid: isValid, lateFailure: lateFailure)
+            return await open(action, for: step, waits: waits, isValid: isValid, lateFailure: lateFailure)
         case .shortcut(let chord, openedBy: let source):
             guard let launch = launches[source] else { return .blocked("앞에서 연 앱이 없습니다.") }
             let result = await poll(isValid) { self.front(launch) }
@@ -160,20 +168,25 @@ final class MultiLocal {
         }
     }
 
-    private func open(_ action: LocalAction, for id: UUID, waits: Bool, isValid: @escaping @MainActor () -> Bool,
+    private func open(_ action: LocalAction, for step: MultiStep, waits: Bool, isValid: @escaping @MainActor () -> Bool,
                       lateFailure: @escaping @MainActor (String) -> Void) async -> MultiResult {
         let launch = Launch()
-        launches[id] = launch
+        if step.command.openedAppPath != nil {
+            launches[step.id] = launch
+            if case .openApp(let target) = action { launch.target = target }
+        }
         switch executor(isValid).request(for: action) {
         case .launch(let app)?:
-            let bundleID = opener.bundleID(of: app)
+            let bundleID = launch.target?.bundleID ?? opener.bundleID(of: app)
             guard allows(isValid) else {
                 launch.result = .failed
                 return Self.stopped
             }
             launch.url = app
+            appLaunches.append((app.path, launch))
             if let service = DeckService.allCases.first(where: { $0.id == bundleID }) { opened[service] = launch }
             opener.launch(app, completion: { result in
+                guard launch.result == nil else { return }
                 launch.result = result
                 if result == .failed, !waits, !self.isCancelled { lateFailure("앱을 열지 못했습니다.") }
             })
@@ -187,8 +200,70 @@ final class MultiLocal {
             }
         case .media?, nil:
             launch.result = .failed
-            return allows(isValid) ? Self.notOpened : Self.stopped
+            guard allows(isValid) else { return Self.stopped }
+            if case .app(let path) = action {
+                // Even when app validation fails, a legacy symlink may still resolve. Only use
+                // that information to suppress a dependent quit, never to select a recipient.
+                let original = URL(fileURLWithPath: path, isDirectory: true).path
+                appLaunches.append((original, launch))
+                if let resolved = processes.realPath(original), resolved != original {
+                    appLaunches.append((resolved, launch))
+                }
+                guard allows(isValid) else { return Self.stopped }
+            }
+            // A failed identity probe cannot distinguish replacement from a missing target.
+            return launch.target == nil ? Self.notOpened : Self.changed
         }
+    }
+
+    private func quit(_ target: AppTarget, isValid: @MainActor () -> Bool) async -> MultiResult {
+        guard let quitter else { return Self.stopped }
+        var expected: ShortcutSnapshot?
+        if let launch = appLaunches.last(where: {
+            $0.path == target.path || $0.path == target.resolvedPath
+        })?.launch {
+            let result = await poll(isValid) {
+                guard let answer = launch.result else { return nil }
+                guard case .opened(let app) = answer else { return .skippedDependency }
+                guard let app else { return Self.unidentified }
+                if self.confirmedQuits.contains(where: { $0.process == app }) {
+                    return self.afterQuit(target, reason: AppQuitDispatch.Failure.notRunning.rawValue)
+                }
+                return self.ready(target, process: app, needsFront: false)
+            }
+            guard result == .done, case .opened(let app)? = launch.result else { return result }
+            expected = app
+        } else if confirmedQuits.contains(where: { $0.target.resolvedPath == target.resolvedPath }) {
+            let result = afterQuit(target, reason: AppQuitDispatch.Failure.notRunning.rawValue)
+            return allows(isValid) ? result : Self.stopped
+        }
+        switch quitter.request(target, expecting: expected, isCurrent: { allows(isValid) }) {
+        case .ignored: return Self.stopped
+        case .failed(let reason):
+            guard allows(isValid) else { return Self.stopped }
+            switch reason {
+            case .notRunning:
+                guard files.resolve(target.path, as: .verified(target))?.path == target.resolvedPath else {
+                    return Self.changed
+                }
+                return allows(isValid) ? .failed(reason.rawValue) : Self.stopped
+            case .refused: return .failed(reason.rawValue)
+            case .ambiguous, .changed, .ownApp: return .blocked(reason.rawValue)
+            }
+        case .accepted(let app):
+            let result = await quitter.observe(app, isCurrent: { allows(isValid) })
+            guard allows(isValid) else { return .blocked(AppQuitDispatch.Result.unconfirmed.rawValue) }
+            guard result == .terminated, let process = app.process else { return .unknown(result.rawValue) }
+            confirmedQuits.append((target, process))
+            return .done
+        }
+    }
+
+    /// A confirmed exit cannot turn into a pending launch. A replacement is never a recipient.
+    private func afterQuit(_ target: AppTarget, reason: String) -> MultiResult {
+        guard files.resolve(target.path, as: .verified(target))?.path == target.resolvedPath,
+              processes.apps(bundleID: target.bundleID).isEmpty else { return Self.changed }
+        return .failed(reason)
     }
 
     private func send(_ binding: ShortcutBinding, to recipient: ShortcutSnapshot?,
@@ -216,11 +291,39 @@ final class MultiLocal {
         guard let result = launch.result else { return nil }
         guard case .opened(let app) = result else { return Self.notOpened }
         guard let app else { return Self.unidentified }
+        if let quit = confirmedQuits.first(where: { $0.process == app }) {
+            return afterQuit(quit.target, reason: ShortcutFailure.notRunning.rawValue)
+        }
+        if let target = launch.target {
+            let status = ready(target, process: app, needsFront: true)
+            if status == .done { launch.wasFront = true }
+            if status == nil, launch.wasFront { return Self.changed }
+            return status
+        }
         if processes.frontmost() == app {
             launch.wasFront = true
             return .done
         }
         return launch.wasFront ? Self.changed : nil
+    }
+
+    /// LaunchServices can answer before the app appears in the running list or has a bundle URL.
+    /// Wait for those details, but never accept Safari, another web app, a duplicate or a reused PID.
+    private func ready(_ target: AppTarget, process: ShortcutSnapshot, needsFront: Bool) -> MultiResult? {
+        let apps = processes.apps(bundleID: target.bundleID)
+        guard let first = apps.first else { return nil }
+        guard apps.count == 1 else { return Self.ambiguous }
+        guard first.bundleID == target.bundleID, process.pid > 0, first.snapshot == process else { return Self.changed }
+        guard first.isFinishedLaunching, let path = first.path,
+              !needsFront || processes.frontmost() == process else { return nil }
+        guard path == target.resolvedPath || path == target.path || processes.realPath(path) == target.resolvedPath,
+              files.resolve(target.path, as: .verified(target))?.path == target.resolvedPath else { return Self.changed }
+        // A slow volume may have delayed the probe. Read the process and its readiness again.
+        let current = processes.apps(bundleID: target.bundleID)
+        guard current.count == 1, let only = current.first, only.bundleID == target.bundleID,
+              only.snapshot == process, only.path == path, only.isFinishedLaunching,
+              !needsFront || processes.frontmost() == process else { return Self.changed }
+        return .done
     }
 
     // MARK: Services
@@ -257,6 +360,7 @@ final class MultiLocal {
         guard let result = launch.result else { return nil }
         guard case .opened(let app) = result else { return Self.notOpened }
         guard let app else { return Self.unidentified }
+        if confirmedQuits.contains(where: { $0.process == app }) { return Self.changed }
         guard let isTrusted = launch.isTrusted else { return nil }
         guard isTrusted else { return .blocked("앱 서명을 확인할 수 없습니다.") }
         let running = find(target)
@@ -264,6 +368,10 @@ final class MultiLocal {
         if running.isEmpty { return bound[target] == app ? Self.changed : nil }
         guard running.count == 1 else { return Self.ambiguous }
         guard running == [app] else { return Self.changed }
+        if let identity = launch.target {
+            let status = ready(identity, process: app, needsFront: false)
+            guard status == .done else { return status }
+        }
         bound[target] = app
         return .done
     }
@@ -293,7 +401,10 @@ final class MultiLocal {
         while true {
             guard allows(isValid) else { return Self.stopped }
             guard clock() < deadline else { return Self.late }
-            if let result = check() { return result }
+            if let result = check() {
+                guard allows(isValid) else { return Self.stopped }
+                return clock() < deadline ? result : Self.late
+            }
             await pause()
         }
     }

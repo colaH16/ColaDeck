@@ -29,6 +29,21 @@ struct BackupTargetCheckTests {
         #expect(BackupTargetCheck.warnings(in: board) { _ in true }.isEmpty)
     }
 
+    @Test func restoredWebStepsCheckTheSelectedAppForBothCommands() throws {
+        let target = AppTarget(path: "/Example/Web.app", bundleID: "com.apple.Safari.WebApp." + UUID().uuidString,
+                               identity: "web2:fixture", isWebApp: true)
+        var board = Board(first: [])
+        let commands: [LocalAction] = [.openApp(target), .quit(target)]
+        try board.saveMulti(MultiAction(name: "Web", steps: commands.map {
+            MultiStep(command: .local($0, wait: $0 == .openApp(target)))
+        }))
+        var seen: [LocalAction] = []
+        let warnings = BackupTargetCheck.warnings(in: board) { seen.append($0); return false }
+        #expect(seen == commands)
+        #expect(warnings.count == 2)
+        #expect(warnings.allSatisfy { !$0.contains(target.path) })
+    }
+
     @Test func diskCheckDistinguishesMissingFileFromExistingOne() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
         defer { try? FileManager.default.removeItem(at: file) }

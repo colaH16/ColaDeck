@@ -87,6 +87,7 @@ extension MultiCommand {
 
     private var specificWarning: String? {
         switch self {
+        case .local(.quit, _): LocalKind.quitHelp
         case .local(.shortcut(let binding), _): Self.textWarning(binding.chord)
         case .shortcut(let chord, _): Self.textWarning(chord)
         case .ha(_, _, .run): "장면·스크립트는 다른 기기도 조작할 수 있습니다."
@@ -124,11 +125,11 @@ extension MultiCommand {
         }
     }
 
-    /// Shared by the single-key summary. App termination is only available on a single key.
+    /// Shared by the single-key summary.
     static func title(_ action: LocalAction, wait: Bool) -> String {
         switch action {
-        case .app(let path): "\(wait ? "앱 열고 기다리기" : action.kind.title) · \(MultiStepOrigin.appName(path))"
-        case .openApp(let target), .quit(let target): "\(action.kind.title) · \(MultiStepOrigin.appName(target.path))"
+        case .app, .openApp, .quit:
+            "\(wait && action.kind == .app ? "앱 열고 기다리기" : action.kind.title) · \(MultiStepOrigin.appName(action.path ?? ""))"
         case .file(let path), .folder(let path): "\(action.kind.title) · \((path as NSString).lastPathComponent)"
         case .url(let text): "\(action.kind.title) · \(URL(string: text)?.host() ?? "주소 확인 필요")"
         case .media: "미디어 · \(action.label)"
@@ -153,7 +154,7 @@ enum MultiStepKind: Hashable, Sendable {
     case local(LocalKind)
     case home, discord, obs, delay, folder, page
 
-    static let mac = LocalKind.allCases.filter { $0 != .quit }.map(MultiStepKind.local)
+    static let mac = LocalKind.allCases.map(MultiStepKind.local)
     static let services: [MultiStepKind] = [.home, .discord, .obs]
     static let flow: [MultiStepKind] = [.delay, .folder, .page]
 
@@ -181,7 +182,7 @@ struct MultiStepOrigin: Identifiable, Equatable, Sendable {
 
     static func all(in steps: [MultiStep]) -> [MultiStepOrigin] {
         steps.enumerated().compactMap { index, step in
-            guard case .local(.app(let path), wait: _) = step.command else { return nil }
+            guard let path = step.command.openedAppPath else { return nil }
             return MultiStepOrigin(id: step.id, number: index + 1, name: appName(path))
         }
     }
@@ -212,7 +213,7 @@ struct MultiStepDraft: Equatable, Sendable {
         var text: String {
             switch self {
             case .target(.app): "열 앱을 고르세요."
-            case .target(.quit): "앱 종료는 짧게 누르기 또는 길게 누르기에 직접 지정하세요."
+            case .target(.quit): "종료할 앱을 고르세요."
             case .target(.file): "열 파일을 고르세요."
             case .target: "열 Finder 폴더를 고르세요."
             case .address: "https://example.com처럼 전체 주소를 입력하세요."
@@ -257,9 +258,9 @@ struct MultiStepDraft: Equatable, Sendable {
         case .local(let action, let wait):
             kind = .local(action.kind)
             switch action {
-            case .openApp, .quit: break
-            case .app, .file, .folder:
-                choose(action)
+            case .app, .openApp, .quit, .file, .folder:
+                // Restore path-only legacy steps as saved. New choices require a verified app.
+                targets[action.kind] = action
                 self.wait = wait && action.kind == .app
             case .url(let text): address = text
             case .media(let media): self.media = media
@@ -340,8 +341,7 @@ struct MultiStepDraft: Equatable, Sendable {
 
     private func local(_ kind: LocalKind, earlier: [MultiStep]) -> Result<MultiCommand, Problem> {
         switch kind {
-        case .quit: return .failure(.target(.quit))
-        case .app, .file, .folder:
+        case .app, .quit, .file, .folder:
             guard let target = targets[kind], target.isValid else { return .failure(.target(kind)) }
             return .success(.local(target, wait: kind == .app && wait))
         case .url:
@@ -370,7 +370,8 @@ struct MultiStepDraft: Equatable, Sendable {
     /// Takes an app, a file or a Finder folder. Other actions have fields of their own.
     mutating func choose(_ action: LocalAction) {
         switch action {
-        case .app, .file, .folder: targets[action.kind] = action
+        case .openApp, .quit, .file, .folder:
+            if action.isValid { targets[action.kind] = action }
         default: break
         }
     }
@@ -389,18 +390,37 @@ struct MultiStepDraft: Equatable, Sendable {
 
 // MARK: - Sheet
 
+/// A pending lookup belongs to one step, target and editing session. Fields such as the
+/// wait toggle can still change without invalidating the target under inspection.
+struct MultiStepPick: Equatable, Sendable {
+    enum Purpose: Equatable, Sendable { case target(LocalKind, LocalAction), receiver(URL) }
+    let id = UUID()
+    let purpose: Purpose
+    let scope: TargetPickScope
+    private let step: UUID
+    let previous: LocalAction?
+
+    init(_ purpose: Purpose, draft: MultiStepDraft, scope: TargetPickScope) {
+        self.purpose = purpose
+        self.scope = scope
+        step = draft.id
+        previous = draft.shownTarget
+    }
+
+    @MainActor func isCurrent(_ draft: MultiStepDraft, in model: EditorModel) -> Bool {
+        guard !model.readOnly, model.pickScope == scope, draft.id == step, draft.shownTarget == previous else {
+            return false
+        }
+        switch purpose {
+        case .target(let kind, _): return draft.kind == .local(kind)
+        case .receiver: return draft.kind == .local(.shortcut) && draft.receiver == .application
+        }
+    }
+}
+
 /// Edits one step of a multi action. Nothing here runs a command.
 @MainActor
 struct MultiStepSheet: View {
-    /// A panel or Finder selection, waiting for its check.
-    private struct Pick: Equatable {
-        enum Purpose: Equatable { case target(LocalKind), receiver }
-        let id = UUID()
-        let url: URL
-        let purpose: Purpose
-        let scope: TargetPickScope
-    }
-
     private static let functionKeys = ShortcutChord.keys.filter {
         ShortcutChord(keyCode: $0, modifiers: []).isFunctionKey
     }
@@ -416,10 +436,9 @@ struct MultiStepSheet: View {
     private let onApply: (MultiStep) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: MultiStepDraft
-    @State private var picked: Pick?
+    @State private var picked: MultiStepPick?
     @State private var failure: String?
-    /// The state of the shown target. Nil while it is being checked.
-    @State private var targetState: LocalPath.State?
+    @State private var review: LocalTargetReview?
     @State private var showsDevices = false
 
     init(step: MultiStep?, earlier: [MultiStep], board: Board, home: HomeAssistant, model: EditorModel,
@@ -441,8 +460,16 @@ struct MultiStepSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     fields
-                    if let targetState, let text = draft.shownTarget?.kind.notice(for: targetState) {
-                        note(text, .orange)
+                    if let app = draft.shownTarget?.selectedApp {
+                        note("\(app.path)\n\(app.bundleID)")
+                    }
+                    if let review, draft.shownTarget == review.action {
+                        LocalTargetReviewNote(review: review, label: "\(draft.kind.title) 대상 다시 연결",
+                                              hint: "표시된 앱을 확인하고 단계에 적용합니다. 목록을 저장해야 바뀝니다.") { replacement in
+                            guard draft.shownTarget == review.action else { return }
+                            begin(.target(replacement.kind, replacement), scope: model.pickScope)
+                        }
+                        .disabled(picked != nil || model.readOnly)
                     }
                     if case .success(let command) = command, let text = command.multiWarning { note(text, .orange) }
                     Divider().padding(.vertical, 4)
@@ -458,10 +485,10 @@ struct MultiStepSheet: View {
         .onChange(of: draft) { failure = nil }
         .onChange(of: failure) { if let failure { Spoken.say(failure) } }
         .task(id: draft.shownTarget) {
-            targetState = nil
+            review = nil
             guard let target = draft.shownTarget else { return }
-            let found = await target.targetState()
-            if !Task.isCancelled { targetState = found }
+            let found = await LocalTargetReview.load(target)
+            if !Task.isCancelled { review = found }
         }
         .onChange(of: model.pickScope) { picked = nil }
         .onChange(of: model.readOnly) { picked = nil }
@@ -487,10 +514,10 @@ struct MultiStepSheet: View {
     @ViewBuilder private var fields: some View {
         switch draft.kind {
         case .local(.app):
-            targetButton(.app, "앱 선택…")
+            targetButton(.app, "열 앱 선택…")
             Toggle("앱이 열릴 때까지 기다리기", isOn: $draft.wait)
-            note("켜면 앱이 맨 앞에 나온 것을 확인한 뒤 다음 단계로 넘어갑니다.")
-        case .local(.quit): EmptyView()
+            note("켜면 앱이 맨 앞에 나온 뒤 다음 단계로 넘어갑니다. 꺼도 이 앱에 단축키를 보내기 전에는 기다립니다.")
+        case .local(.quit): targetButton(.quit, "종료할 앱 선택…")
         case .local(.file): targetButton(.file, "파일 선택…")
         case .local(.folder): targetButton(.folder, "Finder 폴더 선택…")
         case .local(.url):
@@ -537,11 +564,15 @@ struct MultiStepSheet: View {
         let name = draft.target(kind)?.path.map { ($0 as NSString).lastPathComponent }
         let scope = model.pickScope
         let previous = draft
-        return pickButton(name, prompt) { pick(.target(kind)) }
+        return pickButton(name, prompt) {
+            guard !model.readOnly, picked == nil, let url = kind.pickURL(context: "다중 동작"),
+                  draft == previous else { return }
+            choose(url, for: kind, scope: scope)
+        }
             .help("Finder에서 항목 하나를 여기에 놓아도 됩니다.")
             .finderDrop(kind: kind, enabled: picked == nil && !model.readOnly, scope: scope) { url in
                 guard draft == previous else { return }
-                choose(url, for: .target(kind), scope: scope)
+                choose(url, for: kind, scope: scope)
             }
     }
 
@@ -553,7 +584,7 @@ struct MultiStepSheet: View {
                 Image(systemName: "ellipsis").foregroundStyle(.secondary)
             }
         }
-        .disabled(picked != nil)
+        .disabled(picked != nil || model.readOnly)
         .accessibilityLabel(prompt)
         .accessibilityValue(name ?? "선택 안 함")
     }
@@ -622,7 +653,7 @@ struct MultiStepSheet: View {
         case .current:
             note("키를 누른 순간 맨 앞에 있던 앱으로 보냅니다. 앞 단계에서 다른 앱이 앞으로 나오면 보내지 않고 중지합니다.")
         case .application:
-            pickButton(draft.shortcut.app?.name, "앱 선택…") { pick(.receiver) }
+            pickButton(draft.shortcut.app?.name, "앱 선택…", action: pickReceiver)
             note("키를 누를 때 이미 실행 중인 앱에만 보냅니다. 앞 단계에서 여는 앱은 ‘앞 단계에서 연 앱’에서 고르세요.")
         case .step:
             note("그 앱이 맨 앞에 나올 때까지 기다린 뒤 보냅니다.")
@@ -699,7 +730,9 @@ struct MultiStepSheet: View {
     /// While a shortcut is edited, Return is a key to choose and must not apply the step.
     private func footer(_ command: Result<MultiCommand, MultiStepDraft.Problem>) -> some View {
         HStack(alignment: .center, spacing: 10) {
-            if let failure {
+            if picked != nil {
+                note("고른 항목을 확인하는 중입니다.")
+            } else if let failure {
                 note(failure, .orange)
             } else if case .failure(let problem) = command {
                 note(problem.text)
@@ -709,7 +742,7 @@ struct MultiStepSheet: View {
             Button(isNew ? "추가" : "적용", action: apply)
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(draft.kind == .local(.shortcut) ? nil : .defaultAction)
-                .disabled((try? command.get()) == nil || picked != nil)
+                .disabled((try? command.get()) == nil || picked != nil || model.readOnly)
                 .help(applyHelp(command))
         }
     }
@@ -721,54 +754,61 @@ struct MultiStepSheet: View {
     }
 
     private func apply() {
-        guard picked == nil, let step = draft.step(earlier: earlier, board: board) else { return }
+        guard !model.readOnly, picked == nil, let step = draft.step(earlier: earlier, board: board) else { return }
         onApply(step)
         dismiss()
     }
 
     // MARK: Panel
 
-    private func pick(_ purpose: Pick.Purpose) {
+    private func pickReceiver() {
+        guard !model.readOnly, picked == nil else { return }
         let scope = model.pickScope
+        let previous = draft
         let panel = NSOpenPanel()
-        panel.canChooseFiles = purpose != .target(.folder)
-        panel.canChooseDirectories = purpose == .target(.folder)
         panel.allowsMultipleSelection = false
         panel.prompt = "선택"
-        if purpose == .receiver || purpose == .target(.app) {
-            panel.allowedContentTypes = [.application]
-            panel.directoryURL = URL(filePath: "/Applications", directoryHint: .isDirectory)
-        }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        choose(url, for: purpose, scope: scope)
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(filePath: "/Applications", directoryHint: .isDirectory)
+        guard panel.runModal() == .OK, let url = panel.url, draft == previous else { return }
+        begin(.receiver(url), scope: scope)
     }
 
-    private func choose(_ url: URL, for purpose: Pick.Purpose, scope: TargetPickScope) {
+    private func choose(_ url: URL, for kind: LocalKind, scope: TargetPickScope) {
         guard !model.readOnly, picked == nil, model.pickScope == scope else { return }
-        failure = nil
-        picked = Pick(url: url, purpose: purpose, scope: scope)
+        guard let action = kind.action(for: url) else { failure = kind.wrongItem; return }
+        begin(.target(kind, action), scope: scope)
     }
 
-    private func finish(_ pick: Pick) async {
+    private func begin(_ purpose: MultiStepPick.Purpose, scope: TargetPickScope) {
+        let pick = MultiStepPick(purpose, draft: draft, scope: scope)
+        guard picked == nil, pick.isCurrent(draft, in: model) else { return }
+        failure = nil
+        picked = pick
+    }
+
+    private func finish(_ pick: MultiStepPick) async {
         func isCurrent() -> Bool {
-            !Task.isCancelled && picked == pick && !model.readOnly && model.pickScope == pick.scope
+            !Task.isCancelled && picked == pick && pick.isCurrent(draft, in: model)
         }
         defer { if picked == pick { picked = nil } }
         guard isCurrent() else { return }
         switch pick.purpose {
-        case .receiver:
-            let app = await ShortcutApp.load(pick.url)
+        case .receiver(let url):
+            let app = await ShortcutApp.load(url)
             guard isCurrent() else { return }
             if let app { draft.shortcut.app = app } else { failure = "이 앱은 쓸 수 없습니다. 다른 앱을 선택하세요." }
-        case .target(let kind):
-            if let action = kind.action(for: pick.url) {
-                let state = await action.targetState()
-                guard isCurrent(), draft.kind == .local(kind) else { return }
-                if state == .usable { draft.choose(action) } else { failure = kind.notice(for: state) }
-            } else {
-                failure = kind == .file ? "이 항목은 쓸 수 없습니다. 앱은 ‘앱 열기’에서 선택하세요."
-                    : "이 항목은 쓸 수 없습니다. 다른 항목을 선택하세요."
+        case .target(let kind, let choice):
+            let action = await kind.resolve(choice, replacing: pick.previous)
+            guard isCurrent() else { return }
+            guard let action else {
+                failure = LocalKind.unconfirmed
+                review = nil
+                return
             }
+            let state = await action.targetState()
+            guard isCurrent() else { return }
+            if state == .usable { draft.choose(action) } else { failure = kind.notice(for: state) }
         }
     }
 

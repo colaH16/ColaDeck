@@ -20,7 +20,7 @@ struct QuitRecipient {
     }
 }
 
-/// Only for a single, already decided key action. Never opens, activates, retries or forces an app to quit.
+/// Shared by single keys and list steps. Never opens, activates, retries or forces an app to quit.
 @MainActor
 struct AppQuitDispatch {
     enum Failure: String {
@@ -36,9 +36,14 @@ struct AppQuitDispatch {
         case failed(Failure)
     }
 
+    enum Request {
+        case accepted(QuitRecipient), ignored
+        case failed(Failure)
+    }
+
     enum Result: String {
         case terminated = "앱 종료 확인함"
-        case unconfirmed = "앱 종료를 확인하지 못했습니다. 저장 대화상자나 종료 취소 여부를 확인하세요."
+        case unconfirmed = "앱 종료를 요청했지만 종료를 확인하지 못했습니다. 저장 대화상자나 종료 취소 여부를 확인하세요."
     }
 
     private let session: () -> ConsoleSession
@@ -67,11 +72,24 @@ struct AppQuitDispatch {
 
     func run(_ target: AppTarget, screen: ConsoleSession, isCurrent: () -> Bool = { true },
              report: @escaping @MainActor (Result) -> Void) -> Outcome {
-        guard screen == .unlocked, !Task.isCancelled, session() == .unlocked, target.isValid else { return .ignored }
+        guard screen == .unlocked else { return .ignored }
+        switch request(target, isCurrent: isCurrent) {
+        case .ignored: return .ignored
+        case .failed(let reason): return .failed(reason)
+        case .accepted(let app):
+            Task { @MainActor in report(await observe(app)) }
+            return .requested
+        }
+    }
+
+    /// When this list opened the target, a subsequent launch of the same app must not receive its quit.
+    func request(_ target: AppTarget, expecting: ShortcutSnapshot? = nil, isCurrent: () -> Bool) -> Request {
+        guard !Task.isCancelled, session() == .unlocked, target.isValid else { return .ignored }
         let apps = running(target.bundleID)
-        guard let app = apps.first else { return .failed(.notRunning) }
+        guard let app = apps.first else { return .failed(expecting == nil ? .notRunning : .changed) }
         guard apps.count == 1 else { return .failed(.ambiguous) }
         guard let process = app.process, process.pid > 0, app.bundleID == target.bundleID,
+              expecting == nil || expecting == process,
               let path = app.path, !app.isTerminated() else { return .failed(.changed) }
         guard process.pid != getpid() else { return .failed(.ownApp) }
         guard verify(target, path) == target.resolvedPath else { return .failed(.changed) }
@@ -84,15 +102,16 @@ struct AppQuitDispatch {
         }
         guard isCurrent(), !Task.isCancelled, session() == .unlocked else { return .ignored }
         guard app.terminate() else { return .failed(.refused) }
+        return .accepted(app)
+    }
 
-        // A save dialog can stay open indefinitely. Observe only the original handle for up to five seconds.
-        Task { @MainActor in
-            for _ in 0..<20 {
-                if app.isTerminated() { break }
-                await pause()
-            }
-            report(app.isTerminated() ? .terminated : .unconfirmed)
+    /// A save dialog can stay open indefinitely. Observe only the original handle for up to five seconds.
+    func observe(_ app: QuitRecipient, isCurrent: () -> Bool = { true }) async -> Result {
+        for _ in 0..<20 {
+            guard !Task.isCancelled, isCurrent() else { return .unconfirmed }
+            if app.isTerminated() { return .terminated }
+            await pause()
         }
-        return .requested
+        return app.isTerminated() ? .terminated : .unconfirmed
     }
 }

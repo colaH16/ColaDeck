@@ -297,6 +297,58 @@ final class MultiBoardTests: XCTestCase {
         }
     }
 
+    // AC-064, AC-058. Keep path-only launches alongside pinned apps, even when none are on disk.
+    func testAppStepsPreserveTargetsAndExistingLayout() throws {
+        var original = try sample()
+        let page = original.normalStart
+        try original.setPageLocked(page, enabled: true)
+        try store.save(original)
+        var edited = try store.load()
+        let app = AppTarget(path: "/Demo.app", bundleID: "test.example", identity: "fixture")
+        let site = AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
+                             identity: "web2:fixture", resolvedPath: "/Apps/Site.app", isWebApp: true)
+        let open = MultiStep(command: .local(.openApp(site), wait: false), continueOnFailure: true)
+        let chord = ShortcutChord(keyCode: 0, modifiers: .command)
+        let actions = MultiAction(name: "Apps", steps: [
+            open, MultiStep(command: .local(.openApp(app), wait: true)),
+            MultiStep(command: .shortcut(chord, openedBy: open.id)),
+            MultiStep(command: .local(.quit(site), wait: false)), MultiStep(command: .local(.quit(app), wait: false))
+        ])
+        try edited.saveMulti(actions)
+        try edited.set(key(tap: .multi(actions.id), visible: false), at: 1, on: page)
+        try store.save(edited, replacing: original)
+        let loaded = try store.load()
+        XCTAssertEqual(loaded, edited)
+        XCTAssertEqual(loaded.multis, original.multis + [actions])
+        XCTAssertEqual(loaded.slots(page, locked: true), original.slots(page, locked: true))
+        XCTAssertEqual(try root()["version"] as? Int, 6)
+        let untrusted = try BoardRestore.plan(current: original, backup: loaded, pages: nil, trusted: false)
+        XCTAssertTrue(untrusted.board.multis.isEmpty)
+        XCTAssertNil(untrusted.board.slots(page)[1]?.action)
+    }
+
+    // AC-064. Edits and externally modified files must pass the same checks.
+    func testForgedAppStepsCannotReplaceAList() throws {
+        let board = try sample()
+        try store.save(board)
+        let original = try root()
+        let webID = "com.apple.Safari.WebApp." + UUID().uuidString
+        let disguised = AppTarget(path: "/Site.app", bundleID: webID, identity: "fixture")
+        let fake = AppTarget(path: "/Safari.app", bundleID: "com.apple.Safari", identity: "fixture", isWebApp: true)
+        let app = AppTarget(path: "/Demo.app", bundleID: "test.example", identity: "fixture")
+        let invalid: [MultiCommand] = [
+            .local(.openApp(disguised), wait: true), .local(.quit(fake), wait: false), .local(.quit(app), wait: true)
+        ]
+        for command in invalid {
+            let replacement = list(command, id: board.multis[0].id)
+            assertRejected(board, .invalidStructure) { try $0.saveMulti(replacement) }
+            let changed = try editing(original) {
+                $0["multis"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode([replacement]))
+            }
+            try assertRefused(changed, "invalidContent", location: "multis[0]", "invalid app step")
+        }
+    }
+
     func testFilesWithoutListsStayAsTheyWere() throws {
         let board = Board(first: [])
         try store.save(board)

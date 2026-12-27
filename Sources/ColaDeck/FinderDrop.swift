@@ -20,7 +20,7 @@ enum FinderDrop {
               (url.host ?? "").isEmpty, url.user == nil, url.password == nil, url.port == nil,
               url.query == nil, url.fragment == nil, url.path.hasPrefix("/"),
               !url.path.hasPrefix("//"), !url.path.contains("\0"),
-              (kind == .quit ? LocalKind.app : kind).action(for: url) != nil else { return nil }
+              kind.action(for: url) != nil else { return nil }
         return url
     }
 }

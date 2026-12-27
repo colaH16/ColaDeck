@@ -262,6 +262,73 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
         #expect(desk.tester.report == notice && desk.calls == [first.id, second.id])
     }
 
+    // AC-064. Exercise the unsaved editor draft through the real runner and simulated OS.
+    @Test(arguments: [true, false])
+    func webDraftOnlyProceedsAfterConfirmedTermination(_ exits: Bool) async {
+        let target = AppTarget(path: "/Apps/Site.app", bundleID: "com.apple.Safari.WebApp." + UUID().uuidString,
+                               identity: "web2:example", isWebApp: true)
+        let open = MultiStep(command: .local(.openApp(target), wait: false))
+        let address = shortcut(after: open)
+        let quit = MultiStep(command: .local(.quit(target), wait: false), continueOnFailure: true)
+        let tail = app("/Apps/Next.app")
+        let mac = FakeMac()
+        mac.verified = target
+        var requests = 0
+        let quitter = AppQuitDispatch(session: { .unlocked }, running: { id in
+            guard id == target.bundleID else { return [] }
+            return [QuitRecipient(process: mac.launched, bundleID: id, path: target.path,
+                                  isTerminated: { exits && requests > 0 },
+                                  terminate: { requests += 1; return true })]
+        }, verify: { app, path in app == target ? path : nil }, pause: {})
+        desk.local = mac.makeLocal(forbidden: FakeMac.editor.pid, quitter: quitter)
+        await desk.finish(list(open, address, quit, tail))
+        #expect(requests == 1)
+        #expect(mac.posts == [FakeMac.safari.pid])
+        #expect(mac.opened == (exits ? ["Site.app", "Next.app"] : ["Site.app"]))
+        #expect(desk.tester.report?.steps[quit.id] == (exits ? .done : .unknown(AppQuitDispatch.Result.unconfirmed.rawValue)))
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func failedLaunchSkipsOnlyItsQuit(wait: Bool, legacy: Bool) async {
+        let target = AppTarget(path: "/Apps/Site.app", bundleID: "test.site", identity: "site")
+        let open = MultiStep(command: .local(legacy ? .app(target.path) : .openApp(target), wait: wait),
+                             continueOnFailure: true)
+        let quit = MultiStep(command: .local(.quit(target), wait: false))
+        let mac = FakeMac()
+        mac.failingApp = "Site.app"
+        mac.verified = target
+        let quitter = AppQuitDispatch(session: { .unlocked }, running: { _ in
+            Issue.record("Must not look for a previously running instance")
+            return []
+        }, verify: { _, path in path }, pause: {})
+        desk.local = mac.makeLocal(quitter: quitter)
+        await desk.finish(list(open, quit, app("/Apps/Next.app")))
+        #expect(mac.opened == ["Site.app", "Next.app"])
+        #expect(desk.tester.report?.steps[quit.id] == .skipped("앞 단계의 앱을 열지 못했습니다."))
+    }
+
+    @Test(arguments: [true, false])
+    func lateFailureStopsWaitingCommandBeforeDispatch(quit: Bool) async {
+        let first = app("/Apps/Fail.app")
+        let target = AppTarget(path: "/Apps/Site.app", bundleID: "test.site", identity: "site")
+        let second = MultiStep(command: .local(.openApp(target), wait: false))
+        let dependent = quit ? MultiStep(command: .local(.quit(target), wait: false)) : shortcut(after: second)
+        let mac = FakeMac()
+        mac.failingApp = "Fail.app"
+        mac.deferLaunches = true
+        mac.verified = target
+        let quitter = AppQuitDispatch(session: { .unlocked }, running: { _ in
+            Issue.record("Must not request a quit after an earlier failure")
+            return []
+        }, verify: { _, path in path }, pause: {})
+        desk.local = mac.makeLocal(quitter: quitter)
+        await desk.finish(list(first, second, dependent, app("/Apps/Next.app")))
+        #expect(mac.opened == ["Fail.app", "Site.app"] && mac.posts.isEmpty)
+        #expect(desk.tester.report?.steps[first.id] == .failed("앱을 열지 못했습니다."))
+        #expect(desk.tester.report?.steps[dependent.id] != .running)
+        #expect(desk.tester.report?.message == "테스트 중단 · 1단계 실패 · 앱을 열지 못했습니다.")
+    }
+
     @Test func appThatTurnsOutToBeTheEditorGetsNothing() async {
         let safari = app()
         let address = shortcut(after: safari)
@@ -371,7 +438,7 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
     private func reason(_ steps: MultiStep..., allowed: Bool = true, opens: Bool = true, notice: String? = nil,
                         ready: Bool = false) -> String? {
         let ids = ["/Applications/OBS.app": DeckService.obs.id, "/Applications/ColaDeck.app": own]
-        let check = MultiTestCheck(ownID: own, canPostEvents: { allowed }, canOpen: { _ in opens }, appID: { ids[$0] },
+        let check = MultiTestCheck(ownID: own, canPostEvents: { allowed }, canResolve: { _ in opens }, appID: { ids[$0] },
                                    deviceNotice: { _, _, _ in notice }, isReady: { _ in ready })
         let problem = check.problem(in: MultiAction(name: "초안", steps: steps))
         // The last step is the one under test.
@@ -399,6 +466,29 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
         #expect(reason(light) == nil)
     }
 
+    @Test func verifiedStepsDoNotTreatQuitAsAnOpenOrRequireTheAppToAlreadyBeRunning() {
+        let target = AppTarget(path: "/Apps/Example.app", bundleID: "com.apple.Safari.WebApp." + UUID().uuidString,
+                               identity: "web2:example", isWebApp: true)
+        let open = MultiStep(command: .local(.openApp(target), wait: true), continueOnFailure: true)
+        let quit = MultiStep(command: .local(.quit(target), wait: false), continueOnFailure: true)
+        #expect(reason(open, quit, allowed: false) == nil)
+        #expect(reason(open, shortcut(after: open)) == nil)
+        #expect(reason(open, shortcut(after: open), allowed: false) == ShortcutFailure.permission.rawValue)
+        #expect(reason(open, opens: false) == MultiTestCheck.notOpenable)
+        #expect(reason(quit, opens: false) == AppQuitDispatch.Failure.changed.rawValue)
+        let editor = AppTarget(path: "/Apps/Editor.app", bundleID: own, identity: "test")
+        let launch = MultiStep(command: .local(.openApp(editor), wait: false))
+        #expect(reason(launch, shortcut(after: launch)) == MultiTestCheck.ownApp)
+        #expect(reason(MultiStep(command: .local(.quit(editor), wait: false))) == AppQuitDispatch.Failure.ownApp.rawValue)
+    }
+
+    @Test func onlyVerifiedLaunchCountsAsServicePreparation() {
+        let obs = AppTarget(path: "/Other/Studio.app", bundleID: DeckService.obs.id, identity: "studio")
+        let record = MultiStep(command: .obs(.startRecord))
+        #expect(reason(MultiStep(command: .local(.openApp(obs), wait: false)), record) == nil)
+        #expect(reason(MultiStep(command: .local(.quit(obs), wait: false)), record)?.contains("OBS") == true)
+    }
+
     @Test func servicesMustBeConnectedOrOpenedByTheList() {
         let record = MultiStep(command: .obs(.startRecord)), mute = MultiStep(command: .discord(.mute))
         #expect(reason(record)?.contains("OBS") == true)
@@ -421,11 +511,19 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
     private var now: TimeInterval = 10
     private var front = FakeMac.editor
 
-    func makeLocal(forbidden: pid_t? = nil) -> MultiLocal {
+    var verified: AppTarget?
+    var failingApp: String?
+    var deferLaunches = false
+    private var pending: [@MainActor () -> Void] = []
+
+    func makeLocal(forbidden: pid_t? = nil, quitter: AppQuitDispatch? = nil) -> MultiLocal {
         let focus = ShortcutFocus(center: NotificationCenter(), clock: { self.now }, front: { self.front },
                                   identify: { _ in nil })
         return MultiLocal(focus: focus, session: { .unlocked }, files: self, opener: self, processes: self,
-                          forbidden: forbidden, clock: { self.now }, pause: {
+                          quitter: quitter, forbidden: forbidden, clock: { self.now }, pause: {
+            let completions = self.pending
+            self.pending.removeAll()
+            for complete in completions { complete() }
             self.now += 0.05
             await Task.yield()
         })
@@ -446,7 +544,9 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
     func launch(_ app: URL, completion: @escaping @MainActor (LocalOpening) -> Void) {
         opened.append(app.lastPathComponent)
         if comesToFront, let launched { front = launched }
-        completion(.opened(launched))
+        let result: LocalOpening = app.lastPathComponent == failingApp ? .failed : .opened(launched)
+        if deferLaunches { pending.append { completion(result) } }
+        else { completion(result) }
     }
     func open(_ item: URL, with app: URL, completion: @escaping @MainActor (LocalOpening) -> Void) {
         completion(.failed)
@@ -456,7 +556,10 @@ private func list(_ steps: MultiStep...) -> MultiAction { MultiAction(name: "초
     var canPostEvents: Bool { true }
     var hasSecureInput: Bool { false }
     func frontmost() -> ShortcutSnapshot? { front }
-    func apps(bundleID: String) -> [ShortcutRunningApp] { [] }
+    func apps(bundleID: String) -> [ShortcutRunningApp] {
+        guard let verified, verified.bundleID == bundleID else { return [] }
+        return [ShortcutRunningApp(bundleID: bundleID, path: verified.path, snapshot: launched)]
+    }
     func realPath(_ path: String) -> String? { nil }
     func prepare(_ strokes: [ShortcutStroke]) -> ((pid_t) -> Void)? {
         return { self.posts.append($0) }

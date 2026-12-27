@@ -32,6 +32,37 @@ struct MultiEditorTests {
 
     // MARK: Library
 
+    // AC-064. Keep both old and new openers through a board save and step edits.
+    @Test func webAppShortcutAndQuitSurviveEditingAlongsideLegacySteps() throws {
+        try usingStore { model, store in
+            let target = AppTarget(path: "/Missing/Portal.app",
+                                   bundleID: "com.apple.Safari.WebApp.00000000-0000-4000-8000-000000000001",
+                                   identity: "fixture", isWebApp: true)
+            let legacy = MultiStep(command: .local(.app("/Missing/Example.app"), wait: false))
+            let open = MultiStep(command: .local(.openApp(target), wait: true))
+            let chord = ShortcutChord(keyCode: 40, modifiers: .command)
+            let send = MultiStep(command: .shortcut(chord, openedBy: open.id))
+            let quit = MultiStep(command: .local(.quit(target), wait: false))
+            let list = MultiAction(name: "웹 앱", steps: [legacy, open, send, quit])
+            var edit = MultiListEdit(editing: list)
+            #expect(edit.problem(in: model.layout) == nil)
+            add(list, to: model)
+            link(list, in: model, at: 2)
+            let keys = model.slots
+            var draft = MultiStepDraft(open)
+            draft.wait = false
+            let changed = try #require(draft.step(earlier: [legacy], board: model.layout))
+            edit.apply(changed)
+            #expect(edit.problem(in: model.layout) == nil)
+            #expect(model.saveMulti(edit.result, replacing: list))
+            #expect(model.slots == keys)
+            let saved = try store.load()
+            #expect(saved.multi(list.id)?.steps == [legacy, changed, send, quit])
+            edit.apply(MultiStep(id: open.id, command: quit.command))
+            #expect(edit.problem(in: saved) == .step(index: 2, .missingApp))
+        }
+    }
+
     @Test func unusedListsAreStoredEditedAndDeleted() throws {
         try usingStore { model, store in
             #expect(model.newMultiName == "새 다중 동작")

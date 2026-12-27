@@ -79,6 +79,7 @@ final class MultiActionTests: XCTestCase {
             return MultiAction(name: "List", steps: reversed ? [second, first] : [first, second])
         }
         let open = MultiCommand.local(app, wait: true)
+        XCTAssertEqual(open.openedAppPath, "/Missing-ColaDeck/Example.app")
         XCTAssertTrue(steps(open, chord: chord).isValid)
         XCTAssertFalse(steps(open, reversed: true, chord: chord).isValid)
         XCTAssertFalse(steps(open, chord: ShortcutChord(keyCode: 999, modifiers: [])).isValid)
@@ -90,6 +91,33 @@ final class MultiActionTests: XCTestCase {
         let id = UUID()
         let itself = MultiStep(id: id, command: .shortcut(chord, openedBy: id))
         XCTAssertFalse(MultiAction(name: "List", steps: [MultiStep(command: open), itself]).isValid)
+    }
+
+    // AC-064. A quit step neither opens an app nor supplies a recipient, even for the same target.
+    func testAppAndWebAppLaunchReferencesAndQuitWarnings() {
+        let targets = [
+            AppTarget(path: "/Demo.app", bundleID: "test.example", identity: "fixture"),
+            AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
+                      identity: "web2:fixture", resolvedPath: "/Apps/Site.app", isWebApp: true)
+        ]
+        for target in targets {
+            let quit = MultiStep(command: .local(.quit(target), wait: false))
+            XCTAssertNil(quit.command.openedAppPath)
+            XCTAssertTrue(list(pause, quit.command).isValid)
+            XCTAssertTrue(list(pause, quit.command).sensitive)
+            XCTAssertFalse(list(pause, .local(.quit(target), wait: true)).isValid)
+            for wait in [false, true] {
+                let open = MultiStep(command: .local(.openApp(target), wait: wait))
+                let send = MultiStep(command: .shortcut(chord, openedBy: open.id))
+                XCTAssertEqual(open.command.openedAppPath, target.path)
+                XCTAssertFalse(list(open.command, pause).sensitive)
+                XCTAssertTrue(MultiAction(name: "List", steps: [open, send, quit]).isValid)
+                XCTAssertFalse(MultiAction(name: "List", steps: [send, open]).isValid)
+                var replaced = open
+                replaced.command = quit.command
+                XCTAssertFalse(MultiAction(name: "List", steps: [replaced, send]).isValid)
+            }
+        }
     }
 
     func testNavigationIsOnlyTheLastStep() {

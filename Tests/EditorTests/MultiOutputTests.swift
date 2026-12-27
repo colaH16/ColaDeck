@@ -163,7 +163,7 @@ private final class ListHost {
     }
 }
 
-private enum Kind: Equatable { case done, requested, failed, blocked, unknown }
+private enum Kind: Equatable { case done, requested, failed, blocked, unknown, skippedDependency }
 
 private extension MultiResult {
     var kind: Kind {
@@ -173,6 +173,7 @@ private extension MultiResult {
         case .failed: .failed
         case .blocked: .blocked
         case .unknown: .unknown
+        case .skippedDependency: .skippedDependency
         }
     }
 }

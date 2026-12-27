@@ -62,7 +62,7 @@ struct LocalExecutor {
         case .openApp(let target):
             return system.resolve(target.path, as: .verified(target)).map { .launch($0) }
         case .quit:
-            // Only a single, decided key may use AppQuitDispatch. No launch request exists for quitting.
+            // AppQuitDispatch handles quitting separately. It must never create a launch request.
             return nil
         case .file(let path):
             guard let file = system.resolve(path, as: .file), let handler = system.handler(for: file),
@@ -207,7 +207,7 @@ enum LocalPath {
     static func resolve(_ path: String, as kind: Kind) -> URL? {
         switch kind {
         case .app:
-            // Legacy actions, shortcut receivers and multi steps have no approved web-app identity.
+            // Legacy path-only actions and fixed shortcut receivers have no approved web-app identity.
             return AppTarget.ordinaryApplication(at: path)
         case .verified(let app):
             guard app.path == path, app.matchesDisk() else { return nil }

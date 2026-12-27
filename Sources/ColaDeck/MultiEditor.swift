@@ -21,10 +21,6 @@ private extension MultiCommand {
         }
     }
 
-    var opensApp: Bool {
-        if case .local(.app, wait: _) = self { true } else { false }
-    }
-
     /// Asks the rules for whole lists about this command alone, so that they stay in one place.
     var passesAlone: Bool {
         let filler = MultiStep(command: .local(.media(.mute), wait: false))
@@ -217,7 +213,7 @@ struct MultiListEdit: Equatable {
         case .folder(let id): return board.folderName(id) == nil ? .missingFolder : nil
         case .page(let id): return board.pages.contains(id) ? nil : .missingPage
         case .shortcut(let chord, openedBy: let source):
-            guard steps.prefix(index).contains(where: { $0.id == source && $0.command.opensApp }) else {
+            guard steps.prefix(index).contains(where: { $0.id == source && $0.command.openedAppPath != nil }) else {
                 return .missingApp
             }
             return MultiCommand.local(.shortcut(ShortcutBinding(chord: chord)), wait: false).passesAlone ? nil : .invalid
@@ -339,9 +335,11 @@ private struct MultiUsageLines: View {
 
 /// Only informs. A sensitive list can be linked and saved like any other.
 private struct MultiSensitiveNote: View {
+    static let description = "앱 종료, 키 입력, 가전 제어, 마이크·소리 또는 녹화 변경 단계가 있습니다."
+
     var body: some View {
         Label {
-            MultiNote(text: "키 입력, 가전, 마이크·소리 또는 녹화를 바꾸는 단계가 있습니다. 키를 누르면 확인 없이 바로 실행됩니다.",
+            MultiNote(text: "\(Self.description) 키를 누르면 확인 없이 바로 실행됩니다.",
                       color: .orange)
         } icon: {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.caption)
@@ -527,7 +525,7 @@ private struct MultiLibraryRow: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
-                            .help("키 입력, 가전, 마이크·소리 또는 녹화를 바꾸는 단계가 있습니다.")
+                            .help(MultiSensitiveNote.description)
                             .accessibilityLabel("주의할 단계 있음")
                     }
                 }

@@ -8,6 +8,8 @@ enum MultiResult: Equatable, Sendable {
     case done
     /// The request was sent, but its effect cannot be confirmed.
     case requested
+    /// The required launch failed. The dependent step issued no request.
+    case skippedDependency
     /// Refused for certain. The step decides whether the list goes on.
     case failed(String)
     /// No longer allowed or no longer the same target. Always ends the list.
@@ -20,8 +22,6 @@ enum MultiResult: Equatable, Sendable {
 enum MultiStepState: Equatable, Sendable {
     case running
     case ended(MultiResult)
-    /// The app it needs failed to open.
-    case skipped
 }
 
 /// Everything a list needs from the rest of the app. Tests replace all of it.
@@ -239,18 +239,21 @@ final class MultiRunner {
                 // but its end is still reported.
                 return settle(run.navigate(step.command) ? .done : .failed("이동할 수 없습니다."), of: step, in: run)
             }
-            guard let result = await perform(step, in: run) else {
-                guard current === run else { return }
-                run.marks[index] = .skipped
-                run.report(index, .skipped)
-                continue
-            }
+            let result = await perform(step, in: run)
             guard current === run else { return }
             switch result {
+            case .skippedDependency: mark(.skipped, index, as: result, in: run)
             case .done: mark(.done, index, as: result, in: run)
             case .requested: mark(.requested, index, as: result, in: run)
             case .failed where step.continueOnFailure: mark(.failed, index, as: result, in: run)
-            case .failed, .blocked, .unknown: return stop(run, result)
+            case .failed, .blocked, .unknown:
+                guard run.broken != nil else { return stop(run, result) }
+                run.report(index, .ended(result))
+            }
+            // A launch may have failed while this step was waiting. Keep the original failure position.
+            if let broken = run.broken {
+                run.index = broken.index
+                return stop(run, .failed(broken.reason))
             }
         }
         finish(run)
@@ -281,8 +284,7 @@ final class MultiRunner {
         run.report(index, .ended(result))
     }
 
-    /// Nil means the step was skipped, because the app it needs failed to open.
-    private func perform(_ step: MultiStep, in run: Run) async -> MultiResult? {
+    private func perform(_ step: MultiStep, in run: Run) async -> MultiResult {
         let check = permission(run)
         switch step.command {
         case .local:
@@ -290,10 +292,10 @@ final class MultiRunner {
         case .shortcut(_, openedBy: let source):
             let opener = run.list.steps.firstIndex { $0.id == source }
             func isOpenerLost() -> Bool { opener.map { run.marks[$0] == .failed } ?? true }
-            guard !isOpenerLost() else { return nil }
+            guard !isOpenerLost() else { return .skippedDependency }
             let result = await runLocal(step, in: run, check: check)
             // The app may fail to open only while its shortcut waits for it.
-            if case .failed = result, isOpenerLost() { return nil }
+            if case .failed = result, isOpenerLost() { return .skippedDependency }
             return result
         case .delay(let tenths):
             do { try await pause(Double(tenths) / 10) } catch { return .blocked(Self.changed) }
@@ -324,7 +326,7 @@ final class MultiRunner {
 
     /// Sends one command once the right process and one unchanged connection are certain.
     private func use(_ target: DeckService, in run: Run, check: @escaping MultiPeers.Check,
-                     send: @MainActor (@escaping MultiPeers.Check) async -> MultiResult) async -> MultiResult? {
+                     send: @MainActor (@escaping MultiPeers.Check) async -> MultiResult) async -> MultiResult {
         let peers = run.peers
         let found = await peers.service(target, check)
         guard check() else { return .blocked(Self.changed) }
@@ -337,7 +339,7 @@ final class MultiRunner {
         case .requested:
             isOpened = false
             guard peers.ready(target) else { return .blocked("\(target.title)에 연결되어 있지 않습니다.") }
-        case .failed: return nil
+        case .failed, .skippedDependency: return .skippedDependency
         case .unknown("notRunning"):
             // The app is absent and no step opened it. Nothing was sent, so this is a stop, not a doubt.
             return .blocked(peers.launch(target) ?? "\(target.title) 앱이 실행 중이 아닙니다.")
@@ -402,7 +404,7 @@ final class MultiRunner {
     private func permission(_ run: Run) -> MultiPeers.Check {
         return { [weak self, weak run] in
             guard let self, let run else { return false }
-            return self.isPermitted(run)
+            return run.broken == nil && self.isPermitted(run)
         }
     }
 
@@ -415,7 +417,7 @@ final class MultiRunner {
         // A peer can notice the deadline just before the timer does.
         if case .blocked = result, clock() >= run.due { return expire(run) }
         switch result {
-        case .done, .requested: break
+        case .done, .requested, .skippedDependency: break
         case .failed(let reason): run.halt = Halt(word: "실패", reason: reason)
         case .blocked(let reason):
             run.halt = Halt(word: "중단", reason: reason)

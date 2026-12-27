@@ -5,6 +5,9 @@ import Testing
 
 private let chord = ShortcutChord(keyCode: 40, modifiers: .command) // ⌘K
 private let appPath = "/Missing-ColaDeck/Private/Example.app"
+private let webApp = AppTarget(path: "/Missing-ColaDeck/Private/Portal.app",
+                               bundleID: "com.apple.Safari.WebApp.00000000-0000-4000-8000-000000000001",
+                               identity: "fixture", isWebApp: true)
 
 private func makeBoard() throws -> (board: Board, folder: UUID, page: UUID) {
     var board = Board(first: [])
@@ -21,12 +24,15 @@ struct MultiStepDraftTests {
         return problem
     }
 
+    // AC-064. Restore exact app identities and retain legacy paths and failure policies.
     @Test func savedStepsReopenUnchanged() throws {
         let (board, folder, page) = try makeBoard()
         let opener = MultiStep(command: .local(.app(appPath), wait: true))
         let receiver = ShortcutTarget.application(bundleID: "test.example", path: appPath)
         var commands: [MultiCommand] = [
             .local(.app(appPath), wait: false), .local(.app(appPath), wait: true),
+            .local(.openApp(webApp), wait: false), .local(.openApp(webApp), wait: true),
+            .local(.quit(webApp), wait: false),
             .local(.file("/Missing-ColaDeck/a.pdf"), wait: false),
             .local(.folder("/Missing-ColaDeck/work"), wait: false),
             .local(.url("https://example.com/a?b=c"), wait: false),
@@ -59,9 +65,11 @@ struct MultiStepDraftTests {
         #expect(MultiStepDraft().tenths == 5)
     }
 
+    // AC-064
     @Test func everyKindSaysWhatIsMissing() {
         let expected: [(MultiStepKind, MultiStepDraft.Problem?)] = [
-            (.local(.app), .target(.app)), (.local(.file), .target(.file)), (.local(.folder), .target(.folder)),
+            (.local(.app), .target(.app)), (.local(.quit), .target(.quit)),
+            (.local(.file), .target(.file)), (.local(.folder), .target(.folder)),
             (.local(.url), .address), (.local(.media), .media), (.local(.shortcut), .key),
             (.home, .device), (.discord, .voice), (.obs, .output), (.delay, nil), (.folder, .folder), (.page, .page)
         ]
@@ -73,10 +81,11 @@ struct MultiStepDraftTests {
         }
     }
 
-    @Test func waitingAppliesOnlyToApps() throws {
-        var draft = MultiStepDraft()
-        draft.choose(.app(appPath))
+    // AC-064. A legacy step stays path-only until a new verified choice replaces it.
+    @Test func waitingAppliesOnlyToAppOpeners() throws {
+        var draft = MultiStepDraft(MultiStep(command: .local(.app(appPath), wait: false)))
         draft.choose(.file("/Missing-ColaDeck/a.pdf"))
+        draft.choose(.quit(webApp))
         draft.wait = true
         let board = Board(first: [])
         #expect(draft.step(earlier: [], board: board)?.command == .local(.app(appPath), wait: true))
@@ -85,6 +94,11 @@ struct MultiStepDraftTests {
         draft.kind = .local(.app)
         #expect(draft.step(earlier: [], board: board)?.command == .local(.app(appPath), wait: true),
                 "Switching the kind back keeps its choices")
+        draft.choose(.openApp(webApp))
+        draft.kind = .local(.quit)
+        #expect(draft.step(earlier: [], board: board)?.command == .local(.quit(webApp), wait: false))
+        draft.kind = .local(.app)
+        #expect(draft.step(earlier: [], board: board)?.command == .local(.openApp(webApp), wait: true))
     }
 
     @Test func addressIsTrimmedAndChecked() {
@@ -101,22 +115,30 @@ struct MultiStepDraftTests {
 
     // MARK: Shortcuts
 
+    // AC-064
     @Test func onlyEarlierAppStepsCanReceiveAShortcut() {
         let delay = MultiStep(command: .delay(5))
         let file = MultiStep(command: .local(.file("/Missing-ColaDeck/a.pdf"), wait: false))
         let app = MultiStep(command: .local(.app(appPath), wait: false))
-        let earlier = [delay, file, app]
+        let quit = MultiStep(command: .local(.quit(webApp), wait: false))
+        let open = MultiStep(command: .local(.openApp(webApp), wait: false))
+        let ready = MultiStep(command: .local(.openApp(webApp), wait: true))
+        let earlier = [delay, file, app, quit, open, ready]
         #expect(MultiStepOrigin.all(in: earlier)
-            == [MultiStepOrigin(id: app.id, number: 3, name: "Example")])
+            == [MultiStepOrigin(id: app.id, number: 3, name: "Example"),
+                MultiStepOrigin(id: open.id, number: 5, name: "Portal"),
+                MultiStepOrigin(id: ready.id, number: 6, name: "Portal")])
 
         var draft = MultiStepDraft()
         draft.kind = .local(.shortcut)
         draft.shortcut.record(chord)
-        draft.receiver = .step(app.id)
-        #expect(draft.step(earlier: earlier, board: Board(first: []))?.command == .shortcut(chord, openedBy: app.id))
+        for source in [app, open, ready] {
+            draft.receiver = .step(source.id)
+            #expect(draft.step(earlier: earlier, board: Board(first: []))?.command == .shortcut(chord, openedBy: source.id))
+        }
         // Must not silently fall back to the current app.
         #expect(problem(draft, earlier: [delay, file]) == .origin)
-        for other in [delay, file] {
+        for other in [delay, file, quit] {
             draft.receiver = .step(other.id)
             #expect(problem(draft, earlier: earlier) == .origin)
         }
@@ -215,12 +237,16 @@ struct MultiStepDraftTests {
 
 @MainActor
 struct MultiStepTitleTests {
+    // AC-064
     @Test func titlesNameTheItemWithoutPathsAddressesOrIDs() {
         let id = UUID()
         let receiver = ShortcutTarget.application(bundleID: "test.hidden", path: appPath)
         let titles: [(MultiCommand, String)] = [
             (.local(.app(appPath), wait: false), "앱 열기 · Example"),
             (.local(.app(appPath), wait: true), "앱 열고 기다리기 · Example"),
+            (.local(.openApp(webApp), wait: false), "앱 열기 · Portal"),
+            (.local(.openApp(webApp), wait: true), "앱 열고 기다리기 · Portal"),
+            (.local(.quit(webApp), wait: false), "앱 종료 · Portal"),
             (.local(.file("/Users/hidden/a.pdf"), wait: false), "파일 열기 · a.pdf"),
             (.local(.folder("/Users/hidden/work/"), wait: false), "Finder 폴더 열기 · work"),
             (.local(.url("https://example.com/hidden?token=hidden"), wait: false), "웹 주소 열기 · example.com"),
@@ -265,10 +291,12 @@ struct MultiStepTitleTests {
         }
     }
 
+    // AC-064
     @Test func warnsAboutExactlyTheSensitiveSteps() {
         let id = UUID()
         let letter = ShortcutChord(keyCode: 40, modifiers: [])
         var commands: [MultiCommand] = [
+            .local(.openApp(webApp), wait: true), .local(.quit(webApp), wait: false),
             .ha(id, "switch.a", .on), .ha(id, "light.a", .toggle), .ha(id, "script.a", .run),
             .shortcut(letter, openedBy: id), .shortcut(chord, openedBy: id),
             .local(.shortcut(ShortcutBinding(chord: letter)), wait: false),
@@ -282,6 +310,7 @@ struct MultiStepTitleTests {
             #expect((command.multiWarning != nil) == list.sensitive)
         }
         #expect(MultiCommand.discord(.unmute).multiWarning?.contains("마이크") == true)
+        #expect(MultiCommand.local(.quit(webApp), wait: false).multiWarning?.contains("정상 종료") == true)
         #expect(MultiCommand.shortcut(letter, openedBy: id).multiWarning
             != MultiCommand.shortcut(chord, openedBy: id).multiWarning, "Typing text has a warning of its own")
     }

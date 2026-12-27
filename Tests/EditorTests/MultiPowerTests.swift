@@ -120,7 +120,7 @@ private func change(_ id: String, _ state: String, at seconds: TimeInterval = 10
     .changed(1, id, entity(id, state, at: seconds))
 }
 
-private enum Kind { case done, requested, failed, blocked, unknown }
+private enum Kind { case done, requested, failed, blocked, unknown, skippedDependency }
 
 private func kind(_ result: MultiResult?) -> Kind? {
     switch result {
@@ -129,6 +129,7 @@ private func kind(_ result: MultiResult?) -> Kind? {
     case .failed?: .failed
     case .blocked?: .blocked
     case .unknown?: .unknown
+    case .skippedDependency?: .skippedDependency
     case nil: nil
     }
 }

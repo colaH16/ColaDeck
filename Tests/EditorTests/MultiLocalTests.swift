@@ -20,6 +20,10 @@ private final class MultiRig: LocalSystem, MultiSystem, ShortcutSystem {
     var bundleIDs: [String: String] = [:]
     var front: ShortcutSnapshot? = MultiRig.editor
     var running: [ShortcutRunningApp] = []
+    var acceptsQuit = true
+    var didExit = false
+    private(set) var quits: [ShortcutSnapshot] = []
+    private(set) var probes: [LocalPath.Kind] = []
     /// Runs after each pause with the number of pauses so far.
     var onPause: (Int) -> Void = { _ in }
     /// Runs while a target is looked up, the way the system can change in between.
@@ -36,14 +40,28 @@ private final class MultiRig: LocalSystem, MultiSystem, ShortcutSystem {
                                                 identify: { $0.userInfo?["app"] as? ShortcutSnapshot })
     private(set) lazy var local = makeLocal()
     private func makeLocal() -> MultiLocal { MultiLocal(
-        focus: focus, session: { self.session }, files: self, opener: self, processes: self, clock: { self.now },
-        pause: {
-            self.pauses += 1
-            self.now += 0.05
-            self.onPause(self.pauses)
-            await Task.yield()
-        }
+        focus: focus, session: { self.session }, files: self, opener: self, processes: self,
+        quitter: AppQuitDispatch(session: { self.session }, running: { id in
+            self.apps(bundleID: id).map { app in
+                QuitRecipient(process: app.snapshot, bundleID: app.bundleID, path: app.path,
+                              isTerminated: { self.didExit }, terminate: {
+                    if let snapshot = app.snapshot { self.quits.append(snapshot) }
+                    return self.acceptsQuit
+                })
+            }
+        }, verify: { target, path in
+            guard self.resolve(target.path, as: .verified(target)) != nil else { return nil }
+            return path
+        }, pause: { await self.advance(0.25) }),
+        clock: { self.now }, pause: { await self.advance(0.05) }
     ) }
+
+    private func advance(_ seconds: TimeInterval) async {
+        pauses += 1
+        now += seconds
+        onPause(pauses)
+        await Task.yield()
+    }
 
     init() { focus.start() }
 
@@ -66,7 +84,12 @@ private final class MultiRig: LocalSystem, MultiSystem, ShortcutSystem {
     }
 
     func resolve(_ path: String, as kind: LocalPath.Kind) -> URL? {
+        probes.append(kind)
         onLookup()
+        if case .verified(let target) = kind {
+            guard path == target.path, !isMissing else { return nil }
+            return URL(fileURLWithPath: target.resolvedPath, isDirectory: true)
+        }
         return isMissing ? nil : URL(fileURLWithPath: path)
     }
     func handler(for file: URL) -> LocalHandler? {
@@ -100,7 +123,8 @@ private final class MultiRig: LocalSystem, MultiSystem, ShortcutSystem {
     var hasSecureInput = false
     func frontmost() -> ShortcutSnapshot? { front }
     func apps(bundleID: String) -> [ShortcutRunningApp] { running }
-    func realPath(_ path: String) -> String? { nil }
+    var resolvedPaths: [String: String] = [:]
+    func realPath(_ path: String) -> String? { resolvedPaths[path] }
     func prepare(_ strokes: [ShortcutStroke]) -> ((pid_t) -> Void)? {
         return { self.posts.append($0) }
     }
@@ -143,14 +167,233 @@ struct MultiLocalTests {
 
     // MARK: Opening
 
-    // AC-055, AC-037. Malformed lists must not route single-key-only commands to an opener.
-    @Test func refusesSingleKeyOnlyAppActions() async {
-        let target = AppTarget(path: "/Apps/Demo.app", bundleID: "test.demo", identity: "fixture")
-        for action: LocalAction in [.quit(target), .openApp(target)] {
-            let step = MultiStep(command: .local(action, wait: false), continueOnFailure: true)
-            #expect(await rig.run(step).isBlocked)
+    private let web = AppTarget(path: "/Apps/Site.app", bundleID: "com.apple.Safari.WebApp." + UUID().uuidString,
+                                identity: "web2:fixture", isWebApp: true)
+    private let ordinary = AppTarget(path: "/Apps/Demo.app", bundleID: "test.demo", identity: "fixture")
+
+    private func running(_ target: AppTarget) -> ShortcutRunningApp {
+        ShortcutRunningApp(bundleID: target.bundleID, path: target.resolvedPath, snapshot: MultiRig.demo)
+    }
+
+    private func open(_ target: AppTarget, wait: Bool = false) -> MultiStep {
+        MultiStep(command: .local(.openApp(target), wait: wait), continueOnFailure: true)
+    }
+
+    private func quit(_ target: AppTarget) -> MultiStep {
+        MultiStep(command: .local(.quit(target), wait: false), continueOnFailure: true)
+    }
+
+    // AC-064, AC-037. Both wait settings need the exact launch and a ready, frontmost instance before posting.
+    @Test(arguments: [false, true], [false, true])
+    func verifiedAppReadiness(_ isWeb: Bool, _ wait: Bool) async {
+        let target = isWeb ? web : ordinary
+        let step = open(target, wait: wait)
+        rig.running = [running(target)]
+        rig.running[0].isFinishedLaunching = false
+        rig.onPause = { [rig] n in
+            #expect(rig.posts.isEmpty)
+            if n == 1 { rig.finish(.opened(MultiRig.demo)) }
+            if n == 2 { rig.front = MultiRig.demo }
+            if n == 3 { rig.running[0].isFinishedLaunching = true }
         }
+        #expect(await rig.run(step) == (wait ? .done : .requested))
+        #expect(rig.pauses == (wait ? 3 : 0))
+        #expect(await rig.run(shortcut(after: step)) == .requested)
+        #expect(rig.pauses == 3 && rig.posts == [MultiRig.demo.pid])
+        #expect(rig.probes == Array(repeating: .verified(target), count: wait ? 3 : 2))
+        #expect(rig.requests == [isWeb ? "Site.app" : "Demo.app"])
+    }
+
+    // AC-064. Treat a failed identity check as a stop even with continue-on-failure enabled.
+    @Test func changedBeforeLaunch() async {
+        rig.isMissing = true
+        #expect(await rig.run(open(web)).isBlocked)
+        #expect(await rig.run(quit(web)).isBlocked)
+        #expect(rig.probes == [.verified(web), .verified(web)])
         #expect(rig.requests.isEmpty && rig.posts.isEmpty)
+    }
+
+    // AC-064. Neither another web app nor the Safari process can stand in for a launch.
+    @Test(arguments: [false, true]) func rejectsSubstitutionAndRechecksAfterWait(_ wait: Bool) async {
+        let changes: [(MultiRig) -> Void] = [
+            { $0.running[0].bundleID = "com.apple.Safari" },
+            { $0.running[0].bundleID = "com.apple.Safari.WebApp." + UUID().uuidString },
+            { $0.running[0].path = "/Apps/Other.app" },
+            { $0.running.append($0.running[0]) },
+            { $0.running[0].snapshot = ShortcutSnapshot(pid: MultiRig.demo.pid, launched: Date()) },
+            { $0.isMissing = true },
+            { $0.onLookup = { [weak rig = $0] in rig?.running[0].snapshot = MultiRig.other } },
+            { $0.onLookup = { [weak rig = $0] in rig?.session = .locked } },
+            { $0.onLookup = { [weak rig = $0] in rig?.local.cancel() } },
+            { $0.canPostEvents = false },
+            { $0.hasSecureInput = true }
+        ]
+        for change in changes {
+            let rig = MultiRig()
+            let step = open(web, wait: wait)
+            rig.running = [running(web)]
+            rig.front = MultiRig.demo
+            rig.onPause = { [rig] n in if n == 1 { rig.finish(.opened(MultiRig.demo)) } }
+            #expect(await rig.run(step) == (wait ? .done : .requested))
+            if !wait { rig.finish(.opened(MultiRig.demo)) }
+            change(rig)
+            #expect(await rig.run(shortcut(after: step)).isBlocked)
+            #expect(rig.posts.isEmpty && rig.requests.count == 1)
+        }
+    }
+
+    // AC-064. Do not use the answer of a stalled validation or a second callback.
+    @Test func lateVerifiedOpen() async {
+        let step = open(web)
+        #expect(await rig.run(step) == .requested)
+        rig.running = [running(web)]
+        rig.front = MultiRig.demo
+        rig.finish(.opened(MultiRig.demo))
+        rig.finish(.failed)
+        rig.onLookup = { [rig] in rig.now += MultiLocal.limit }
+        #expect(await rig.run(shortcut(after: step)).isUnknown)
+        #expect(rig.posts.isEmpty && rig.lateFailures == 0)
+    }
+
+    // AC-064, AC-055. A request alone cannot complete the step.
+    @Test(arguments: [false, true], [false, true])
+    func quitObservesTheOriginalProcess(_ isWeb: Bool, _ exits: Bool) async {
+        let target = isWeb ? web : ordinary
+        let step = quit(target)
+        rig.running = [running(target)]
+        rig.onPause = { [rig] n in if n == 2 && exits { rig.didExit = true } }
+        let result = await rig.run(step)
+        #expect(result == (exits ? .done : .unknown(AppQuitDispatch.Result.unconfirmed.rawValue)))
+        #expect(rig.pauses == (exits ? 2 : 20))
+        #expect(await rig.run(step).isBlocked)
+        #expect(rig.quits == [MultiRig.demo] && rig.requests.isEmpty && rig.posts.isEmpty)
+    }
+
+    // AC-064. A quit is never an opener, never retries and never targets a substitute.
+    @Test func quitChecksTheTargetAndDistinguishesRefusal() async {
+        #expect(await rig.run(quit(web)) == .failed(AppQuitDispatch.Failure.notRunning.rawValue))
+        rig.running = [running(web), running(web)]
+        #expect(await rig.run(quit(web)).isBlocked)
+        rig.running = [running(web)]
+        rig.running[0].bundleID = "com.apple.Safari"
+        #expect(await rig.run(quit(web)).isBlocked)
+        rig.running = [running(web)]
+        #expect(await rig.run(MultiStep(command: .local(.quit(web), wait: true))).isBlocked)
+        #expect(rig.quits.isEmpty)
+        rig.acceptsQuit = false
+        #expect(await rig.run(quit(web)) == .failed(AppQuitDispatch.Failure.refused.rawValue))
+        #expect(rig.quits == [MultiRig.demo] && rig.requests.isEmpty && rig.pauses == 0)
+    }
+
+    // AC-064. A quit following a non-waiting open cannot race it or quit a replacement.
+    @Test(arguments: [false, true]) func quitFollowsTheLaunch(_ replaced: Bool) async {
+        #expect(await rig.run(open(web)) == .requested)
+        rig.running = [running(web)]
+        rig.onPause = { [rig] n in
+            if n == 1 {
+                #expect(rig.quits.isEmpty)
+                rig.finish(.opened(MultiRig.demo))
+                if replaced { rig.running[0].snapshot = MultiRig.other }
+            }
+            if n == 2 { rig.didExit = true }
+        }
+        let result = await rig.run(quit(web))
+        #expect(replaced ? result.isBlocked : result == .done)
+        #expect(rig.quits == (replaced ? [] : [MultiRig.demo]))
+        #expect(rig.requests == ["Site.app"])
+    }
+
+    // AC-064, AC-037. Check cancellation both at dispatch and during the observation.
+    @Test(arguments: [false, true]) func quitCancellation(_ beforeRequest: Bool) async {
+        let changes: [(MultiRig) -> Void] = [
+            { $0.session = .unknown }, { $0.session = .locked }, { $0.local.cancel() }, { $0.isValid = false }
+        ]
+        for change in changes {
+            let rig = MultiRig()
+            rig.running = [running(web)]
+            if beforeRequest { rig.onLookup = { [rig] in change(rig) } }
+            else { rig.onPause = { [rig] _ in change(rig) } }
+            let result = await rig.run(quit(web))
+            #expect(result.isBlocked)
+            if !beforeRequest { #expect(result == .blocked(AppQuitDispatch.Result.unconfirmed.rawValue)) }
+            #expect(rig.quits.count == (beforeRequest ? 0 : 1))
+            #expect(rig.pauses == (beforeRequest ? 0 : 1))
+        }
+    }
+
+    // AC-064, AC-037. An unsuccessful open cannot make a later quit target an unrelated running instance.
+    @Test(arguments: [false, true], [false, true])
+    func quitSkipsFailedLaunch(_ legacy: Bool, _ whileWaiting: Bool) async {
+        let target = legacy ? ordinary : web
+        let step = legacy ? app(target.path) : open(target)
+        rig.running = [running(target)]
+        #expect(await rig.run(step) == .requested)
+        if whileWaiting {
+            rig.onPause = { [rig] n in if n == 1 { rig.finish(.failed) } }
+        } else {
+            rig.finish(.failed)
+        }
+        #expect(await rig.run(quit(target)) == .skippedDependency)
+        #expect(rig.quits.isEmpty && rig.lateFailures == 1 && rig.pauses == (whileWaiting ? 1 : 0))
+    }
+
+    // AC-064, AC-037. Even a failed legacy lookup supersedes an older successful open of that path.
+    @Test(arguments: [true, false]) func quitSkipsFailedLegacyLookup(link: Bool) async {
+        rig.running = [running(ordinary)]
+        #expect(await rig.run(open(ordinary)) == .requested)
+        rig.finish(.opened(MultiRig.demo))
+        rig.isMissing = true
+        let path = link ? "/Apps/Alias.app" : ordinary.path
+        if link { rig.resolvedPaths[path] = ordinary.path }
+        #expect(await rig.run(app(path + "/")).isFailed)
+        rig.isMissing = false
+        #expect(await rig.run(quit(ordinary)) == .skippedDependency)
+        #expect(rig.quits.isEmpty && rig.pauses == 0)
+    }
+
+    // AC-064. Exit is conclusive. Never wait ten seconds or transfer an old step to a replacement.
+    @Test(arguments: [false, true], [false, true])
+    func confirmedExitRetiresEarlierLaunch(_ legacy: Bool, _ replaced: Bool) async {
+        let target = legacy ? ordinary : web
+        let first = legacy ? app(target.path) : open(target)
+        rig.running = [running(target)]
+        #expect(await rig.run(first) == .requested)
+        rig.finish(.opened(MultiRig.demo))
+        rig.onPause = { [rig] n in if n == 1 { rig.didExit = true } }
+        #expect(await rig.run(quit(target)) == .done)
+        rig.running = []
+        if replaced {
+            rig.didExit = false
+            rig.running = [running(target)]
+            let restart = ShortcutSnapshot(pid: MultiRig.demo.pid, launched: Date(timeIntervalSince1970: 99))
+            rig.running[0].snapshot = restart
+            rig.front = restart
+        }
+        let again = await rig.run(quit(target))
+        let key = await rig.run(shortcut(after: first))
+        #expect(replaced ? again.isBlocked : again == .failed(AppQuitDispatch.Failure.notRunning.rawValue))
+        #expect(replaced ? key.isBlocked : key == .failed(ShortcutFailure.notRunning.rawValue))
+        #expect(rig.quits == [MultiRig.demo] && rig.posts.isEmpty && rig.pauses == 1)
+    }
+
+    // AC-064. An explicit new launch is independent of the original step and its retired process.
+    @Test func reopenAfterConfirmedQuit() async {
+        let first = open(web)
+        rig.running = [running(web)]
+        #expect(await rig.run(first) == .requested)
+        rig.finish(.opened(MultiRig.demo))
+        rig.onPause = { [rig] _ in rig.didExit = true }
+        #expect(await rig.run(quit(web)) == .done)
+        rig.didExit = false
+        rig.running[0].snapshot = MultiRig.other
+        rig.front = MultiRig.other
+        let second = open(web)
+        #expect(await rig.run(second) == .requested)
+        rig.finish(.opened(MultiRig.other), index: 1)
+        #expect(await rig.run(shortcut(after: second)) == .requested)
+        #expect(await rig.run(shortcut(after: first)).isBlocked)
+        #expect(await rig.run(quit(web)) == .done)
+        #expect(rig.quits == [MultiRig.demo, MultiRig.other] && rig.posts == [MultiRig.other.pid])
     }
 
     @Test func launchDoesNotWaitAndReportsALateFailure() async {
@@ -406,6 +649,19 @@ struct MultiLocalTests {
     }
 
     // MARK: Services
+
+    // AC-064, AC-037. Verified launches use the stored service identity, then check signature and instance.
+    @Test(arguments: [false, true]) func verifiedServiceLaunch(_ signed: Bool) async {
+        let target = AppTarget(path: "/Apps/OBS.app", bundleID: DeckService.obs.id, identity: "fixture")
+        rig.running = [running(target)]
+        rig.isSigned = signed
+        #expect(await rig.run(open(target)) == .requested)
+        rig.finish(.opened(MultiRig.demo))
+        let result = await rig.service(.obs)
+        #expect(signed ? result == .done : result.isBlocked)
+        #expect(rig.local.matches(.obs) == signed)
+        #expect(rig.requests == ["OBS.app"])
+    }
 
     @Test(arguments: DeckService.allCases)
     func runningServiceIsBoundToItsProcess(_ service: DeckService) async {

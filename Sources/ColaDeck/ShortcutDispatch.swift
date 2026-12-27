@@ -220,6 +220,7 @@ struct ShortcutRunningApp {
     var path: String?
     /// Nil if the process cannot be identified, which must stop the shortcut.
     var snapshot: ShortcutSnapshot?
+    var isFinishedLaunching = true
 }
 
 /// Everything that touches macOS, replaced by a fake in tests.
@@ -249,7 +250,8 @@ struct MacShortcutSystem: ShortcutSystem {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { !$0.isTerminated }
             .map {
-                ShortcutRunningApp(bundleID: $0.bundleIdentifier, path: $0.bundleURL?.path, snapshot: Self.snapshot($0))
+                ShortcutRunningApp(bundleID: $0.bundleIdentifier, path: $0.bundleURL?.path, snapshot: Self.snapshot($0),
+                                   isFinishedLaunching: $0.isFinishedLaunching)
             }
     }
 

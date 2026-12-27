@@ -8,6 +8,9 @@ import Testing
 struct AppTargetEditorTests {
     private let original = AppTarget(path: "/Original/Example.app", bundleID: "test.example", identity: "fixture")
     private let moved = AppTarget(path: "/Moved/Example.app", bundleID: "test.example", identity: "fixture")
+    private let web = AppTarget(path: "/Users/Example/Applications/Portal.app",
+                                bundleID: "com.apple.Safari.WebApp.00000000-0000-4000-8000-000000000001",
+                                identity: "fixture", isWebApp: true)
 
     private func usingStore(_ check: (EditorModel, BoardStore) async throws -> Void) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -18,8 +21,8 @@ struct AppTargetEditorTests {
         try await check(EditorModel(store: store), store)
     }
 
-    // AC-055 · AC-047 · AC-037
-    @Test func searchSeparatesOpeningAndQuittingAndExcludesQuitFromLists() {
+    // AC-055 · AC-047 · AC-037 · AC-064
+    @Test func searchSeparatesOpeningAndQuittingAndListsOfferBoth() {
         for longPress in [false, true] {
             for term in ["앱 종료", "quit", "앱 닫기"] {
                 let hits = ActionSearchItem.search(term, longPress: longPress)
@@ -27,16 +30,67 @@ struct AppTargetEditorTests {
             }
             #expect(ActionSearchItem.search("Safari 웹 앱", longPress: longPress).map(\.id) == [.service(.local(.app))])
         }
-        #expect(!MultiStepKind.mac.contains(.local(.quit)))
-        for action in [LocalAction.quit(original), .openApp(original)] {
-            var draft = MultiStepDraft()
-            draft.kind = .local(action.kind)
-            draft.choose(action)
-            #expect(draft.step(earlier: [], board: Board(first: [])) == nil)
+        #expect(MultiStepKind.mac.contains(.local(.quit)))
+        #expect(MultiStepKind.mac.contains(.local(.app)))
+    }
+
+    // AC-063 · AC-064. The URL is synthetic for both panel and Finder input.
+    @Test func keysAndStepsResolveTheSameTargetForEitherInput() async throws {
+        try await usingStore { model, store in
+            for target in [original, web] {
+                let panelURL = URL(filePath: target.path, directoryHint: .isDirectory)
+                var draft = MultiStepDraft()
+                for kind in [LocalKind.app, .quit] {
+                    draft.kind = .local(kind)
+                    let droppedURL = try #require(FinderDrop.target(panelURL.dataRepresentation, kind: kind))
+                    for url in [panelURL, droppedURL] {
+                        let choice = try #require(kind.action(for: url))
+                        let expected: LocalAction = kind == .quit ? .quit(target) : .openApp(target)
+                        let inspect: @Sendable (String) -> AppTarget? = {
+                            pthread_main_np() == 0 && $0 == target.path ? target : nil
+                        }
+                        let key = LocalPick(choice, longPress: false, in: model)
+                        let resolved = await key.resolved(for: kind, inspect: inspect)
+                        let action = await kind.resolve(choice, replacing: draft.shownTarget, inspect: inspect)
+                        let checked = try #require(action)
+                        #expect(checked == expected && resolved?.action == expected)
+                        draft.choose(checked)
+                        #expect(draft.step(earlier: [], board: model.layout)?.command == .local(expected, wait: false))
+                    }
+                }
+                #expect(draft.target(.app) == .openApp(target) && draft.target(.quit) == .quit(target))
+            }
+            try #expect(store.load() == model.layout && !model.isDirty)
         }
-        var draft = MultiStepDraft()
-        draft.choose(.app(original.path))
-        #expect(draft.step(earlier: [], board: Board(first: []))?.command == .local(.app(original.path), wait: false))
+    }
+
+    // AC-063 · AC-064. No downgrade to a path, different app, stale step, or earlier editing session.
+    @Test func staleAndInvalidStepPicksLeaveTheOriginalSelectionIntact() async throws {
+        try await usingStore { model, _ in
+            for kind in [LocalKind.app, .quit] {
+                let existing: LocalAction = kind == .app ? .openApp(original) : .quit(original)
+                let step = MultiStep(command: .local(existing, wait: false))
+                var draft = MultiStepDraft(step)
+                let path = LocalAction.app(web.path)
+                let pick = MultiStepPick(.target(kind, path), draft: draft, scope: model.pickScope)
+                #expect(pick.isCurrent(draft, in: model))
+                let wrong = await kind.resolve(path, replacing: pick.previous, inspect: { [original] _ in original })
+                let missing = await kind.resolve(path, replacing: pick.previous, inspect: { _ in nil })
+                #expect(wrong == nil && missing == nil)
+                draft.choose(path)
+                #expect(draft.step(earlier: [], board: model.layout) == step)
+                let other = MultiStepDraft(MultiStep(command: step.command))
+                #expect(!pick.isCurrent(other, in: model))
+                draft.kind = .local(.file)
+                #expect(!pick.isCurrent(draft, in: model))
+                draft.kind = .local(kind)
+                draft.choose(kind == .app ? .openApp(moved) : .quit(moved))
+                #expect(!pick.isCurrent(draft, in: model))
+                model.invalidateTargetPicks()
+                #expect(!pick.isCurrent(MultiStepDraft(step), in: model))
+            }
+            #expect(!model.isDirty)
+        }
     }
 
     // AC-055 · AC-029. Both gesture orders, with a blank key and an existing legacy key.
@@ -111,9 +165,7 @@ struct AppTargetEditorTests {
     // AC-055. A web-app pick stays tied to the selected bundle, never to Safari.
     @Test func webAppMustMatchThePickedPath() async throws {
         try await usingStore { model, _ in
-            let web = AppTarget(path: "/Users/Example/Applications/Portal.app",
-                                bundleID: "com.apple.Safari.WebApp.00000000-0000-4000-8000-000000000001",
-                                identity: "fixture", isWebApp: true)
+            let web = self.web
             let pick = LocalPick(.app(web.path), longPress: false, in: model)
             let wrong = await pick.resolved(for: .app, inspect: { [original] _ in original })
             #expect(wrong == nil && !model.isDirty)

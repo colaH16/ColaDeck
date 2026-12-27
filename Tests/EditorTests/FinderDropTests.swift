@@ -32,6 +32,7 @@ struct FinderDropTests {
         #expect(FinderDrop.target(Data([0xff]), kind: .file) == nil)
     }
 
+    // AC-063 · AC-064
     @Test func panelChecksStillRejectWrongKindsAndLinks() async throws {
         let manager = FileManager.default
         let folder = manager.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -46,7 +47,8 @@ struct FinderDropTests {
 
         func accepted(_ url: URL, as kind: LocalKind) async -> Bool {
             guard let target = FinderDrop.target(url.dataRepresentation, kind: kind),
-                  let action = kind.action(for: target) else { return false }
+                  let choice = kind.action(for: target),
+                  let action = await kind.resolve(choice, replacing: nil) else { return false }
             return await action.targetState() == .usable
         }
         #expect(await accepted(file, as: .file))
@@ -55,6 +57,7 @@ struct FinderDropTests {
         #expect(await !accepted(folder, as: .file))
         #expect(await !accepted(link, as: .file))
         #expect(await !accepted(fake, as: .app))
+        #expect(await !accepted(fake, as: .quit))
     }
 
     @MainActor @Test func latePickCannotReplaceAnotherSlotActionOrLockedKey() throws {

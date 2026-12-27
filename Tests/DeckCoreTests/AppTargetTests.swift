@@ -89,14 +89,26 @@ struct AppTargetTests {
         }
     }
 
-    @Test func malformedTargetsAndUnsupportedMultiStepsAreInvalid() {
-        let app = AppTarget(path: "/Demo.app", bundleID: appID, identity: "fixture")
-        #expect(!MultiCommand.local(.quit(app), wait: false).isValid)
-        #expect(!MultiCommand.local(.openApp(app), wait: false).isValid)
-        #expect(MultiCommand.local(.app(app.path), wait: true).isValid)
-        #expect(!LocalAction.quit(AppTarget(path: app.path, bundleID: "", identity: "fixture")).isValid)
-        #expect(!LocalAction.quit(AppTarget(path: "/Demo", bundleID: appID, identity: "fixture")).isValid)
-        #expect(!LocalAction.quit(AppTarget(path: app.path, bundleID: appID, identity: "")).isValid)
-        #expect(!LocalAction.openApp(AppTarget(path: app.path, bundleID: appID, identity: "fixture", isWebApp: true)).isValid)
+    // AC-055, AC-064. The same checks apply to a key and to either kind of app step.
+    @Test func malformedTargetsAreInvalidForKeysAndLists() {
+        let webID = "com.apple.Safari.WebApp." + UUID().uuidString
+        let invalid = [
+            AppTarget(path: "/Demo.app", bundleID: "", identity: "fixture"),
+            AppTarget(path: "/Demo", bundleID: appID, identity: "fixture"),
+            AppTarget(path: "/Demo.app", bundleID: appID, identity: ""),
+            AppTarget(path: "/Demo.app", bundleID: appID, identity: "fixture", resolvedPath: "/net/Other.app"),
+            AppTarget(path: "/Demo.app", bundleID: appID, identity: "web2:fixture"),
+            AppTarget(path: "/Site.app", bundleID: webID, identity: "fixture"),
+            AppTarget(path: "/Site.app", bundleID: webID, identity: "web2:", isWebApp: true),
+            AppTarget(path: "/Site.app", bundleID: "com.apple.Safari", identity: "fixture", isWebApp: true),
+            AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.invalid", identity: "fixture", isWebApp: true)
+        ]
+        for target in invalid {
+            for action in [LocalAction.openApp(target), .quit(target)] {
+                #expect(!action.isValid)
+                #expect(!MultiCommand.local(action, wait: false).isValid)
+                #expect(!MultiCommand.local(action, wait: true).isValid)
+            }
+        }
     }
 }

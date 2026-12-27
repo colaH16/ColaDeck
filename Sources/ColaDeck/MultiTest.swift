@@ -21,8 +21,8 @@ struct MultiTestCheck {
     /// The bundle identifier of ColaDeck itself, which must never get keys from a test.
     let ownID: String?
     let canPostEvents: @MainActor () -> Bool
-    /// Applies the rules of a key press without opening anything.
-    let canOpen: @MainActor (LocalAction) -> Bool
+    /// Check a local destination without launching or terminating anything.
+    let canResolve: @MainActor (LocalAction) -> Bool
     /// The bundle identifier of the app at this path.
     let appID: @MainActor (String) -> String?
     /// Why the device cannot react: server, entity, and whether the list goes on without that device.
@@ -59,13 +59,19 @@ struct MultiTestCheck {
                 return permission(for: step.command)
             }
         case .shortcut(_, openedBy: let source):
-            if case .local(.app(let path), wait: _)? = earlier.first(where: { $0.id == source })?.command,
-               isOwn(appID(path)) { return Self.ownApp }
+            if let sourceStep = earlier.first(where: { $0.id == source }),
+               isOwn(openedID(sourceStep)) { return Self.ownApp }
             return permission(for: step.command)
         case .local(.media, wait: _): return permission(for: step.command)
+        case .local(.quit(let target), wait: _):
+            if isOwn(target.bundleID) { return AppQuitDispatch.Failure.ownApp.rawValue }
+            // It may be launched by an earlier step. Check its identity, not whether it runs yet.
+            return canResolve(.quit(target)) ? nil : AppQuitDispatch.Failure.changed.rawValue
+        case .local(.openApp(let target), wait: _):
+            // A changed identity is a hard stop even when an ordinary failure could be skipped.
+            return canResolve(.openApp(target)) ? nil : Self.notOpenable
         case .local(let action, wait: _):
-            // A step that may fail does not stop the list, so it does not stop the test either.
-            return step.continueOnFailure || canOpen(action) ? nil : Self.notOpenable
+            return step.continueOnFailure || canResolve(action) ? nil : Self.notOpenable
         case .ha(let server, let entity, _): return deviceNotice(server, entity, step.continueOnFailure)
         case .discord: return service(.discord, after: earlier)
         case .obs: return service(.obs, after: earlier)
@@ -82,13 +88,16 @@ struct MultiTestCheck {
         return id.lowercased() == ownID.lowercased()
     }
 
+    /// New steps retain the identity checked above. Only older steps need a path lookup.
+    private func openedID(_ step: MultiStep) -> String? {
+        if case .local(.openApp(let target), wait: _) = step.command { return target.bundleID }
+        return step.command.openedAppPath.flatMap { appID($0) }
+    }
+
     /// The runner waits for a service that the list opens itself.
     private func service(_ target: DeckService, after earlier: ArraySlice<MultiStep>) -> String? {
         if isReady(target) { return nil }
-        let isOpened = earlier.contains { step in
-            guard case .local(.app(let path), wait: _) = step.command else { return false }
-            return appID(path) == target.id
-        }
+        let isOpened = earlier.contains { openedID($0) == target.id }
         return isOpened ? nil : "\(target.title)에 연결되어 있지 않습니다. 앱과 연결 설정을 확인하세요."
     }
 }
@@ -99,7 +108,12 @@ extension MultiTestCheck {
         self.init(
             ownID: Bundle.main.bundleIdentifier,
             canPostEvents: { system.canPostEvents },
-            canOpen: { LocalExecutor().request(for: $0) != nil },
+            canResolve: { action in
+                if case .quit(let target) = action {
+                    return system.resolve(target.path, as: .verified(target)) != nil
+                }
+                return LocalExecutor().request(for: action) != nil
+            },
             appID: { path in system.resolve(path, as: .app).flatMap { system.bundleID(of: $0) } },
             deviceNotice: { server, entity, mayFail in
                 MultiListEdit.deviceNotice(server: server, current: home.serverID, ready: home.ready,
@@ -157,6 +171,7 @@ final class MultiTester: ObservableObject {
         fileprivate let id = UUID()
         let list: MultiAction
         fileprivate(set) var steps: [UUID: Step] = [:]
+        fileprivate var stoppingFailure: Int?
         fileprivate(set) var message = "테스트 실행 중…"
         fileprivate(set) var isRunning = true
 
@@ -172,8 +187,9 @@ final class MultiTester: ObservableObject {
         fileprivate var summary: String {
             let states = list.steps.map { steps[$0.id] }
             let missed = states.filter { $0 == nil }.count
-            // The last one is what ended the list, if anything did.
-            if let index = states.lastIndex(where: { $0?.isProblem == true }), let state = states[index] {
+            // A late launch failure can stop another step while it is waiting.
+            if let index = stoppingFailure ?? states.lastIndex(where: { $0?.isProblem == true }),
+               let state = states[index] {
                 let end = missed == 0 ? "테스트 끝" : "테스트 중단"
                 return "\(end) · \(index + 1)단계 \(state.text)"
             }
@@ -190,7 +206,7 @@ final class MultiTester: ObservableObject {
     static let key = -1
     static let noNavigation = "테스트에서는 ColaDeck 폴더·페이지 이동을 건너뜁니다."
     static let warning =
-        "저장 없이 실제로 실행합니다. 앱 실행, 키 입력, 가전, 마이크·소리, 녹화 변경은 되돌릴 수 없습니다."
+        "저장 없이 실제로 실행합니다. 앱 열기·종료, 키 입력, 가전, 마이크·소리, 녹화 변경은 되돌릴 수 없습니다."
 
     /// The current test, or the last one until the list changes.
     @Published private(set) var report: Report?
@@ -288,14 +304,18 @@ final class MultiTester: ObservableObject {
         let new: Step
         switch state {
         case .running: new = .running
-        case .skipped: new = .skipped("앞 단계의 앱을 열지 못했습니다.")
+        case .ended(.skippedDependency): new = .skipped("앞 단계의 앱을 열지 못했습니다.")
         case .ended(.done):
             switch step.command {
             case .folder, .page: new = .skipped(Self.noNavigation)
             default: new = .done
             }
         case .ended(.requested): new = .requested
-        case .ended(.failed(let reason)): new = .failed(reason)
+        case .ended(.failed(let reason)):
+            if changed.isRunning, !step.continueOnFailure, changed.stoppingFailure == nil {
+                changed.stoppingFailure = index
+            }
+            new = .failed(reason)
         case .ended(.blocked(let reason)): new = .blocked(reason)
         case .ended(.unknown(let reason)): new = .unknown(reason)
         }

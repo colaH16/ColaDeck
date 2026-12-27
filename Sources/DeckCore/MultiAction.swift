@@ -16,7 +16,7 @@ public enum MultiOutput: String, Codable, CaseIterable, Hashable, Sendable {
 
 /// One thing a list does. The case and label names are stored in board files.
 public enum MultiCommand: Codable, Equatable, Sendable {
-    /// `wait` continues only once the app is in front. Valid only for `.app`.
+    /// Only app launches may wait for the app to come to the front.
     case local(LocalAction, wait: Bool)
     /// Sends keys to the app opened by an earlier step of the same list, given by that step's ID.
     /// Shortcuts for the current or a fixed app are `.local(.shortcut)`.
@@ -32,16 +32,20 @@ public enum MultiCommand: Codable, Equatable, Sendable {
     /// Opens a root page. Only as the last step.
     case page(UUID)
 
+    /// A shortcut can refer to either kind of launch. The path alone does not authorize execution.
+    public var openedAppPath: String? {
+        switch self {
+        case .local(.app(let path), _): path
+        case .local(.openApp(let target), _): target.path
+        default: nil
+        }
+    }
+
     /// Checks the command alone, without the rest of the list, the board or anything on this Mac.
     var isValid: Bool {
         switch self {
         case .local(let action, let wait):
-            switch action {
-            case .app: return action.isValid
-            case .openApp, .quit: return false
-            default: break
-            }
-            return action.isValid && !wait
+            return action.isValid && (!wait || openedAppPath != nil)
         case .shortcut(let chord, _): return chord.isSupportedKey
         case .delay(let tenths): return (1...100).contains(tenths)
         case .ha(_, let entityID, let power):
@@ -51,10 +55,10 @@ public enum MultiCommand: Codable, Equatable, Sendable {
         }
     }
 
-    /// Whether the step types keys, controls the home, opens the microphone or sound, or changes a recording.
+    /// Commands that warrant a warning when editing or linking a list.
     var isSensitive: Bool {
         switch self {
-        case .local(.shortcut, wait: _), .shortcut, .ha, .obs: true
+        case .local(.shortcut, _), .local(.quit, _), .shortcut, .ha, .obs: true
         case .discord(let voice): voice == .unmute || voice == .undeafen
         case .local, .delay, .folder, .page: false
         }
@@ -97,18 +101,19 @@ public struct MultiAction: Codable, Equatable, Identifiable, Sendable {
         for (index, step) in steps.enumerated() {
             guard seen.insert(step.id).inserted, step.command.isValid else { return false }
             switch step.command {
-            case .local(.app, wait: _): apps.insert(step.id)
+            case .local:
+                if step.command.openedAppPath != nil { apps.insert(step.id) }
             case .shortcut(_, openedBy: let source):
                 guard apps.contains(source) else { return false }
             case .folder, .page:
                 guard index == steps.count - 1 else { return false }
-            case .local, .delay, .ha, .discord, .obs: break
+            case .delay, .ha, .discord, .obs: break
             }
         }
         return true
     }
 
-    /// Whether any step types keys, controls the home, opens the microphone or sound, or changes a recording.
+    /// Whether any step warrants a warning when editing or linking this list.
     public var sensitive: Bool { steps.contains { $0.command.isSensitive } }
 
     /// The folder or page the list ends in.
