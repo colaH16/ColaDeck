@@ -220,6 +220,7 @@ final class EditorModel: ObservableObject {
     private struct PendingHistory {
         var isUndo: Bool
         var serial: Int
+        var targets: [String] = []
         var board: Board
         var drafts: [SlotKey: TileDraft]
     }
@@ -267,8 +268,10 @@ final class EditorModel: ObservableObject {
     /// Set when saving needs consent to common timing. Nothing is saved until it is confirmed.
     @Published var timingComparison: String?
 
-    /// Set when undo or redo would allow more while locked. Nothing changes until it is confirmed.
+    /// A wider lock grant or an unavailable restore target requires confirmation.
     @Published var historyWarning: String?
+    @Published private(set) var historyTargetCheck: Task<Void, Never>?
+    var historyHasTargetWarnings: Bool { pendingHistory?.targets.isEmpty == false }
 
     /// Unsaved input is kept per slot, so changing the selection never discards it.
     /// A shared folder has the same drafts, whichever key opened it.
@@ -300,7 +303,8 @@ final class EditorModel: ObservableObject {
     private var pendingSave: PendingSave?
     /// Dropped with every commit, revert, selection, navigation and profile change.
     private var removedInputs: RemovedInputs?
-    private let store: BoardStore
+    var onStored: ((Board) -> Void)?
+    let store: BoardStore
     private let load: () throws -> Board
     /// Gets the names of the pages that a save would newly open to the lock screen.
     private let confirmPageExposure: ([String]) -> Bool
@@ -1664,7 +1668,8 @@ final class EditorModel: ObservableObject {
     var redoTitle: String? { canTravel ? history.nextRedo?.title : nil }
 
     private var canTravel: Bool {
-        !readOnly && pendingSave == nil && timingComparison == nil && historyWarning == nil && !isConfirmingExposure
+        !readOnly && pendingSave == nil && timingComparison == nil && historyWarning == nil
+            && historyTargetCheck == nil && !isConfirmingExposure
     }
 
     /// Takes back the last change of unsaved input, or else the last saved edit. Never runs or reverses
@@ -1674,14 +1679,14 @@ final class EditorModel: ObservableObject {
     func redo() { travel(isUndo: false) }
 
     func confirmHistory() {
-        guard let pending = pendingHistory else { return dropPendingHistory() }
+        guard historyWarning != nil, let pending = pendingHistory else { return dropPendingHistory() }
         dropPendingHistory()
         let step = pending.isUndo ? history.nextUndo : history.nextRedo
         guard step?.serial == pending.serial, pending.board == layout, pending.drafts == drafts else {
             _ = reject("확인하는 동안 내용이 바뀌어 적용하지 않았습니다. 다시 시도하세요.")
             return
         }
-        travel(isUndo: pending.isUndo, isConfirmed: true)
+        travel(isUndo: pending.isUndo, confirmed: pending)
     }
 
     func cancelHistory() {
@@ -1691,11 +1696,37 @@ final class EditorModel: ObservableObject {
     }
 
     private func dropPendingHistory() {
+        historyTargetCheck?.cancel()
+        historyTargetCheck = nil
         pendingHistory = nil
         if historyWarning != nil { historyWarning = nil }
     }
 
-    private func travel(isUndo: Bool, isConfirmed: Bool = false) {
+    /// Only probe the board that would return. Never replay any command. Re-check after
+    /// a confirmation too, so accepting a warning cannot authorize another target.
+    private func checkHistoryTargets(_ board: Board, step: EditorHistory.Step, isUndo: Bool, confirmed: PendingHistory?) {
+        let pending = PendingHistory(isUndo: isUndo, serial: step.serial, board: layout, drafts: drafts)
+        pendingHistory = pending
+        let incomplete = incompleteSlot
+        historyTargetCheck = Task { [weak self] in
+            let targets = await Task.detached(priority: .userInitiated) {
+                BackupTargetCheck.warnings(in: board)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            historyTargetCheck = nil
+            pendingHistory = nil
+            let next = isUndo ? history.nextUndo : history.nextRedo
+            guard next?.serial == pending.serial, layout == pending.board, drafts == pending.drafts,
+                  incomplete == incompleteSlot, confirmed == nil || confirmed?.targets == targets else {
+                _ = reject("확인하는 동안 배치나 실행 대상이 바뀌어 적용하지 않았습니다. 다시 시도하세요.")
+                return
+            }
+            travel(isUndo: isUndo, confirmed: confirmed, checked: targets)
+        }
+    }
+
+    private func travel(isUndo: Bool, confirmed: PendingHistory? = nil, checked: [String]? = nil) {
+        let isConfirmed = confirmed != nil
         guard canTravel else {
             if isProtected { status = protectedStatus }
             return
@@ -1735,9 +1766,15 @@ final class EditorModel: ObservableObject {
                 _ = reject("\(location(slot))에서 고르던 동작이 있습니다. 먼저 정하거나 되돌리세요.")
                 return
             }
-            let widened = isConfirmed ? [] : widenedPanels(change, to: restored, isUndo: isUndo)
-            guard widened.isEmpty else {
-                return askForHistory(step, isUndo: isUndo, widening: widened, in: restored)
+            if change.isRestore, checked == nil, restored.hasHistoryDiskTargets {
+                return checkHistoryTargets(restored, step: step, isUndo: isUndo, confirmed: confirmed)
+            }
+            if !isConfirmed {
+                let widened = widenedPanels(change, to: restored, isUndo: isUndo)
+                let targets = checked ?? []
+                if !widened.isEmpty || !targets.isEmpty {
+                    return askForHistory(step, isUndo: isUndo, widening: widened, in: restored, targets: targets)
+                }
             }
             guard persist(restored) else { return }
             drafts = input
@@ -1753,14 +1790,18 @@ final class EditorModel: ObservableObject {
     }
 
     /// Names the pages and folders where `board` would allow more.
-    private func askForHistory(_ step: EditorHistory.Step, isUndo: Bool, widening panels: Set<UUID>, in board: Board) {
-        pendingHistory = PendingHistory(isUndo: isUndo, serial: step.serial, board: layout, drafts: drafts)
-        let labels = (board.pages + board.folderIDs).filter { panels.contains($0) }.map { Self.label(for: $0, in: board) }
-        historyWarning = """
-        ‘\(step.title)’ 단계를 \(isUndo ? "되돌리면" : "다시 실행하면") 잠금 중에 보이거나 쓸 수 있는 항목이 늘어날 수 있습니다.
-        대상: \(labels.joined(separator: ", "))
-        계속할까요?
-        """
+    private func askForHistory(_ step: EditorHistory.Step, isUndo: Bool, widening panels: Set<UUID>,
+                               in board: Board, targets: [String] = []) {
+        pendingHistory = PendingHistory(isUndo: isUndo, serial: step.serial, targets: targets, board: layout, drafts: drafts)
+        var lines = ["‘\(step.title)’ 단계를 \(isUndo ? "되돌리면" : "다시 실행하면") 다음 사항이 적용됩니다."]
+        if !panels.isEmpty {
+            let labels = (board.pages + board.folderIDs).filter { panels.contains($0) }.map { Self.label(for: $0, in: board) }
+            lines.append("잠금 중에 보이거나 쓸 수 있는 항목이 늘어날 수 있습니다.")
+            lines.append("대상: \(labels.joined(separator: ", "))")
+        }
+        lines += targets
+        lines.append("계속할까요?")
+        historyWarning = lines.joined(separator: "\n")
     }
 
     /// The unsaved input that belongs to the other side of a saved edit. Newer input stays.
@@ -1870,7 +1911,7 @@ final class EditorModel: ObservableObject {
     /// The change can be undone as one step, unless it has no title.
     /// With `isReviewed`, the user already confirmed which pages it opens to the lock screen.
     private func commit(_ title: String?, failure: String? = nil, input effect: InputEffect = .none,
-                        isReviewed: Bool = false, _ change: (inout Board) throws -> Void) -> Bool {
+                        isReviewed: Bool = false, isRestore: Bool = false, _ change: (inout Board) throws -> Void) -> Bool {
         guard !readOnly else {
             if isProtected { status = protectedStatus }
             return false
@@ -1891,7 +1932,7 @@ final class EditorModel: ObservableObject {
 
         let previous = layout, input = drafts, shown = key(selection)
         publish(next)
-        var step = EditorHistory.BoardChange(before: previous, after: next)
+        var step = EditorHistory.BoardChange(before: previous, after: next, isRestore: isRestore)
         step.drafts = draftChanges(since: input)
         // Undo and redo show a single page again once it is back.
         let changedPages = Set(previous.pages).symmetricDifference(next.pages)
@@ -1937,6 +1978,7 @@ final class EditorModel: ObservableObject {
     private func persist(_ next: Board) -> Bool {
         do {
             try store.save(next, replacing: layout)
+            onStored?(next)
             return true
         } catch {
             // Only inspect again on failure. The store verified the snapshot under its writer lock.
@@ -2135,5 +2177,28 @@ final class EditorModel: ObservableObject {
     private func storedDraft(at index: Int) -> TileDraft {
         guard let stored = slots[index] else { return .blank }
         return TileDraft(entry: stored)
+    }
+}
+
+
+extension EditorModel {
+    var canAcceptBackup: Bool {
+        !needsReview && !hasIncompleteInput && !isConfirmingExposure && pendingHistory == nil
+            && (!readOnly || diagnostic != nil)
+    }
+
+    func restoreBoard(_ next: Board, replacing current: Board) throws {
+        guard canAcceptBackup, !readOnly, current == layout else { throw BackupProblem.changed }
+        if current == next {
+            guard try store.load() == layout else { throw BackupProblem.changed }
+        } else if !commit("백업 복원", isReviewed: true, isRestore: true, { $0 = next }) {
+            throw BackupProblem.changed
+        }
+    }
+
+    func repairBoard(_ plan: BoardRepair, check: () throws -> Void) throws {
+        guard canAcceptBackup, diagnostic != nil else { throw BackupProblem.changed }
+        let restored = try store.applyRepair(plan, check: check)
+        replaceLayout(restored, message: "복구한 배치를 확인했습니다.")
     }
 }

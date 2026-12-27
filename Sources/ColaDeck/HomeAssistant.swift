@@ -64,6 +64,7 @@ final class HomeAssistant: ObservableObject {
     /// The last `get_config`, answered or not. Asked at most once per refresh interval.
     private var unitRequest: Int?
     private var pending: [String: Pending] = [:]
+    var hasPendingAction: Bool { !pending.isEmpty }
     private var cooldown: [String: TimeInterval] = [:]
     /// How long a device request may stay without an answer or a confirming state.
     static let responseTimeout: TimeInterval = 8

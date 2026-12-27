@@ -21,6 +21,8 @@ struct EditorHistory {
     struct BoardChange {
         var before: Board
         var after: Board
+        /// Only a backup restore must recheck external targets on undo and redo (AC-058).
+        var isRestore = false
         /// The key to show after undo or redo.
         var slot: EditorSlot?
         /// Where that key was dropped. The input of both keys traded places as well.
@@ -345,6 +347,28 @@ struct LockGrants {
         case .ha(let binding)?: return binding.controlLocked
         case .preset(let preset)?: return preset.item.controlLocked
         default: return false
+        }
+    }
+}
+
+extension Board {
+    /// No file access. Navigation, media, URLs and shortcuts to the current app
+    /// have no disk target. Include unused lists since restore replaces the library.
+    var hasHistoryDiskTargets: Bool {
+        func needsDisk(_ action: LocalAction) -> Bool {
+            if case .shortcut(let binding) = action { return binding.target != .current }
+            return action.path != nil
+        }
+        for panel in pages + folderIDs {
+            for case let entry? in slots(panel) {
+                for case let .local(action)? in [entry.action, entry.longAction] where needsDisk(action) { return true }
+            }
+        }
+        return multis.contains { list in
+            list.steps.contains { step in
+                if case .local(let action, _) = step.command { return needsDisk(action) }
+                return false
+            }
         }
     }
 }

@@ -109,7 +109,7 @@ final class USBRecovery {
         func elapsed(at now: TimeInterval) -> TimeInterval { spent + (since.map { now - $0 } ?? 0) }
     }
 
-    static let enabledKey = "reconnectUSBAfterRemoval"
+    nonisolated static let enabledKey = "reconnectUSBAfterRemoval"
     static let limit: TimeInterval = 60
     static let maxOpens = 5
     static let interval: TimeInterval = 0.5

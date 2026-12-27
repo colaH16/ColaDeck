@@ -1,7 +1,7 @@
 import Foundation
 
 /// Backlight levels in percent. A preference of this Mac, not of the board.
-struct BrightnessSettings: Equatable, Sendable {
+struct BrightnessSettings: Equatable, Sendable, Codable {
     static let range = 1...100
 
     var enabled: Bool = false

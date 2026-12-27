@@ -128,7 +128,7 @@ struct Editor: View {
             }
             if let diagnostic = model.diagnostic {
                 Divider()
-                BoardFailureView(model: model, diagnostic: diagnostic)
+                BoardFailureView(model: model, diagnostic: diagnostic, device: device)
             } else {
                 board
             }
@@ -324,7 +324,7 @@ private struct EditorHeader: View {
         }
         .fixedSize()
         .accessibilityIdentifier("settings.menu")
-        .help("키 누르기, 기기와 자동 복구, 시작, 서비스 연결, AI 사용량, 권한, 가져오기를 설정하고 처음 사용 안내를 봅니다.")
+        .help("키 누르기, 기기와 자동 복구, 시작, 서비스 연결, AI 사용량, 권한, 가져오기, 백업과 복원을 설정하고 처음 사용 안내를 봅니다.")
     }
 }
 

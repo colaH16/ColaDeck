@@ -93,7 +93,7 @@ public struct FolderReference: Hashable, Sendable {
 /// but links never form a cycle. A folder without links is kept until it is deleted.
 /// Call `validated()` after decoding, before any other use.
 public struct Board: Codable, Equatable, Sendable {
-    private struct Panel: Codable, Equatable, Sendable {
+    struct Panel: Codable, Equatable, Sendable {
         let id: UUID
         var slots: [Entry?]
         /// Set for every folder, and never for a page.
@@ -704,6 +704,52 @@ public struct Board: Codable, Equatable, Sendable {
         self = try draft.validated()
     }
 
+    // MARK: - Restore
+
+    var restorePanels: [Panel] { panels }
+
+    /// A graph of possible entrances, without enumerating every path through shared folders.
+    var restoreEntrances: [UUID: Set<FolderReference>] {
+        let targets = Dictionary(uniqueKeysWithValues: panels.map { ($0.id, $0) })
+        var result: [UUID: Set<FolderReference>] = [:]
+        for panel in panels {
+            for (index, entry) in panel.slots.enumerated() {
+                for hold in [false, true] {
+                    guard let id = entry?.link(longPress: hold), let target = targets[id],
+                          Self.opensWhileLocked(entry, target, longPress: hold) else { continue }
+                    result[id, default: []].insert(FolderReference(page: panel.id, index: index, isLong: hold))
+                }
+            }
+        }
+        return result
+    }
+
+    /// Restore builds a complete graph before validation. Only the new pages may change
+    /// on append. In particular, setting their lock flags must not choose a new start.
+    func restoring(_ incoming: [Panel], pages order: [UUID], names: [UUID: String],
+                   locked: Set<UUID>, start: UUID?, lists: [MultiAction], appending: Bool) throws -> Board {
+        var draft = self
+        if appending {
+            try draft.add(incoming)
+            draft.appendPages(order)
+            draft.multis += lists
+        } else {
+            draft.panels = incoming
+            draft.multis = lists
+            draft.pageSettings?.hasLockedStart = start != nil
+            if let start { draft.lockedStart = start }
+        }
+        guard var settings = draft.pageSettings else { throw BoardError.invalidStructure }
+        let restored = Set(order)
+        for index in settings.pages.indices where restored.contains(settings.pages[index].id) {
+            let id = settings.pages[index].id
+            settings.pages[index].name = names[id] ?? ""
+            settings.pages[index].locked = locked.contains(id)
+        }
+        draft.pageSettings = settings
+        return try draft.validated()
+    }
+
     // MARK: - Multi-action edits
 
     /// Adds a multi-action, or replaces the one with the same ID for every key that runs it.
@@ -922,7 +968,7 @@ public struct Board: Codable, Equatable, Sendable {
         return valid
     }
 
-    private static func comparable(_ name: String) -> String {
+    static func comparable(_ name: String) -> String {
         name.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
     }
 

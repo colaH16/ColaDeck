@@ -1,7 +1,7 @@
 import Foundation
 
 /// How strongly press feedback stands out on the keys. A preference of this Mac, not of the board.
-enum FeedbackStrength: String, CaseIterable, Sendable {
+enum FeedbackStrength: String, CaseIterable, Sendable, Codable {
     case subtle, standard, strong
 
     static let key = "feedbackStrength"

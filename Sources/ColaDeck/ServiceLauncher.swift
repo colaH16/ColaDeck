@@ -36,6 +36,7 @@ final class ServiceLauncher {
     private let launch: (URL) async throws -> Void
     private let session: () -> ConsoleSession
     private var pending: [DeckService: Task<Void, Never>] = [:]
+    var hasPendingAction: Bool { !pending.isEmpty }
     var notice: ((String) -> Void)?
 
     init(running: @escaping (DeckService) -> Bool = {

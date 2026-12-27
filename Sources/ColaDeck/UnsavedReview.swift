@@ -139,7 +139,7 @@ struct HistoryWarningSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("잠금 중 권한을 되살릴까요?", systemImage: "lock.trianglebadge.exclamationmark.fill")
+            Label(model.historyHasTargetWarnings ? "복원 대상과 권한을 확인하세요" : "잠금 중 권한을 되살릴까요?", systemImage: "lock.trianglebadge.exclamationmark.fill")
                 .font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
             ScrollView(.vertical) {
@@ -151,7 +151,7 @@ struct HistoryWarningSheet: View {
                 Spacer()
                 Button("취소", role: .cancel) { model.cancelHistory() }
                     .keyboardShortcut(.cancelAction)
-                Button("권한 되살리기") { model.confirmHistory() }
+                Button(model.historyHasTargetWarnings ? "확인 후 적용" : "권한 되살리기") { model.confirmHistory() }
                     .buttonStyle(.borderedProminent)
             }
         }

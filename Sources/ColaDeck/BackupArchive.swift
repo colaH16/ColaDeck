@@ -1,0 +1,383 @@
+import CryptoKit
+import Foundation
+
+enum BackupKind: String, Codable, Sendable { case automatic, manual, protection }
+
+struct BackupPolicy: Equatable, Sendable {
+    var localCount = 50
+    var localDays = 30
+    var folder: URL? = nil
+    var folderCount = 50
+    var folderDays = 30
+    var encrypted = true
+}
+
+struct BackupEntry: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let date: Date
+    let kind: BackupKind
+    let url: URL
+}
+
+struct BackupRead: Equatable, Sendable {
+    let payload: BackupPayload
+    let id: UUID
+    let trusted: Bool
+    let digest: Data
+    let date: Date
+}
+
+struct BackupStatus: Equatable, Sendable {
+    let entries: [BackupEntry]
+    let pending: Int
+    let oldestPending: Date?
+    let pendingSince: Date?
+    let requiresPassword: Bool
+    let localBytes: Int64
+    let folderBytes: Int64
+    let lastExport: Date?
+    let missed: Int
+    let firstMissed: Date?
+    let lastMissed: Date?
+    var newest: BackupEntry? { entries.first }
+}
+
+/// The catalog lives exclusively in Application Support. Neither a filename nor any
+/// metadata supplied by an imported backup confers trust or permission to prune.
+actor BackupArchive {
+    private struct Receipt: Codable {
+        let digest: Data
+        let size: Int64
+
+        init(_ data: Data) {
+            digest = Data(SHA256.hash(data: data))
+            size = Int64(data.count)
+        }
+    }
+
+    private struct Record: Codable {
+        let id: UUID
+        let date: Date
+        let kind: BackupKind
+        var local: Receipt?
+        var destination: String?
+        let encrypted: Bool
+        var exported: Receipt?
+        var alternateID: UUID?
+        var exportName: String { (alternateID ?? id).uuidString + ".coladeckbackup" }
+
+        var name: String { id.uuidString + ".coladeckbackup" }
+        var pending: Bool { destination != nil && exported == nil }
+
+        func entry(in root: URL) -> BackupEntry {
+            BackupEntry(id: id, date: date, kind: kind, url: root.appending(path: name))
+        }
+    }
+
+    private struct Delivery: Codable {
+        var lastExport: Date?
+        var pendingSince: Date?
+        var missed = 0
+        var firstMissed: Date?
+        var lastMissed: Date?
+
+        mutating func miss(_ date: Date) {
+            missed += 1
+            firstMissed = min(firstMissed ?? date, date)
+            lastMissed = max(lastMissed ?? date, date)
+        }
+    }
+
+    private struct Catalog: Codable {
+        var version = 1
+        var device = UUID()
+        var records: [Record] = [] // newest first, including saves in the same clock tick
+        var deliveries: [String: Delivery] = [:]
+
+        func write(to directory: BackupDirectory) throws {
+            try directory.write(JSONEncoder().encode(self), name: "catalog.json", replace: true)
+        }
+    }
+
+    nonisolated let root: URL
+    private let vault: any BackupVault
+    private let now: @Sendable () -> Date
+    private let beforeExport: @Sendable () -> Void
+    private var inFlight = Set<UUID>()
+    private var destinations = Set<String>()
+    private var retentionRevision = UUID()
+
+    func policyWillChange() { retentionRevision = UUID() }
+    private let queue = DispatchSerialQueue(label: "com.github.colaH16.ColaDeck.backups")
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    init(root: URL, vault: any BackupVault = BackupKeychain(), now: @escaping @Sendable () -> Date = { Date() },
+         beforeExport: @escaping @Sendable () -> Void = {}) {
+        self.beforeExport = beforeExport
+        self.root = root
+        self.vault = vault
+        self.now = now
+    }
+
+    func loadPassword() throws -> String { try vault.load() }
+    func storePassword(_ password: String) throws { try vault.store(password) }
+    func deletePassword() throws { try vault.delete() }
+
+    private func catalog(_ directory: BackupDirectory) throws -> Catalog {
+        guard let data = try directory.bytes("catalog.json") else { return Catalog() }
+        let catalog = try JSONDecoder().decode(Catalog.self, from: data)
+        guard catalog.version == 1 else { throw BackupArchiveError.unsupported }
+        return catalog
+    }
+
+    // Provider I/O may stall indefinitely. Leave the local actor free to record saves,
+    // including when the first read on launch races a pending export.
+    private static func providerIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(with: Result { try work() })
+            }
+        }
+    }
+
+    private static func decode(_ url: URL, password: String?) throws -> (BackupDocument, Data) {
+        let directory = try BackupDirectory(url.deletingLastPathComponent())
+        guard let data = try directory.bytes(url.lastPathComponent) else { throw BackupArchiveError.invalid }
+        let document = try BackupDocument.decode(BackupDocument.open(data, password: password))
+        return (document, Receipt(data).digest)
+    }
+
+    func read(_ url: URL, password: String?) async throws -> BackupRead {
+        // External file providers may never complete. Bound the preview and final
+        // read without waiting for a stuck file descriptor on cancellation.
+        let input = AsyncThrowingStream<(BackupDocument, Data), Error> { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    continuation.yield(try Self.decode(url, password: password))
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) {
+                continuation.finish(throwing: BackupArchiveError.storage)
+            }
+        }
+        var iterator = input.makeAsyncIterator()
+        guard let (document, digest) = try await iterator.next() else { throw CancellationError() }
+        let index = try? catalog(BackupDirectory(root))
+        let trusted = index?.records.contains {
+            $0.id == document.id && ($0.local?.digest == digest || $0.exported?.digest == digest)
+        } == true
+        return BackupRead(payload: document.payload, id: document.id, trusted: trusted, digest: digest, date: document.date)
+    }
+
+    func status(policy: BackupPolicy) throws -> BackupStatus {
+        let index = try catalog(BackupDirectory(root, create: true))
+        let local = index.records.filter { $0.local != nil }
+        let folder = policy.folder?.path(percentEncoded: false)
+        let copies = index.records.filter { $0.destination != nil && $0.destination == folder }
+        let pending = copies.filter(\.pending)
+        let delivery = index.deliveries[folder ?? ""] ?? Delivery()
+        return BackupStatus(
+            entries: local.map { $0.entry(in: root) }, pending: pending.count, oldestPending: pending.last?.date,
+            pendingSince: delivery.pendingSince ?? pending.last?.date,
+            requiresPassword: !pending.isEmpty && (policy.encrypted || pending.contains(where: \.encrypted)),
+            localBytes: local.reduce(0) { $0 + ($1.local?.size ?? 0) },
+            folderBytes: copies.reduce(0) { $0 + ($1.exported?.size ?? 0) },
+            lastExport: delivery.lastExport, missed: delivery.missed,
+            firstMissed: delivery.firstMissed, lastMissed: delivery.lastMissed)
+    }
+
+    @discardableResult
+    func save(_ payload: BackupPayload, kind: BackupKind, policy: BackupPolicy, protecting: UUID? = nil) throws -> BackupEntry {
+        let local = try BackupDirectory(root, create: true)
+        try local.lock()
+        var index = try catalog(local)
+        let document = BackupDocument(id: UUID(), date: now(), kind: kind, payload: payload)
+        let data = try document.encode()
+        let record = Record(id: document.id, date: document.date, kind: kind, local: Receipt(data),
+                            destination: kind == .protection ? nil : policy.folder?.path(percentEncoded: false),
+                            encrypted: policy.encrypted)
+        try local.write(data, name: record.name)
+        index.records.insert(record, at: 0)
+        if let folder = record.destination {
+            // Rotating the oldest item must not postpone a scheduled flush.
+            if index.deliveries[folder]?.pendingSince == nil {
+                index.deliveries[folder, default: Delivery()].pendingSince = record.date
+            }
+            // A queued copy is pinned locally until delivered or outside folder retention.
+            let keep = retained(index.records.filter { $0.destination == folder },
+                                count: policy.folderCount, days: policy.folderDays, today: document.date)
+            for i in index.records.indices {
+                let old = index.records[i]
+                guard old.pending, old.destination == folder, !inFlight.contains(old.id), !keep.contains(old.id) else { continue }
+                index.deliveries[folder, default: Delivery()].miss(old.date)
+                index.records[i].destination = nil
+            }
+        }
+        let expired = rotateLocal(&index, policy: policy, today: document.date, protecting: protecting)
+        try index.write(to: local)
+        Self.prune(expired, in: local)
+        return record.entry(in: root)
+    }
+
+    private struct Batch: Sendable {
+        var completed: [UUID: (receipt: Receipt, alternate: UUID?)] = [:]
+        var failure: (any Error)?
+    }
+
+    func flush(policy: BackupPolicy, password: String?) async throws {
+        guard let url = policy.folder else { return }
+
+        let revision = retentionRevision
+        let snapshot = try catalog(BackupDirectory(root))
+        let folder = url.path(percentEncoded: false)
+        let pending = snapshot.records.filter { $0.destination == folder && $0.pending }
+        guard !pending.isEmpty else { return }
+        guard destinations.insert(folder).inserted else { throw BackupArchiveError.storage }
+        let ids = Set(pending.map(\.id))
+        inFlight.formUnion(ids)
+        defer {
+            inFlight.subtract(ids)
+            destinations.remove(folder)
+        }
+        let device = snapshot.device
+        let batch = try await Self.providerIO { [root, beforeExport] in
+            let local = try BackupDirectory(root)
+            let target = try BackupDirectory(url).device(device)
+            var batch = Batch()
+            for item in pending {
+                do {
+                    beforeExport()
+                    batch.completed[item.id] = try Self.export(item, local: local, target: target,
+                        encrypted: policy.encrypted || item.encrypted, password: password)
+                } catch {
+                    batch.failure = error
+                }
+            }
+            return batch
+        }
+        if !batch.completed.isEmpty {
+            let expired = try merge(batch, device: device, folder: folder, policy: policy,
+                                    revision: revision, newest: snapshot.records.first?.id)
+            if !expired.isEmpty {
+                // Cleanup is best effort. Delivery was already verified and committed.
+                try? await Self.providerIO {
+                    Self.prune(expired, in: try BackupDirectory(url).device(device))
+                }
+            }
+        }
+        if let failure = batch.failure { throw failure }
+    }
+
+    /// Rebase the delivery receipts onto the latest local catalog under a short lock.
+    /// Never carry that lock (or a mutable catalog) across a suspension.
+    private func merge(_ batch: Batch, device: UUID, folder: String, policy: BackupPolicy,
+                       revision: UUID, newest: UUID?) throws -> [(String, Receipt)] {
+        let local = try BackupDirectory(root)
+        try local.lock()
+        var index = try catalog(local)
+        guard index.device == device else { throw BackupArchiveError.storage }
+        var verified: UUID?
+        for i in index.records.indices {
+            let item = index.records[i]
+            guard item.destination == folder, item.pending, let result = batch.completed[item.id] else { continue }
+            index.records[i].exported = result.receipt
+            index.records[i].alternateID = result.alternate
+            if verified == nil { verified = item.id }
+        }
+        guard let verified else { throw BackupArchiveError.storage }
+        let date = now()
+        index.deliveries[folder, default: Delivery()].lastExport = date
+        let copies = index.records.filter { $0.destination == folder }
+        let remaining = copies.filter(\.pending)
+        if !remaining.contains(where: { inFlight.contains($0.id) }) {
+            index.deliveries[folder]?.pendingSince = remaining.last?.date
+        }
+        // A delayed completion may acknowledge its own files, but must not prune
+        // under superseded settings or across a concurrent save or restore.
+        guard retentionRevision == revision, index.records.first?.id == newest else {
+            try index.write(to: local)
+            return []
+        }
+        var keep = retained(copies.filter { $0.exported != nil },
+                            count: policy.folderCount, days: policy.folderDays, today: date)
+        keep.insert(verified)
+        var expired: [(String, Receipt)] = []
+        for i in index.records.indices {
+            let item = index.records[i]
+            guard item.destination == folder, let receipt = item.exported, !keep.contains(item.id) else { continue }
+            expired.append((item.exportName, receipt))
+            index.records[i].destination = nil
+            index.records[i].exported = nil
+        }
+        let released = rotateLocal(&index, policy: policy, today: date, protecting: verified, keepProtections: true)
+        try index.write(to: local)
+        Self.prune(released, in: local)
+        return expired
+    }
+
+    private static func export(_ item: Record, local: BackupDirectory, target: BackupDirectory,
+                               encrypted: Bool, password: String?) throws -> (Receipt, UUID?) {
+        guard let bytes = try local.bytes(item.name), Receipt(bytes).digest == item.local?.digest,
+              try BackupDocument.decode(bytes).id == item.id else { throw BackupArchiveError.invalid }
+        var alternate: UUID?
+        if let existing = try target.bytes(item.name) {
+            // An interruption may have left a complete copy with a previous password.
+            // Only adopt an exact match. Otherwise leave it untouched and publish under a fresh name.
+            if (existing != bytes) == encrypted,
+               (try? BackupDocument.open(existing, password: password)) == bytes {
+                return (Receipt(existing), nil)
+            }
+            alternate = UUID()
+        }
+        let data = encrypted ? try BackupDocument.seal(bytes, password: password) : bytes
+        try target.write(data, name: (alternate ?? item.id).uuidString + ".coladeckbackup")
+        return (Receipt(data), alternate)
+    }
+
+    private func rotateLocal(_ index: inout Catalog, policy: BackupPolicy, today: Date,
+                             protecting verified: UUID? = nil, keepProtections: Bool = false) -> [(String, Receipt)] {
+        let copies = index.records.filter { $0.local != nil }
+        let keep = retained(copies, count: policy.localCount, days: policy.localDays, today: today)
+        var expired: [(String, Receipt)] = []
+        for i in index.records.indices {
+            let item = index.records[i]
+            if keepProtections && item.kind == .protection { continue }
+            guard let receipt = item.local, !item.pending, item.id != verified, !keep.contains(item.id) else { continue }
+            expired.append((item.name, receipt))
+            index.records[i].local = nil
+        }
+        index.records.removeAll { $0.local == nil && $0.exported == nil }
+        return expired
+    }
+
+    private func retained(_ copies: [Record], count: Int, days: Int, today: Date) -> Set<UUID> {
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: today)
+        var dates = Set<Date>()
+        var recent = max(1, count), protections = 5
+        var keep = Set<UUID>()
+        for record in copies {
+            switch record.kind {
+            case .manual:
+                keep.insert(record.id)
+            case .protection:
+                if protections > 0 { keep.insert(record.id); protections -= 1 }
+            case .automatic:
+                let day = calendar.startOfDay(for: record.date)
+                let age = calendar.dateComponents([.day], from: day, to: start).day ?? Int.max
+                let daily = days > 0 && age < days && dates.insert(day).inserted
+                if recent > 0 || daily { keep.insert(record.id) }
+                if recent > 0 { recent -= 1 }
+            }
+        }
+        return keep
+    }
+
+    private static func prune(_ expired: [(String, Receipt)], in directory: BackupDirectory) {
+        for (name, receipt) in expired {
+            // A failed cleanup leaves an extra file. It cannot invalidate a committed backup.
+            try? directory.prune(name, digest: receipt.digest)
+        }
+    }
+}

@@ -498,6 +498,27 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     /// Kept here with the model, so that closing the window loses nothing.
     let editorSession = EditorSession()
+    let backups = BackupCoordinator(archive: BackupArchive(root:
+        URL.applicationSupportDirectory.appending(path: "ColaDeck/Backups", directoryHint: .isDirectory)))
+
+    private func startBackups() {
+        backups.available = { [weak self] in
+            guard let self else { return false }
+            return !isTerminating && !stopping && multiRunner.key == nil && pressed.isEmpty
+                && keys.press == nil && !discord.hasPress && !obs.hasPress && !home.hasPendingAction
+                && !obs.state.recordBusy && !obs.state.bufferBusy && !launcher.hasPendingAction
+                && !editorSession.isUnfinished(in: editor)
+        }
+        backups.didRestore = { [weak self] old, new in
+            guard let self else { return }
+            if old.usbRecovery != new.usbRecovery { setRecoveryEnabled(new.usbRecovery) }
+            if old.brightness != new.brightness { _ = applyBrightness(new.brightness) }
+            if old.feedback != new.feedback { NotificationCenter.default.post(name: FeedbackStrength.changed, object: nil) }
+        }
+        backups.warningsEnabled = true
+        backups.start(editor)
+        recoveryEnabled = USBRecovery.isEnabled(in: .standard)
+    }
     let menuBar = MenuBarController()
     private let quitGuard = QuitGuard.alerts()
     private var isReviewingQuit = false
@@ -565,6 +586,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         launcher.notice = { [weak self] message in self?.status = message }
         menuBar.install(for: self)
         // Load the board before anything else can start.
+        startBackups()
         protection = editor.$diagnostic.sink { [weak self] failure in
             guard let self else { return }
             if failure != nil {
@@ -678,11 +700,12 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         worker.stop()
     }
 
-    @objc private func screenLocked() { sessionWatch.observe(.locked) }
-    @objc private func screenUnlocked() { sessionWatch.observe(.unlocked) }
-    @objc private func leavingSession() { sessionWatch.observe(.unknown) }
+    @objc private func screenLocked() { backups.locked(); sessionWatch.observe(.locked) }
+    @objc private func screenUnlocked() { sessionWatch.observe(.unlocked); backups.notify() }
+    @objc private func leavingSession() { backups.locked(); sessionWatch.observe(.unknown) }
 
     @objc private func sleeping() {
+        backups.locked()
         worker?.suspend(true)
         sessionWatch.observe(.unknown)
         recovery.sleep(true)
@@ -723,7 +746,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         cancelMulti()
         quotaBoard = nil
         quotaFollower.follow(nil)
-        guard discord.needsShutdown else { return .terminateNow }
+        backups.preferencesChanged()
+        guard discord.needsShutdown || backups.writing else { return .terminateNow }
         discord.disconnect()
         Task { @MainActor in
             let deadline = ContinuousClock.now + .seconds(5)
@@ -737,6 +761,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                 alert.addButton(withTitle: "종료")
                 alert.runModal()
             }
+            await backups.prepareToQuit()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

@@ -25,7 +25,7 @@ struct SettingsHubTests {
 
     @Test func sectionsKeepTheirOrder() {
         #expect(SettingsSection.allCases.map(\.title)
-            == ["일반", "Stream Deck", "시작", "연결", "AI 사용량", "권한", "가져오기", "처음 사용"])
+            == ["일반", "Stream Deck", "시작", "연결", "AI 사용량", "권한", "가져오기", "백업 및 복원", "처음 사용"])
         // Other settings point to these names.
         for name in ["시작 설정", "연결 설정", "AI 사용량 설정"] {
             #expect(SettingsSection.allCases.contains { $0.menuTitle.hasPrefix(name) }, "\(name)")

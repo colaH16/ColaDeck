@@ -4,6 +4,8 @@ import SwiftUI
 struct BoardFailureView: View {
     @ObservedObject var model: EditorModel
     let diagnostic: BoardDiagnostic
+    var device: DeckController? = nil
+    @State private var restoring = false
     var copier = DiagnosticCopier.system
 
     @State private var unlocked = false
@@ -18,6 +20,12 @@ struct BoardFailureView: View {
             Text("모든 키 동작과 배치 저장을 중지했습니다. 이전 배치나 예시 배치로 대신 실행하지 않습니다.")
                 .fixedSize(horizontal: false, vertical: true)
             if unlocked {
+                if let device {
+                    Button("백업에서 복구…", systemImage: "clock.arrow.circlepath") { restoring = true }
+                        .sheet(isPresented: $restoring) {
+                            SettingsHub(model: model, device: device, section: .backups)
+                        }
+                }
                 details
             } else {
                 Text("Mac 잠금을 해제하면 진단 내용이 표시됩니다.").foregroundStyle(.secondary)

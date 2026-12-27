@@ -30,7 +30,8 @@ public enum BoardStoreError: LocalizedError, Equatable, Sendable {
 /// - ColaDeck processes exclude each other with a folder lock. Other programs do not take it,
 ///   so the bytes are compared again right before the rename. A write that lands between
 ///   those two calls cannot be detected.
-/// - A failure after the rename does not roll back, since that could undo a newer write.
+/// - Ordinary writes don't roll back after rename. A confirmed repair keeps the original
+///   inode available to undo its exchange if verification fails without another write.
 public struct BoardStore: Sendable {
     private struct Source {
         let url: URL
@@ -200,9 +201,12 @@ public struct BoardStore: Sendable {
     /// The name is derived from the contents, so retrying a failed migration reuses the backup
     /// instead of adding another. A file with that name but other contents is an error.
     private func backUp(_ source: Source, folder: Int32) throws -> URL {
-        let data = source.stored.data
+        try preserve(source.stored.data, name: "\(source.url.lastPathComponent).v\(source.stored.version)", folder: folder)
+    }
+
+    private func preserve(_ data: Data, name: String, folder: Int32) throws -> URL {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let name = "\(source.url.lastPathComponent).v\(source.stored.version)-\(digest).backup"
+        let name = "\(name)-\(digest).backup"
         let backup = url.deletingLastPathComponent().appending(path: name)
         if try Self.bytes(at: backup) == nil {
             // Written elsewhere first, so a crash cannot leave a partial file under this name.
@@ -296,6 +300,7 @@ public struct BoardStore: Sendable {
             try? FileManager.default.removeItem(at: staged)
             throw BoardStoreError.unverifiedWrite
         }
+        BoardRepair.recordProof(of: data, at: staged)
         return (staged, data)
     }
 
@@ -333,5 +338,89 @@ public struct BoardStore: Sendable {
 
     private static func posixError(_ code: Int32) -> POSIXError {
         POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+}
+
+extension BoardStore {
+    /// Inspection only. In particular, don't call load(), which could migrate a file.
+    public func planRepair(
+        from backup: Board, trusted: Bool, source: BoardRepair.Source? = nil, full: Bool = false
+    ) throws -> BoardRepair {
+        try checkLocation()
+        let original = try damagedFile()
+        return try BoardRepair.plan(
+            original: original, backup: backup.validated(), trusted: trusted, source: source, full: full
+        )
+    }
+
+    private func damagedFile() throws -> BoardRepair.Original {
+        let file: URL
+        let data: Data
+        if let bytes = try Self.bytes(at: url) {
+            file = url
+            data = bytes
+        } else if let bytes = try Self.bytes(at: legacyURL, limit: Self.legacySizeLimit) {
+            file = legacyURL
+            data = bytes
+        } else {
+            throw BoardStoreError.conflict
+        }
+        do {
+            _ = try file == url ? StoredBoard(board: data) : StoredBoard(layout: data)
+            throw BoardStoreError.conflict
+        } catch let failure as BoardMigrationFailure {
+            guard let version = failure.sourceVersion, ["damaged", "invalidContent"].contains(failure.code),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (root["version"] as? Int) == version else { throw failure }
+            return BoardRepair.Original(url: file, data: data, proof: BoardRepair.proof(at: file),
+                                        version: version, location: failure.location)
+        }
+    }
+
+    /// Called only after confirmation. The caller keeps the editor stopped until this returns,
+    /// then starts a new editing session without the damaged file in its history.
+    public func applyRepair(_ plan: BoardRepair, check: () throws -> Void) throws -> Board {
+        try checkLocation()
+        guard let board = plan.board else { throw BoardStoreError.conflict }
+        return try exclusively { folder in
+            try check()
+            let original = plan.original
+            guard try damagedFile() == original else { throw BoardStoreError.conflict }
+            let copy = try preserve(original.data, name: "\(original.url.lastPathComponent).damaged", folder: folder)
+            let staged = try writeStaged(board.validated())
+            var cleanup = true
+            defer { if cleanup { try? FileManager.default.removeItem(at: staged.url) } }
+            try beforeCommit()
+            try Self.verifyBackup(at: copy, matches: original.data)
+            guard try Self.bytes(at: staged.url) == staged.data,
+                  BoardRepair.proof(at: original.url) == original.proof else { throw BoardStoreError.conflict }
+            let swap = original.url == url
+            try check()
+            guard try Self.bytes(at: original.url) == original.data else { throw BoardStoreError.conflict }
+            // v1 remains in layout.json. For board.json the original inode stays available
+            // until we have re-read the replacement and rechecked the unlocked session.
+            try Self.rename(staged.url, to: url, flags: UInt32(swap ? RENAME_SWAP : RENAME_EXCL))
+            cleanup = false
+            do {
+                guard try Self.bytes(at: swap ? staged.url : legacyURL) == original.data,
+                      let data = try Self.bytes(at: url), data == staged.data,
+                      let loaded = try? StoredBoard(board: data), loaded.board == board else {
+                    throw BoardStoreError.unverifiedWrite
+                }
+                try check()
+                cleanup = swap
+                return loaded.board
+            } catch {
+                // Never overwrite another writer's data. If rollback itself cannot run,
+                // keep both the protected copy and the original inode.
+                guard try Self.bytes(at: url) == staged.data,
+                      try !swap || Self.bytes(at: staged.url) == original.data else {
+                    throw BoardStoreError.conflict
+                }
+                try Self.rename(url, to: staged.url, flags: UInt32(swap ? RENAME_SWAP : RENAME_EXCL))
+                cleanup = true
+                throw error
+            }
+        }
     }
 }

@@ -7,7 +7,7 @@ import SwiftUI
 // MARK: - Sections
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, deck, startup, connections, quota, permissions, importing, firstUse
+    case general, deck, startup, connections, quota, permissions, importing, backups, firstUse
 
     var id: Self { self }
 
@@ -20,6 +20,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .quota: "AI 사용량"
         case .permissions: "권한"
         case .importing: "가져오기"
+        case .backups: "백업 및 복원"
         case .firstUse: "처음 사용"
         }
     }
@@ -34,6 +35,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .quota: "AI 사용량 설정…"
         case .permissions: "권한…"
         case .importing: "Elgato 설정 가져오기…"
+        case .backups: "백업 및 복원…"
         case .firstUse: "처음 사용 안내…"
         }
     }
@@ -47,6 +49,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .quota: "chart.bar"
         case .permissions: "lock.shield"
         case .importing: "square.and.arrow.down"
+        case .backups: "clock.arrow.circlepath"
         case .firstUse: "sparkles"
         }
     }
@@ -134,6 +137,11 @@ extension SettingsSection {
                           note: "기존 페이지는 그대로 두고 끝에 새 페이지를 추가합니다."),
              SettingsFact(title: "표시 전용으로 해결", effect: .immediate, storage: .layout,
                           note: "확인할 목록에서만 뺍니다. 키 모양과 잠금 설정은 그대로입니다.")]
+        case .backups:
+            [SettingsFact(title: "자동 백업과 저장 위치", effect: .onApply, storage: .mac,
+                          note: "배치는 이 Mac에 유지합니다. 지정 폴더에는 사본만 저장하며 자동 병합하지 않습니다."),
+             SettingsFact(title: "복원", effect: .onConfirm, storage: .layout,
+                          note: "미리 본 항목만 적용합니다. 계정, macOS 권한과 키체인은 옮기지 않습니다.")]
         case .firstUse:
             [SettingsFact(title: "편집 화면의 안내 표시", effect: .immediate, storage: .mac,
                           note: "숨겨도 ‘설정 > 처음 사용’에서 언제든 다시 볼 수 있습니다.")]
@@ -394,11 +402,18 @@ struct SettingsHub: View {
             HStack(spacing: 0) {
                 sidebar.frame(width: 180)
                 Divider()
-                Form {
-                    detail
-                    factsSection
+                Group {
+                    if navigation.section == .backups {
+                        BackupSettings(coordinator: device.backups, model: model,
+                                       session: device.editorSession, facts: factsSection)
+                    } else {
+                        Form {
+                            detail
+                            factsSection
+                        }
+                        .formStyle(.grouped)
+                    }
                 }
-                .formStyle(.grouped)
                 .id(navigation.section)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -472,6 +487,7 @@ struct SettingsHub: View {
         case .quota: quota
         case .permissions: permissions
         case .importing: importing
+        case .backups: EmptyView() // Has its own form to host the restore sheet.
         case .firstUse: firstUse
         }
     }

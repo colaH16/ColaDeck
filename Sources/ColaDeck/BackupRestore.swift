@@ -1,0 +1,143 @@
+import DeckCore
+import Foundation
+
+struct RestoreOptions: Equatable {
+    enum Scope: String, CaseIterable {
+        case none = "설정만"
+        case selected = "페이지 추가"
+        case full = "전체 교체"
+    }
+    var scope = Scope.selected
+    var pages = Set<UUID>()
+    var groups = Set<BackupGeneral.Group>()
+    var display = false
+    var dynamic = false
+    var execution = false
+    var selection: Set<UUID>? {
+        switch scope {
+        case .none: []
+        case .selected: pages
+        case .full: nil
+        }
+    }
+}
+
+/// A preview owns the approved bytes' decoded values. Never regenerate page IDs during apply.
+struct RestorePreview {
+    let url: URL
+    let file: BackupRead
+    let before: BackupPayload
+    let after: BackupPayload
+    let plan: BoardRestore?
+    let repair: BoardRepair?
+
+    var targets: [String] = []
+
+    func targetWarnings() -> [String] {
+        guard file.trusted, before.board != after.board else { return [] }
+        return BackupTargetCheck.warnings(in: after.board)
+    }
+
+    var summary: String { repair?.summary ?? plan?.summary ?? "" }
+    var different: Bool { repair?.board != nil || before != after }
+
+    static func normal(url: URL, file: BackupRead, before: BackupPayload, choice: RestoreOptions) throws -> Self {
+        try file.payload.validate()
+        let result = try BoardRestore.plan(current: before.board, backup: file.payload.board,
+            pages: choice.selection, trusted: file.trusted, allowDisplay: choice.display,
+            allowDynamic: choice.dynamic, allowExecution: choice.execution)
+        let settings = before.settings.replacing(choice.groups, from: file.payload.settings)
+        return Self(url: url, file: file, before: before,
+                    after: BackupPayload(board: result.board, settings: settings), plan: result, repair: nil)
+    }
+
+    static func damaged(url: URL, file: BackupRead, before: BackupPayload, store: BoardStore,
+                        source: BoardRepair.Source?, full: Bool) throws -> Self {
+        let repair = try store.planRepair(from: file.payload.board, trusted: file.trusted, source: source, full: full)
+        let next = BackupPayload(board: repair.board ?? before.board, settings: before.settings)
+        return Self(url: url, file: file, before: before, after: next, plan: nil, repair: repair)
+    }
+}
+
+extension BackupCoordinator {
+    func read(_ url: URL, password supplied: String) async throws -> BackupRead {
+        guard session() == .unlocked else { throw BackupProblem.locked }
+        // Local copies don't need the keychain; ask only after detecting an encrypted envelope.
+        do { return try await archive.read(url, password: nil) }
+        catch BackupArchiveError.password {
+            guard let value = try await password(supplied) else { throw BackupProblem.password }
+            return try await archive.read(url, password: value)
+        }
+    }
+
+    func apply(_ preview: RestorePreview, to model: EditorModel, password: String) async throws {
+        try beginRestore()
+        defer { endRestore() }
+        let epoch = lockEpoch
+        func check() throws {
+            guard epoch == lockEpoch else { throw BackupProblem.locked }
+            guard !Task.isCancelled, session() == .unlocked else { throw BackupProblem.locked }
+            guard available() else { throw BackupProblem.busy }
+            guard model.canAcceptBackup, model.layout == preview.before.board,
+                  (model.diagnostic != nil) == (preview.repair != nil) else { throw BackupProblem.changed }
+        }
+        try check()
+        guard preview.different else { throw BackupProblem.noChange }
+        await finishWrites()
+        try check()
+        if preview.repair == nil {
+            guard BackupPreferenceRepair.damagedGroups(in: defaults).isEmpty else { throw BackupProblem.settings }
+            guard BackupGeneral(defaults) == preview.before.settings,
+                  try model.store.load() == preview.before.board else { throw BackupProblem.changed }
+            do {
+                try await archive.save(preview.before, kind: .protection, policy: options.policy,
+                                       protecting: preview.file.id)
+            }
+            catch { throw BackupProblem.protection }
+        }
+        let warnings = await Task.detached(priority: .userInitiated) { preview.targetWarnings() }.value
+        guard warnings == preview.targets else { throw BackupProblem.changed }
+        guard preview.repair != nil || BackupPreferenceRepair.damagedGroups(in: defaults).isEmpty else {
+            throw BackupProblem.settings
+        }
+        guard try await read(preview.url, password: password) == preview.file,
+              BackupGeneral(defaults) == preview.before.settings else { throw BackupProblem.changed }
+        try check()
+        if let repair = preview.repair {
+            guard repair.board != nil else { throw BackupProblem.source }
+            try model.repairBoard(repair, check: check)
+        } else {
+            installing = true
+            defer { installing = false }
+            try BackupTransaction.commit(defaults: defaults, before: preview.before, after: preview.after) {
+                try check()
+                try model.restoreBoard(preview.after.board, replacing: preview.before.board)
+            }
+            didRestore(preview.before.settings, preview.after.settings)
+        }
+        message = preview.repair == nil ? "선택한 항목을 복원했습니다." : "손상된 원본을 보관하고 복구한 배치를 확인했습니다."
+        endRestore()
+        capture(model.layout, force: true)
+    }
+
+    func fixSetting(_ plan: BackupPreferenceRepair, file: BackupRead, url: URL,
+                    password: String, model: EditorModel) async throws {
+        try beginRestore()
+        defer { endRestore() }
+        let epoch = lockEpoch
+        func check() throws {
+            guard !Task.isCancelled, session() == .unlocked, epoch == lockEpoch else { throw BackupProblem.locked }
+            guard available(), !model.isProtected, model.canAcceptBackup else { throw BackupProblem.busy }
+        }
+        try check()
+        await finishWrites()
+        guard try await read(url, password: password) == file,
+              try BackupPreferenceRepair.plans(defaults: defaults, from: file.payload.settings).contains(plan)
+        else { throw BackupProblem.changed }
+        try plan.apply(defaults: defaults, folder: archive.root.appending(path: "DamagedSettings"), check: check)
+        didRestore(plan.before, plan.after)
+        message = "손상된 설정 원본을 보관하고 선택한 항목을 복구했습니다."
+        endRestore()
+        capture(model.layout, force: true)
+    }
+}
