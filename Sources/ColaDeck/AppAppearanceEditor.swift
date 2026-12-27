@@ -29,18 +29,24 @@ extension TileDraft {
 
 /// Keep a delayed result tied to both the selected slot and the fields it would replace.
 struct AppearancePick: Equatable {
-    let scope: ModeScope
+    let scope: TargetPickScope
     let draft: TileDraft
     let path: String
 
     @MainActor init(in model: EditorModel, path: String) {
-        scope = model.modeScope
+        scope = model.pickScope
         draft = model.draft
         self.path = path
     }
 
     @MainActor func isCurrent(in model: EditorModel) -> Bool {
-        !model.readOnly && scope == model.modeScope && draft == model.draft
+        !model.readOnly && scope == model.pickScope && draft == model.draft
+    }
+
+    /// Both the panel and Finder start the same asynchronous inspection.
+    @MainActor func selecting(_ url: URL, in model: EditorModel) -> AppearancePick? {
+        guard isCurrent(in: model), case .app(let path)? = LocalKind.app.action(for: url) else { return nil }
+        return AppearancePick(in: model, path: path)
     }
 
     @MainActor static func choose(in model: EditorModel, message: String) -> AppearancePick? {
@@ -51,9 +57,8 @@ struct AppearancePick: Equatable {
         panel.directoryURL = URL(filePath: "/Applications", directoryHint: .isDirectory)
         panel.prompt = "선택"
         panel.message = message
-        guard panel.runModal() == .OK, let url = panel.url, url.isFileURL,
-              previous.isCurrent(in: model) else { return nil }
-        return AppearancePick(in: model, path: url.path)
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return previous.selecting(url, in: model)
     }
 
     func inspect() async -> AppTarget? {
@@ -68,6 +73,7 @@ struct AppIconEditor: View {
     @State private var failed = false
 
     var body: some View {
+        let origin = AppearancePick(in: model, path: "")
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 if let current = model.draft.appIcon {
@@ -80,6 +86,12 @@ struct AppIconEditor: View {
                     failed = false
                 }
                 .disabled(pick != nil)
+            }
+            .finderDrop(kind: .app, enabled: !model.readOnly && pick == nil, scope: origin) { url in
+                guard pick == nil, let dropped = origin.selecting(url, in: model) else { return }
+                candidate = nil
+                failed = false
+                pick = dropped
             }
             if let pick, pick.isCurrent(in: model) {
                 HStack {
@@ -103,7 +115,7 @@ struct AppIconEditor: View {
             }
         }
         .onChange(of: model.draft) { clear() }
-        .onChange(of: model.modeScope) { clear() }
+        .onChange(of: model.pickScope) { clear() }
         .task(id: pick) {
             guard let pick else { return }
             let target = await pick.inspect()
@@ -141,24 +153,34 @@ struct AppBackgroundEditor: View {
     @State private var failure: String?
 
     var body: some View {
+        let origin = AppearancePick(in: model, path: "")
         VStack(alignment: .leading, spacing: 8) {
-            Picker("배경 조건", selection: Binding(
-                get: { model.draft.appBackground != nil },
-                set: { enabled in
-                    if enabled { choose() } else { model.draft.appBackground = nil }
-                }
-            )) {
-                Text("기본").tag(false)
-                Text("앱 실행 여부").tag(true)
-            }.pickerStyle(.segmented).labelsHidden().disabled(pick != nil)
-            if let background = model.draft.appBackground {
-                Button(action: choose) {
-                    HStack {
-                        Text(MultiStepOrigin.appName(background.target.path)).lineLimit(1)
-                        Spacer()
-                        Text("앱 변경…")
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("배경 조건", selection: Binding(
+                    get: { model.draft.appBackground != nil },
+                    set: { enabled in
+                        if enabled { choose() } else { model.draft.appBackground = nil }
                     }
-                }.help(background.target.path).disabled(pick != nil)
+                )) {
+                    Text("기본").tag(false)
+                    Text("앱 실행 여부").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().disabled(pick != nil)
+                if let background = model.draft.appBackground {
+                    Button(action: choose) {
+                        HStack {
+                            Text(MultiStepOrigin.appName(background.target.path)).lineLimit(1)
+                            Spacer()
+                            Text("앱 변경…")
+                        }
+                    }.help(background.target.path).disabled(pick != nil)
+                }
+            }
+            .finderDrop(kind: .app, enabled: !model.readOnly && pick == nil, scope: origin) { url in
+                guard pick == nil, let dropped = origin.selecting(url, in: model) else { return }
+                failure = nil
+                pick = dropped
+            }
+            if let background = model.draft.appBackground {
                 color("실행 중", \.running, background)
                 color("미실행", \.stopped, background)
                 Toggle("잠금 중 앱 실행 상태 공개", isOn: Binding(
@@ -177,7 +199,7 @@ struct AppBackgroundEditor: View {
             }
             if let failure { Text(failure).font(.caption).foregroundStyle(.orange) }
         }
-        .onChange(of: model.modeScope) { pick = nil; failure = nil }
+        .onChange(of: model.pickScope) { pick = nil; failure = nil }
         .onChange(of: model.draft) { pick = nil; failure = nil }
         .task(id: pick) {
             guard let pick else { return }
@@ -185,25 +207,21 @@ struct AppBackgroundEditor: View {
             guard !Task.isCancelled, self.pick == pick, pick.isCurrent(in: model) else { return }
             self.pick = nil
             guard let target else { failure = "앱을 확인할 수 없습니다. 다시 선택하세요."; return }
-            guard !target.isWebApp else {
-                failure = "Safari 웹 앱은 실행 여부를 확인하기 어렵습니다. 일반 앱을 선택하세요."
-                return
-            }
             model.draft.selectBackground(target)
         }
     }
 
     private func choose() {
         failure = nil
-        pick = AppearancePick.choose(in: model, message: "배경색으로 실행 여부를 표시할 일반 앱을 선택하세요.")
+        pick = AppearancePick.choose(in: model, message: "실행 여부를 표시할 일반 앱 또는 Safari 웹 앱을 선택하세요.")
     }
 
     private func color(_ label: String, _ key: WritableKeyPath<AppBackground, Int>, _ value: AppBackground) -> some View {
-        let scope = model.modeScope
+        let scope = model.pickScope
         return ColorPicker(label, selection: Binding(
             get: { AppBackground.color(model.draft.appBackground?[keyPath: key] ?? value[keyPath: key]) },
             set: { color in
-                guard !model.readOnly, scope == model.modeScope, model.draft.appBackground?.target == value.target,
+                guard !model.readOnly, scope == model.pickScope, model.draft.appBackground?.target == value.target,
                       let rgb = AppBackground.rgb(color) else { return }
                 model.draft.appBackground?[keyPath: key] = rgb
             }

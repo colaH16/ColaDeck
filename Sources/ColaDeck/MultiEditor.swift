@@ -614,7 +614,7 @@ private struct MultiListEditor: View {
         .onDisappear { tester?.leave(edit.list.id) }
         .sheet(item: $request) { request in
             MultiStepSheet(step: request.step, earlier: edit.earlier(than: request.step?.id), board: model.layout,
-                           home: home, onApply: { edit.apply($0) })
+                           home: home, model: model, onApply: { edit.apply($0) })
         }
     }
 

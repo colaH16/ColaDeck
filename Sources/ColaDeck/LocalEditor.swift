@@ -273,18 +273,14 @@ struct LocalPick: Equatable, Sendable {
     let id = UUID()
     private(set) var action: LocalAction
     let longPress: Bool
-    fileprivate let page: UUID
-    fileprivate let selection: Int
-    fileprivate let revision: Int
+    fileprivate let scope: TargetPickScope
     fileprivate let previous: KeyAction?
 
     @MainActor
     init(_ action: LocalAction, longPress: Bool, in model: EditorModel) {
         self.action = action
         self.longPress = longPress
-        page = model.page
-        selection = model.selection
-        revision = model.slotRevision
+        scope = model.pickScope
         previous = model.draft.shownAction(longPress: longPress)
     }
 
@@ -311,8 +307,8 @@ extension EditorModel {
     /// Assigns a usable target, unless the key or its action changed during the check.
     func assign(_ pick: LocalPick, state: LocalPath.State) {
         if case .app = pick.action { return } // A path alone cannot authorize a new single-key action.
-        guard state == .usable, !readOnly, page == pick.page, selection == pick.selection,
-              slotRevision == pick.revision, draft.kind != .back, pick.action.isValid,
+        guard state == .usable, !readOnly, pickScope == pick.scope,
+              draft.kind != .back, pick.action.isValid,
               pick.previous == draft.shownAction(longPress: pick.longPress),
               pick.previous != .local(pick.action) else { return }
         var updated = draft
@@ -388,6 +384,7 @@ struct LocalActionEditor: View {
         }
         .task(id: picked) {
             guard let picked else { return }
+            guard picked.scope == model.pickScope else { self.picked = nil; return }
             let resolved = await picked.resolved(for: kind)
             guard !Task.isCancelled, self.picked == picked else { return }
             if let resolved {
@@ -417,7 +414,20 @@ struct LocalActionEditor: View {
 
     // MARK: Files
 
+    private struct TargetScope: Equatable {
+        let key: TargetPickScope
+        let longPress: Bool
+        let previous: KeyAction?
+        let input: InputModeSwitch
+    }
+
+    private var targetScope: TargetScope {
+        TargetScope(key: model.pickScope, longPress: longPress,
+                    previous: model.draft.shownAction(longPress: longPress), input: modeSwitch)
+    }
+
     private var targetButton: some View {
+        let origin = targetScope
         let name = current?.path.map { ($0 as NSString).lastPathComponent }
         return Button(action: pick) {
             HStack {
@@ -426,10 +436,13 @@ struct LocalActionEditor: View {
                 Image(systemName: "ellipsis").foregroundStyle(.secondary)
             }
         }
-        .help(current?.path ?? prompt)
+        .help((current?.path ?? prompt) + "\nFinder에서 항목 하나를 여기에 놓아도 됩니다.")
         .disabled(picked != nil)
         .accessibilityLabel("\(gesture) \(prompt)")
         .accessibilityValue(current?.path ?? "선택 안 함")
+        .finderDrop(kind: kind, enabled: picked == nil && !model.readOnly, scope: origin) { url in
+            choose(url, from: origin)
+        }
     }
 
     private var gesture: String { longPress ? "길게 누르기" : "짧게 누르기" }
@@ -445,8 +458,7 @@ struct LocalActionEditor: View {
 
     private func pick() {
         guard !model.readOnly else { return }
-        let page = model.page, selection = model.selection, revision = model.slotRevision
-        let previous = model.draft.shownAction(longPress: longPress)
+        let origin = targetScope
         let panel = NSOpenPanel()
         panel.canChooseFiles = kind != .folder
         panel.canChooseDirectories = kind == .folder
@@ -457,9 +469,12 @@ struct LocalActionEditor: View {
             panel.allowedContentTypes = [.application]
             panel.directoryURL = URL(filePath: "/Applications", directoryHint: .isDirectory)
         }
-        guard panel.runModal() == .OK, let url = panel.url,
-              model.page == page, model.selection == selection, model.slotRevision == revision,
-              previous == model.draft.shownAction(longPress: longPress) else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        choose(url, from: origin)
+    }
+
+    private func choose(_ url: URL, from origin: TargetScope) {
+        guard !model.readOnly, picked == nil, targetScope == origin else { return }
         let pathKind = kind == .quit ? LocalKind.app : kind
         guard let action = pathKind.action(for: url) else {
             picked = nil

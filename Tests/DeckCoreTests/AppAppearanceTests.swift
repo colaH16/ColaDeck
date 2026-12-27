@@ -28,16 +28,51 @@ final class AppAppearanceTests: XCTestCase {
         let initial = board
         var entry = try makeEntry()
         let badTarget = AppTarget(path: "bad", bundleID: "test.example", identity: "bad")
-        let web = AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
-                            identity: "web", isWebApp: true)
-        XCTAssertTrue(web.isValid)
-        for invalid in [AppBackground(target: badTarget), AppBackground(target: web),
+        let disguised = AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
+                                  identity: "web")
+        let malformed = AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.invalid",
+                                  identity: "web", isWebApp: true)
+        let fake = AppTarget(path: "/Site.app", bundleID: "com.apple.Safari", identity: "web", isWebApp: true)
+        for invalid in [AppBackground(target: badTarget), AppBackground(target: disguised),
+                        AppBackground(target: malformed), AppBackground(target: fake),
                         AppBackground(target: target, running: -1),
                         AppBackground(target: target, stopped: 0x1000000)] {
             entry.appBackground = invalid
             XCTAssertThrowsError(try board.set(entry, at: 0, on: board.normalStart))
             XCTAssertEqual(board, initial)
         }
+    }
+
+    // AC-062. Even a change of UUID alone must require fresh disclosure consent.
+    func testWebAppBackgroundIdentityAndLockConsent() throws {
+        func site() -> AppTarget {
+            AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
+                      identity: "fixture", isWebApp: true)
+        }
+        let first = site(), second = site()
+        var board = Board(first: [])
+        let page = board.normalStart
+        var entry = try makeEntry()
+        entry.appBackground = AppBackground(target: first)
+        XCTAssertEqual(entry.appBackground?.showLocked, false)
+        entry.appBackground?.showLocked = true
+        try board.set(entry, at: 0, on: page)
+        let current = board
+        entry.appBackground?.target = second
+        XCTAssertEqual(entry.appBackground?.showLocked, false)
+        try board.set(entry, at: 1, on: page)
+        let stored = try StoredBoard(board: StoredBoard.encode(board))
+        XCTAssertEqual(stored.version, 6)
+        let slots = stored.board.slots(page)
+        XCTAssertEqual(slots[0]?.appBackground, AppBackground(target: first, showLocked: true))
+        XCTAssertEqual(slots[1]?.appBackground, AppBackground(target: second))
+
+        entry.appBackground?.showLocked = true
+        try board.set(entry, at: 0, on: page)
+        let restored = try BoardRestore.plan(current: current, backup: board, pages: nil,
+                                             trusted: true, allowDisplay: true, allowExecution: true)
+        XCTAssertEqual(restored.dynamicChanges.count, 1)
+        XCTAssertEqual(restored.board.slots(page)[0]?.appBackground, AppBackground(target: second))
     }
 
     func testV6RoundTripWithoutNewFieldsAndWithIndependentInputs() throws {

@@ -2,12 +2,17 @@ import AppKit
 import Combine
 import DeckCore
 import Testing
+import os
 @testable import ColaDeck
 
 @MainActor
 struct AppArtworkRenderingTests {
     let app = AppTarget(path: "/Apps/Notes.app", bundleID: "org.example.notes", identity: "first",
                         resolvedPath: "/Volumes/Disk/Notes.app")
+
+    let webApp = AppTarget(path: "/Apps/Example.app",
+                           bundleID: "com.apple.Safari.WebApp.DA7586C7-30CA-4B91-AFE6-23B0EB50F002",
+                           identity: "web2:fixture", resolvedPath: "/Volumes/Disk/Example.app", isWebApp: true)
 
     private final class Workspace: NSObject {
         @objc dynamic var runningApps: [String] = []
@@ -35,6 +40,108 @@ struct AppArtworkRenderingTests {
         #expect(AppRunState.color(rule, paths: [app.resolvedPath]) == rule.running)
         #expect(AppRunState.color(rule, paths: ["/Other/Notes.app"]) == nil)
         #expect(AppRunState.color(rule, paths: [nil]) == nil)
+    }
+
+    @Test func webAppNeedsOneUnambiguousPathForItsOwnIdentifier() {
+        let rule = AppBackground(target: webApp)
+        #expect(AppRunState.color(rule, paths: []) == rule.stopped)
+        #expect(AppRunState.color(rule, paths: [webApp.path]) == rule.running)
+        #expect(AppRunState.color(rule, paths: [webApp.resolvedPath]) == rule.running)
+        let ambiguous: [[String?]] = [
+            [nil], ["/Applications/Safari.app"], ["/Apps/Other.app"], ["/Copy/Example.app"],
+            [webApp.path, nil], [webApp.path, webApp.path], [webApp.path, "/Copy/Example.app"]
+        ]
+        for paths in ambiguous {
+            #expect(AppRunState.color(rule, paths: paths) == nil)
+        }
+        for id in ["com.apple.Safari", "com.apple.Safari.WebApp", "com.apple.Safari.WebApp.invalid"] {
+            let invalid = AppTarget(path: webApp.path, bundleID: id, identity: "fixture", isWebApp: true)
+            #expect(AppRunState.color(AppBackground(target: invalid), paths: []) == nil)
+            #expect(AppRunState.color(AppBackground(target: invalid), paths: [webApp.path]) == nil)
+        }
+    }
+
+    @Test func webIdentityIsCheckedOffMainAndLateResultsCannotRestoreOldState() async {
+        let checks = AppRunState.WebChecks(check: { target in
+            !Thread.isMainThread && target.identity == "web2:fixture"
+        })
+        let signal = AsyncStream<Void>.makeStream()
+        let watch = checks.updated.sink { signal.continuation.yield(()) }
+        defer { watch.cancel() }
+        var events = signal.stream.makeAsyncIterator()
+        #expect(!checks.verified(webApp, running: false))
+        #expect(checks.invalidate())
+        _ = await events.next()
+        #expect(!checks.verified(webApp, running: false))
+        _ = await events.next()
+        #expect(checks.verified(webApp, running: false))
+        #expect(!checks.verified(webApp, running: true))
+        _ = await events.next()
+        #expect(checks.verified(webApp, running: true))
+        let other = AppTarget(path: "/Apps/Other.app",
+                              bundleID: "com.apple.Safari.WebApp.07A34963-B5FA-4B0D-8D69-71B08C51E6B2",
+                              identity: webApp.identity, isWebApp: true)
+        #expect(!checks.verified(other, running: false))
+        _ = await events.next()
+        #expect(checks.verified(other, running: false))
+        #expect(checks.invalidate())
+        #expect(!checks.verified(other, running: true))
+        #expect(checks.verified(webApp, running: true))
+        _ = await events.next()
+        _ = await events.next()
+        #expect(checks.verified(other, running: true))
+        #expect(checks.verified(webApp, running: true))
+        let replaced = AppTarget(path: webApp.path, bundleID: webApp.bundleID, identity: "web2:replaced",
+                                 resolvedPath: webApp.resolvedPath, isWebApp: true)
+        #expect(!checks.verified(replaced, running: true))
+        _ = await events.next()
+        #expect(!checks.verified(replaced, running: true))
+    }
+
+    @Test func idleWebKeyRechecksMovesAndStopsSchedulingWhenHidden() async throws {
+        var timers: [@MainActor @Sendable () -> Void] = []
+        let present = OSAllocatedUnfairLock(initialState: true)
+        let checks = AppRunState.WebChecks(check: { _ in
+            present.withLock { $0 }
+        }, schedule: { timers.append($0) })
+        let signal = AsyncStream<Void>.makeStream()
+        let watch = checks.updated.sink { signal.continuation.yield(()) }
+        defer { watch.cancel() }
+        var events = signal.stream.makeAsyncIterator()
+        #expect(timers.isEmpty)
+        #expect(!checks.verified(webApp, running: false))
+        _ = await events.next()
+        #expect(checks.verified(webApp, running: false))
+        try #require(timers.count == 1)
+        present.withLock { $0 = false }
+        timers.removeFirst()()
+        _ = await events.next()
+        // Retain the confirmed color only while the new check is in flight.
+        #expect(checks.verified(webApp, running: false))
+        _ = await events.next()
+        #expect(!checks.verified(webApp, running: false))
+        present.withLock { $0 = true }
+        try #require(timers.count == 1)
+        timers.removeFirst()()
+        _ = await events.next()
+        #expect(!checks.verified(webApp, running: false))
+        _ = await events.next()
+        #expect(checks.verified(webApp, running: false))
+        try #require(timers.count == 1)
+        timers.removeFirst()()
+        _ = await events.next()
+        // With no visible key, nobody asks for the status again.
+        #expect(timers.isEmpty)
+    }
+
+    @Test func webBackgroundAlsoRequiresBothLockPermissions() {
+        var entry = Entry(tile: Tile(title: "표시", symbol: "star", colorIndex: 0), visible: true)
+        entry.appBackground = AppBackground(target: webApp)
+        #expect(entry.shownAppBackground(locked: true) == nil)
+        entry.appBackground?.showLocked = true
+        #expect(entry.shownAppBackground(locked: true)?.target == webApp)
+        entry.visible = false
+        #expect(entry.shownAppBackground(locked: true) == nil)
     }
 
     @Test func appStatusIsSeparateAndRevocableOnALockedRoute() throws {

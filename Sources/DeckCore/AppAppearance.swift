@@ -54,6 +54,9 @@ public struct AppBackground: Codable, Hashable, Sendable {
     }
 
     public var isValid: Bool {
-        target.isValid && !target.isWebApp && (0...0xFFFFFF).contains(running) && (0...0xFFFFFF).contains(stopped)
+        // AppTarget checks the UUID for web apps. A stored flag must not let
+        // a Safari web app bypass that check as an ordinary application.
+        target.isValid && target.isWebApp == target.bundleID.hasPrefix(AppTarget.webPrefix)
+            && (0...0xFFFFFF).contains(running) && (0...0xFFFFFF).contains(stopped)
     }
 }

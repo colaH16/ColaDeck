@@ -271,6 +271,12 @@ final class EditorModel: ObservableObject {
     /// Changes when a drop or reload may put another key into the slot that stays selected.
     @Published private(set) var slotRevision = 0
 
+    /// Retire outstanding Finder and panel selections across a session break, even if the
+    /// same key is still selected on return. Keep the draft and undo history intact.
+    @Published private var pickGeneration = 0
+    func invalidateTargetPicks() { pickGeneration &+= 1 }
+    var pickScope: TargetPickScope { TargetPickScope(key: modeScope, generation: pickGeneration) }
+
     /// Set when saving needs consent to common timing. Nothing is saved until it is confirmed.
     @Published var timingComparison: String?
 

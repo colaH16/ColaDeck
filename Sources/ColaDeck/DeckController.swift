@@ -705,11 +705,12 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         worker.stop()
     }
 
-    @objc private func screenLocked() { backups.locked(); sessionWatch.observe(.locked) }
+    @objc private func screenLocked() { editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.locked) }
     @objc private func screenUnlocked() { sessionWatch.observe(.unlocked); backups.notify() }
-    @objc private func leavingSession() { backups.locked(); sessionWatch.observe(.unknown) }
+    @objc private func leavingSession() { editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.unknown) }
 
     @objc private func sleeping() {
+        editor.invalidateTargetPicks()
         backups.locked()
         worker?.suspend(true)
         sessionWatch.observe(.unknown)

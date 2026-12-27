@@ -213,6 +213,11 @@ struct ModeScope: Hashable {
     let slotRevision: Int
 }
 
+struct TargetPickScope: Equatable, Sendable {
+    let key: ModeScope
+    let generation: Int
+}
+
 /// Observed as one value, so that selecting another key is never taken for an edit.
 struct InputState: Equatable {
     let scope: ModeScope

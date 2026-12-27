@@ -87,6 +87,22 @@ struct AppAppearanceEditorTests {
         }
     }
 
+    @Test func sessionBreakInvalidatesFileAndAppearancePicksWithoutChangingTheDraft() throws {
+        try withModel { model, _, _ in
+            model.draft.title = "편집 중"
+            let before = model.draft
+            let appearance = AppearancePick(in: model, path: target.path)
+            let file = LocalPick(.file("/tmp/example.txt"), longPress: false, in: model)
+            let scope = model.pickScope
+            model.invalidateTargetPicks()
+            #expect(model.pickScope != scope)
+            #expect(!appearance.isCurrent(in: model))
+            model.assign(file, state: .usable)
+            #expect(model.draft == before)
+            #expect(AppearancePick(in: model, path: target.path).isCurrent(in: model))
+        }
+    }
+
     @Test func displayOnlyAndHoldStayIndependent() throws {
         try withModel { model, store, icon in
             model.draft.chooseAppIcon(icon, isNew: true)
@@ -111,6 +127,45 @@ struct AppAppearanceEditorTests {
             #expect(model.draft.action == draft.action)
             #expect(model.draft.title.isEmpty && model.draft.appIcon == icon)
             #expect(model.draft.effectiveService == draft.effectiveService)
+        }
+    }
+
+    // AC-062. A web app used only for display grants no input permission.
+    @Test func appearanceDropChecksTheOriginalDraftAndOnlyStagesAnApp() throws {
+        try withModel { model, _, icon in
+            model.draft.chooseAppIcon(icon, isNew: true)
+            model.draft.selectBackground(target)
+            let start = model.draft
+            let origin = AppearancePick(in: model, path: "")
+            let app = URL(fileURLWithPath: "/Apps/웹 앱.app", isDirectory: true)
+            let pending = try #require(origin.selecting(app, in: model))
+            #expect(pending.path == app.path)
+            #expect(origin.selecting(URL(fileURLWithPath: "/Apps/Note.txt"), in: model) == nil)
+            #expect(origin.selecting(URL(string: "https://example.org/test.app")!, in: model) == nil)
+            #expect(model.draft == start)
+            model.draft.title = "새 이름"
+            #expect(!pending.isCurrent(in: model))
+            #expect(origin.selecting(app, in: model) == nil)
+            #expect(model.draft.appIcon == icon && model.draft.appBackground?.target == target)
+            #expect(model.selectedEntry == nil)
+        }
+    }
+
+    @Test func webAppBackgroundStaysDisplayOnlyAfterReload() throws {
+        try withModel { model, store, _ in
+            let site = AppTarget(path: "/Apps/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
+                                 identity: "web", isWebApp: true)
+            model.draft.title = "Site"
+            model.draft.visible = true
+            model.draft.selectBackground(site)
+            #expect(model.draft.appBackground?.showLocked == false)
+            model.draft.appBackground?.showLocked = true
+            try #require(model.canSave)
+            model.saveDraft()
+            try #require(!model.isDirty, "\(model.status)")
+            let saved = EditorModel(store: store).draft
+            #expect(saved.appBackground == AppBackground(target: site, showLocked: true))
+            #expect(saved.inputChoice == .readOnly)
         }
     }
 

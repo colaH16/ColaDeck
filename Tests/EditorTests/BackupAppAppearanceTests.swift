@@ -5,8 +5,12 @@ import Testing
 
 /// AC-058, AC-061, AC-062. Synthetic backup, simulated app availability, no disk probe.
 struct BackupAppAppearanceTests {
-    @Test func appAppearanceSurvivesArchiveFullAndPageRestore() throws {
-        let target = AppTarget(path: "/Example.app", bundleID: "test.example", identity: "sample")
+    @Test(arguments: [
+        AppTarget(path: "/Example.app", bundleID: "test.example", identity: "sample"),
+        AppTarget(path: "/Site.app", bundleID: "com.apple.Safari.WebApp.\(UUID().uuidString)",
+                  identity: "web", isWebApp: true)
+    ])
+    func appAppearanceSurvivesArchiveFullAndPageRestore(_ target: AppTarget) throws {
         let pixels = Data(repeating: 42, count: 64 * 64 * 4)
         var entry = Entry(tile: Tile(title: "", symbol: "app.fill", colorIndex: 1), visible: true)
         entry.tile.appIcon = AppIcon(rgba: pixels)

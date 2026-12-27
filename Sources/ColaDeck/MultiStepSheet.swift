@@ -392,12 +392,13 @@ struct MultiStepDraft: Equatable, Sendable {
 /// Edits one step of a multi action. Nothing here runs a command.
 @MainActor
 struct MultiStepSheet: View {
-    /// An item chosen in the panel, waiting for its check.
+    /// A panel or Finder selection, waiting for its check.
     private struct Pick: Equatable {
         enum Purpose: Equatable { case target(LocalKind), receiver }
         let id = UUID()
         let url: URL
         let purpose: Purpose
+        let scope: TargetPickScope
     }
 
     private static let functionKeys = ShortcutChord.keys.filter {
@@ -411,6 +412,7 @@ struct MultiStepSheet: View {
     private let earlier: [MultiStep]
     private let board: Board
     @ObservedObject private var home: HomeAssistant
+    @ObservedObject private var model: EditorModel
     private let onApply: (MultiStep) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: MultiStepDraft
@@ -420,12 +422,13 @@ struct MultiStepSheet: View {
     @State private var targetState: LocalPath.State?
     @State private var showsDevices = false
 
-    init(step: MultiStep?, earlier: [MultiStep], board: Board, home: HomeAssistant,
+    init(step: MultiStep?, earlier: [MultiStep], board: Board, home: HomeAssistant, model: EditorModel,
          onApply: @escaping (MultiStep) -> Void) {
         isNew = step == nil
         self.earlier = earlier
         self.board = board
         self.home = home
+        self.model = model
         self.onApply = onApply
         _draft = State(initialValue: MultiStepDraft(step))
     }
@@ -460,6 +463,8 @@ struct MultiStepSheet: View {
             let found = await target.targetState()
             if !Task.isCancelled { targetState = found }
         }
+        .onChange(of: model.pickScope) { picked = nil }
+        .onChange(of: model.readOnly) { picked = nil }
         .task(id: picked) { if let picked { await finish(picked) } }
     }
 
@@ -530,7 +535,14 @@ struct MultiStepSheet: View {
 
     private func targetButton(_ kind: LocalKind, _ prompt: String) -> some View {
         let name = draft.target(kind)?.path.map { ($0 as NSString).lastPathComponent }
+        let scope = model.pickScope
+        let previous = draft
         return pickButton(name, prompt) { pick(.target(kind)) }
+            .help("Finder에서 항목 하나를 여기에 놓아도 됩니다.")
+            .finderDrop(kind: kind, enabled: picked == nil && !model.readOnly, scope: scope) { url in
+                guard draft == previous else { return }
+                choose(url, for: .target(kind), scope: scope)
+            }
     }
 
     private func pickButton(_ name: String?, _ prompt: String, action: @escaping () -> Void) -> some View {
@@ -717,6 +729,7 @@ struct MultiStepSheet: View {
     // MARK: Panel
 
     private func pick(_ purpose: Pick.Purpose) {
+        let scope = model.pickScope
         let panel = NSOpenPanel()
         panel.canChooseFiles = purpose != .target(.folder)
         panel.canChooseDirectories = purpose == .target(.folder)
@@ -727,27 +740,36 @@ struct MultiStepSheet: View {
             panel.directoryURL = URL(filePath: "/Applications", directoryHint: .isDirectory)
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        choose(url, for: purpose, scope: scope)
+    }
+
+    private func choose(_ url: URL, for purpose: Pick.Purpose, scope: TargetPickScope) {
+        guard !model.readOnly, picked == nil, model.pickScope == scope else { return }
         failure = nil
-        picked = Pick(url: url, purpose: purpose)
+        picked = Pick(url: url, purpose: purpose, scope: scope)
     }
 
     private func finish(_ pick: Pick) async {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && picked == pick && !model.readOnly && model.pickScope == pick.scope
+        }
+        defer { if picked == pick { picked = nil } }
+        guard isCurrent() else { return }
         switch pick.purpose {
         case .receiver:
             let app = await ShortcutApp.load(pick.url)
-            guard !Task.isCancelled else { return }
+            guard isCurrent() else { return }
             if let app { draft.shortcut.app = app } else { failure = "이 앱은 쓸 수 없습니다. 다른 앱을 선택하세요." }
         case .target(let kind):
             if let action = kind.action(for: pick.url) {
                 let state = await action.targetState()
-                guard !Task.isCancelled else { return }
+                guard isCurrent(), draft.kind == .local(kind) else { return }
                 if state == .usable { draft.choose(action) } else { failure = kind.notice(for: state) }
             } else {
                 failure = kind == .file ? "이 항목은 쓸 수 없습니다. 앱은 ‘앱 열기’에서 선택하세요."
                     : "이 항목은 쓸 수 없습니다. 다른 항목을 선택하세요."
             }
         }
-        picked = nil
     }
 
     // MARK: Helpers

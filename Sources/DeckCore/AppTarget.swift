@@ -141,7 +141,7 @@ public struct AppTarget: Codable, Hashable, Sendable {
         return try? PropertyListSerialization.data(fromPropertyList: stable, format: .xml, options: 0)
     }
 
-    private static let webPrefix = "com.apple.Safari.WebApp."
+    static let webPrefix = "com.apple.Safari.WebApp."
 
     private static func webUUID(_ id: String) -> UUID? {
         guard id.hasPrefix(webPrefix) else { return nil }
