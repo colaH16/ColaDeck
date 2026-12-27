@@ -72,6 +72,7 @@ struct DeviceFace: Hashable {
     }
 
     var tile: Tile
+    var backgroundRGB: Int? = nil
     /// The state of the key's action, or the one chosen for the key.
     var state: String? = nil
     /// The live value. Drawn in place of the title if there is a state, too.
@@ -90,7 +91,7 @@ struct DeviceFace: Hashable {
     var drawnState: String? { progress ?? state }
     var drawnValue: String? { progress == nil ? value : nil }
 
-    /// Without anything that changes by itself.
+    /// Exclude throttled values, but refresh an app background immediately on notification.
     fileprivate var withoutValue: DeviceFace {
         var face = self
         face.value = nil
@@ -101,6 +102,7 @@ struct DeviceFace: Hashable {
     /// The part that a press depends on.
     fileprivate var input: DeviceFace {
         var face = withoutValue
+        face.backgroundRGB = nil
         face.progress = nil
         guard let control else { return face }
         face.tile = control.tile

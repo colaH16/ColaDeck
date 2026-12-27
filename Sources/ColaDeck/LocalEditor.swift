@@ -192,7 +192,7 @@ extension TileDraft {
     /// Assigns a local action, even an unfinished address. The saved key stays until a valid save.
     mutating func setLocal(_ new: LocalAction, longPress: Bool) {
         var old: FaceSuggestion?
-        if case .local(let current)? = boundAction(longPress: longPress) { old = current.face }
+        if !new.suggestsAppIcon, case .local(let current)? = boundAction(longPress: longPress) { old = current.face }
         suggest(new.face, for: .local(new), replacing: old, longPress: longPress)
         bind(.local(new), longPress: longPress)
     }
@@ -201,13 +201,15 @@ extension TileDraft {
 // MARK: - Pick
 
 /// A slow or unavailable volume must not block the editor or the cooperative executor.
-private func localLookup<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+func localLookup<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
     await withCheckedContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: work()) }
     }
 }
 
 extension LocalAction {
+    var suggestsAppIcon: Bool { kind == .app || kind == .quit }
+
     var selectedApp: AppTarget? {
         switch self {
         case .openApp(let target), .quit(let target): target

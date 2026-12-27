@@ -39,6 +39,10 @@ enum BackupTargetCheck {
         for id in board.pages + board.folderIDs {
             for (index, entry) in board.slots(id).enumerated() {
                 guard let entry else { continue }
+                if let background = entry.appBackground {
+                    // Use the same identity probe as the app action. No launch or status lookup.
+                    check(.openApp(background.target), location: "\(board.pageLabel(id)) · \(index + 1)번 배경")
+                }
                 if case .local(let action)? = entry.action {
                     check(action, location: "\(board.pageLabel(id)) · \(index + 1)번 짧게")
                 }

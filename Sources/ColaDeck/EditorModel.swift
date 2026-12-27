@@ -12,6 +12,8 @@ struct TileDraft: Equatable, Sendable {
     /// Empty for a key that shows only its captions.
     var symbol: String
     var colorIndex: Int
+    var appIcon: AppIcon?
+    var appBackground: AppBackground?
 
     var kind: KeyKind = .regular
     var visible = false
@@ -66,6 +68,8 @@ struct TileDraft: Equatable, Sendable {
     init(entry: Entry) {
         let tile = entry.tile
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
+        appIcon = tile.appIcon
+        appBackground = entry.appBackground
         kind = entry.kind
         visible = entry.visible
         child = entry.child
@@ -110,8 +114,10 @@ struct TileDraft: Equatable, Sendable {
     /// `importIssue` belongs to the saved key and not to the draft, so `EditorModel.apply` adds it.
     fileprivate var entry: Entry {
         var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
+        tile.appIcon = appIcon
         tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
         var entry = Entry(tile: tile, kind: kind, visible: visible)
+        entry.appBackground = appBackground
         entry.display = display
         if display == nil {
             entry.serviceDisplay = serviceDisplay
@@ -823,7 +829,8 @@ final class EditorModel: ObservableObject {
         switch change {
         case .execute(let inputs, _):
             return ordered(Set(inputs.map { SlotKey(page: $0.page, index: $0.index) })).first
-        case .visible(let page, let index, _), .sensor(let page, let index, _), .service(let page, let index, _):
+        case .visible(let page, let index, _), .sensor(let page, let index, _), .service(let page, let index, _),
+             .appBackground(let page, let index, _):
             return SlotKey(page: page, index: index)
         case .home(let input, _):
             return SlotKey(page: input.page, index: input.index)
@@ -1200,6 +1207,10 @@ final class EditorModel: ObservableObject {
         new.action = Self.restricted(value.action, replacing: old.action, visible: value.visible)
         new.longAction = Self.restricted(value.longAction, replacing: old.longAction, visible: value.visible)
         new.display = restrictedDisplay(value, replacing: old)
+        if new.kind != old.kind || (new.kind == .regular && !new.visible)
+            || new.appBackground?.target != old.appBackground?.target {
+            new.appBackground?.showLocked = false
+        }
         renewSuggestions(in: &new, replacing: old)
         if var preset = new.preset {
             if !Self.sameTarget(new.action, old.action) {
@@ -2035,20 +2046,24 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    /// Whether this commit hid the folder key of a draft, which ends its permission to show a value or a
-    /// service state as in `Board`.
-    /// Compares folders and not slots, because a drop moves the drafts only after the commit.
-    /// A permission given later, even while the key is still hidden, is a new one and stays.
-    private static func losesFolderPermission(_ draft: TileDraft, at slot: SlotKey,
-                                              from previous: Board, to next: Board) -> Bool {
-        guard draft.serviceLocked || draft.display?.showLocked == true, draft.kind == .folder else { return false }
-        // The permission may also come from the saved key, which opened another folder.
-        let saved = previous.slots(slot.page)[slot.index]
-        let isInherited = draft.display == nil ? saved?.serviceLocked == true : saved?.display == draft.display
-        let inherited = isInherited ? saved?.child : nil
-        return [draft.child, inherited].compactMap { $0 }.contains {
-            showsFolderKey(for: $0, in: previous) && !showsFolderKey(for: $0, in: next)
+    /// A draft can now point to a different folder. Withdraw a grant from the saved
+    /// folder only if it was carried over for that same display or background target.
+    private static func lostFolderPermissions(_ draft: TileDraft, at slot: SlotKey,
+                                              from previous: Board, to next: Board) -> (display: Bool, background: Bool) {
+        guard draft.kind == .folder,
+              draft.serviceLocked || draft.display?.showLocked == true || draft.appBackground?.showLocked == true
+        else { return (false, false) }
+        func hidden(_ id: UUID?) -> Bool {
+            guard let id else { return false }
+            return showsFolderKey(for: id, in: previous) && !showsFolderKey(for: id, in: next)
         }
+        if hidden(draft.child) { return (true, true) }
+        guard let saved = previous.slots(slot.page)[slot.index], saved.child != draft.child,
+              hidden(saved.child) else { return (false, false) }
+        let inheritedDisplay = draft.display == nil ? saved.serviceLocked == true : saved.display == draft.display
+        let inheritedBackground = saved.appBackground?.showLocked == true
+            && saved.appBackground?.target == draft.appBackground?.target
+        return (inheritedDisplay, inheritedBackground)
     }
 
     private static func isMissing(_ action: KeyAction?, in board: Board) -> Bool {
@@ -2095,10 +2110,12 @@ final class EditorModel: ObservableObject {
                 updated.cancelOverride = nil
             }
         }
-        if losesFolderPermission(draft, at: slot, from: previous, to: next) {
+        let lost = lostFolderPermissions(draft, at: slot, from: previous, to: next)
+        if lost.display {
             updated.serviceLocked = false
             updated.display?.showLocked = false
         }
+        if lost.background { updated.appBackground?.showLocked = false }
         guard updated != draft else { return draft }
         updated.settleService(replacing: draft)
         return updated

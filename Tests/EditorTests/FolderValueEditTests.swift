@@ -141,6 +141,22 @@ struct FolderValueEditTests {
         }
     }
 
+    @Test func hidingTheOldFolderOnlyWithdrawsItsInheritedGrant() throws {
+        try using { model, _, folder in
+            let other = try #require(model.createFolder(name: "다른 폴더"))
+            selectOpener(model)
+            model.draft.child = other
+            let app = AppTarget(path: "/Example.app", bundleID: "test.example", identity: "test")
+            model.draft.appBackground = AppBackground(target: app)
+            model.draft.appBackground?.showLocked = true
+            #expect(model.draft.display?.showLocked == true)
+            show(1, in: folder, false, model)
+            #expect(model.draft.child == other)
+            #expect(model.draft.display?.showLocked == false)
+            #expect(model.draft.appBackground?.showLocked == true)
+        }
+    }
+
     // MARK: History
 
     @Test func undoAsksBeforeTheValueReturns() throws {

@@ -60,6 +60,7 @@ public struct Tile: Codable, Hashable, Sendable {
     public var colorIndex: Int
     /// An optional second caption with the same limits as the title. Stored since v5.
     public var subtitle: String? = nil
+    public var appIcon: AppIcon? = nil
 
     public init(title: String, symbol: String, colorIndex: Int) {
         self.title = title
@@ -85,7 +86,8 @@ public struct Tile: Codable, Hashable, Sendable {
         guard (0...5).contains(colorIndex) else {
             throw DeckError.invalidColorIndex(colorIndex)
         }
-        var tile = Tile(title: first, symbol: symbol, colorIndex: colorIndex)
+        var tile = Tile(title: first, symbol: appIcon == nil ? symbol : "app.fill", colorIndex: colorIndex)
+        tile.appIcon = appIcon
         tile.subtitle = second.isEmpty ? nil : second
         guard !tile.symbol.isEmpty || tile.firstCaption != nil else { throw DeckError.emptyTile }
         return tile
@@ -225,11 +227,11 @@ public struct Layout: Codable, Equatable, Sendable {
         return try slots.map { try $0.map(singleCaption) }
     }
 
-    /// v1 has no second caption. Dropping it here keeps it out of v1 files, and lets the import
-    /// report one as the unknown field it is.
+    /// Remove newer fields so the v1 importer reports them as unknown.
     private static func singleCaption(_ tile: Tile) throws -> Tile {
         var tile = tile
         tile.subtitle = nil
+        tile.appIcon = nil
         return try tile.legacyValidated()
     }
 }

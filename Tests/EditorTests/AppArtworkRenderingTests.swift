@@ -1,0 +1,104 @@
+import AppKit
+import Combine
+import DeckCore
+import Testing
+@testable import ColaDeck
+
+@MainActor
+struct AppArtworkRenderingTests {
+    let app = AppTarget(path: "/Apps/Notes.app", bundleID: "org.example.notes", identity: "first",
+                        resolvedPath: "/Volumes/Disk/Notes.app")
+
+    private final class Workspace: NSObject {
+        @objc dynamic var runningApps: [String] = []
+    }
+
+    @Test func silentAppListChangesRefreshWithoutLaunchNotifications() {
+        let workspace = Workspace()
+        let rule = AppBackground(target: app)
+        var colors: [Int?] = []
+        let watch = AppRunState.changes(in: workspace, applications: \.runningApps).sink {
+            colors.append(AppRunState.color(rule, paths: workspace.runningApps))
+        }
+        #expect(colors.isEmpty)
+        workspace.runningApps = [app.path]
+        workspace.runningApps = []
+        watch.cancel()
+        workspace.runningApps = [app.path]
+        #expect(colors == [rule.running, rule.stopped])
+    }
+
+    @Test func statusUsesOnlyTheChosenApp() {
+        let rule = AppBackground(target: app)
+        #expect(AppRunState.color(rule, paths: []) == rule.stopped)
+        #expect(AppRunState.color(rule, paths: [nil, app.path]) == rule.running)
+        #expect(AppRunState.color(rule, paths: [app.resolvedPath]) == rule.running)
+        #expect(AppRunState.color(rule, paths: ["/Other/Notes.app"]) == nil)
+        #expect(AppRunState.color(rule, paths: [nil]) == nil)
+    }
+
+    @Test func appStatusIsSeparateAndRevocableOnALockedRoute() throws {
+        var board = Board(first: [])
+        let page = board.pages[0]
+        var entry = Entry(tile: Tile(title: "상태", symbol: "star", colorIndex: 0), visible: true)
+        entry.appBackground = AppBackground(target: app)
+        try board.set(entry, at: 0, on: page)
+        try board.setPageLocked(page, enabled: true)
+        var screen = DeviceScreen()
+        screen.transition(to: .unlocked, board: board)
+        #expect(screen.background(at: 0, board: board) == entry.appBackground)
+        screen.transition(to: .locked, board: board)
+        #expect(screen.background(at: 0, board: board) == nil)
+        let permitted = try LockPolicy.plan(.appBackground(page, 0, true), in: board).after
+        screen.refresh(permitted)
+        #expect(screen.background(at: 0, board: permitted)?.target == app)
+        #expect(screen.background(at: 0, board: board) == nil)
+        let hidden = try LockPolicy.plan(.visible(page, 0, false), in: permitted).after
+        #expect(hidden.slots(page)[0]?.appBackground?.showLocked == false)
+        #expect(screen.background(at: 0, board: hidden) == nil)
+        screen.transition(to: .unknown, board: permitted)
+        #expect(screen.background(at: 0, board: permitted) == nil)
+    }
+
+    @Test func coloredArtworkSurvivesRGBARoundTripAndYieldsToWarnings() throws {
+        var bytes = Data()
+        for pixel in 0..<(AppIcon.side * AppIcon.side) {
+            bytes.append(contentsOf: pixel < 2048 ? [255, 0, 0, 255] : [0, 0, 255, 255])
+        }
+        let artwork = try #require(AppIcon(rgba: bytes))
+        let bitmap = try #require(artwork.bitmap)
+        #expect(AppIcon(snapshot: bitmap) == artwork)
+        var tile = Tile(title: "", symbol: "app.fill", colorIndex: 2)
+        tile.appIcon = artwork
+        let frame = try #require(KeyRenderer.bitmap(tile, pressed: false))
+        let top = try #require(frame.colorAt(x: 36, y: 48)?.usingColorSpace(.sRGB))
+        let bottom = try #require(frame.colorAt(x: 36, y: 24)?.usingColorSpace(.sRGB))
+        #expect(top.redComponent > 0.9)
+        #expect(bottom.blueComponent > 0.9)
+        tile.symbol = "lock.fill"
+        #expect(tile.staticArtwork == nil)
+        let warning = KeyRenderer.jpeg(tile, pressed: false)
+        tile.appIcon = nil
+        #expect(warning == KeyRenderer.jpeg(tile, pressed: false))
+    }
+
+    @Test func backgroundYieldsToFeedbackWithoutInterruptingInput() throws {
+        let tile = Tile(title: "이름", symbol: "star.fill", colorIndex: 0)
+        let running = 0x167549, stopped = 0x28282b
+        let old = DeviceFace(tile: tile, backgroundRGB: stopped)
+        let new = DeviceFace(tile: tile, backgroundRGB: running)
+        let plan = RepaintPlan(from: [old], to: [new], onlyIfChanged: true, holding: true,
+                               deferred: false, screen: DeviceScreen())
+        #expect(!plan.valuesOnly)
+        #expect(plan.keepsInput && plan.displayOnly && !plan.isDeferred)
+        for pressed in [true, false] {
+            for phase in [NeighborFeedback.Phase.pressed, .warning, .cancelled] {
+                let overlay = try #require(KeyRenderer.jpeg(tile, pressed: pressed, feedback: phase))
+                #expect(overlay == KeyRenderer.jpeg(tile, pressed: pressed, feedback: phase, backgroundRGB: running))
+            }
+        }
+        #expect(KeyRenderer.jpeg(tile, pressed: false, backgroundRGB: running)
+                != KeyRenderer.jpeg(tile, pressed: false, backgroundRGB: stopped))
+        #expect(KeyRenderer.backgroundColor(0xffffff).contrast(with: .white) >= 5)
+    }
+}

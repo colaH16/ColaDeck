@@ -63,6 +63,7 @@ public struct Entry: Codable, Equatable, Sendable {
     public var cancelOverride: Bool?
     /// A live value to show. Every kind fits every key, whatever the key does and wherever it is.
     public var display: KeyDisplay? = nil
+    public var appBackground: AppBackground? = nil
     /// The Discord or OBS state, or account usage, to show; nil follows the action. Never set together with `display`.
     public var serviceDisplay: ServiceDisplay? = nil
     /// Whether that state may appear while locked. True only for a visible key with a chosen state;
@@ -855,7 +856,9 @@ public struct Board: Codable, Equatable, Sendable {
                 }
                 entry.tile = try entry.tile.validated()
                 try Self.validateActions(of: &entry, in: panel.source)
-                guard entry.display?.isValid ?? true else { throw BoardError.invalidStructure }
+                guard entry.display?.isValid ?? true, entry.appBackground?.isValid ?? true else {
+                    throw BoardError.invalidStructure
+                }
                 let wasVisible = entry.visible
                 if entry.kind != .regular { entry.visible = entry.kind != .folder }
                 guard entry.hasValidService else { throw BoardError.invalidStructure }
@@ -883,6 +886,7 @@ public struct Board: Codable, Equatable, Sendable {
                     }
                 }
                 // An edit inside the folder can hide its key. That must not fail, but ends the permission.
+                if !entry.visible { entry.appBackground?.showLocked = false }
                 if entry.serviceLocked == true, !entry.visible { entry.serviceLocked = false }
                 // A value may be permitted before the folder has visible keys, so only hiding the key ends that.
                 if wasVisible, !entry.visible { entry.display?.showLocked = false }

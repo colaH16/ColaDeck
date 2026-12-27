@@ -645,6 +645,7 @@ private struct PreviewSources {
 
 /// Everything drawn on a key in the editor, by the same rules as on the device.
 struct KeyPreview: Equatable {
+    var backgroundRGB: Int? = nil
     let tile: Tile
     /// The state of a service, or its warning.
     let state: String?
@@ -662,6 +663,19 @@ struct KeyPreview: Equatable {
         self.value = shown.title == entry.tile.title ? value : nil
         // Usage has no state of its own, so any state here is a warning about something the key controls.
         self.quota = face?.state == nil && shown.title == entry.tile.title ? quota : nil
+    }
+
+    var iconTint: Color {
+        guard let backgroundRGB else { return Palette.accent(tile.colorIndex) }
+        let colors = KeyRenderer.tints
+        let tint = colors[min(max(tile.colorIndex, 0), colors.count - 1)]
+        return Color(nsColor: tint.legible(on: KeyRenderer.backgroundColor(backgroundRGB)).nsColor)
+    }
+
+    func painted(_ rgb: Int?) -> Self {
+        var copy = self
+        copy.backgroundRGB = rgb
+        return copy
     }
 
     var hasIcon: Bool { !tile.symbol.isEmpty }
@@ -718,8 +732,10 @@ extension TileDraft {
     /// The key as the device would draw it if it were saved now. For previews only.
     var previewEntry: Entry {
         var tile = Tile(title: trimmedTitle, symbol: symbol, colorIndex: colorIndex)
+        tile.appIcon = appIcon
         tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
         var entry = Entry(tile: tile, kind: kind, visible: visible)
+        entry.appBackground = appBackground
         entry.action = action
         entry.longAction = longAction
         entry.display = display?.isReadyToSave == true ? display : nil
@@ -740,16 +756,36 @@ private struct LiveKey<Content: View>: View {
     @ViewBuilder let content: (KeyPreview?) -> Content
 
     var body: some View {
+        if let rule = entry?.shownAppBackground(locked: locked) {
+            LiveBackground(rule: rule) { rgb in live(rgb) }
+        } else {
+            live(nil)
+        }
+    }
+
+    private func live(_ background: Int?) -> some View {
         LiveValue(home: sources.home, display: entry?.shownDisplay(locked: locked)) { value in
             if let entry, entry.followsService {
                 ObservedFace(discord: sources.discord, obs: sources.obs, quota: sources.quota,
                              entry: entry, locked: locked) { face, usage in
-                    content(KeyPreview(entry, face: face, value: value, quota: usage))
+                    content(KeyPreview(entry, face: face, value: value, quota: usage).painted(background))
                 }
             } else {
-                content(entry.map { KeyPreview($0, value: value) })
+                content(entry.map { KeyPreview($0, value: value).painted(background) })
             }
         }
+    }
+}
+
+private struct LiveBackground<Content: View>: View {
+    let rule: AppBackground
+    @ViewBuilder let content: (Int?) -> Content
+    @State private var refresh = 0
+
+    var body: some View {
+        let _ = refresh
+        content(AppRunState.color(rule))
+            .onReceive(AppRunState.changes) { refresh &+= 1 }
     }
 }
 
@@ -920,7 +956,7 @@ private struct KeyFace: View {
         let shape = RoundedRectangle(cornerRadius: size * 0.2, style: .continuous)
         ZStack {
             if let key {
-                filledBackground(shape)
+                filledBackground(shape, rgb: key.backgroundRGB)
                 if let quota = key.quota {
                     usage(quota, on: key)
                 } else if key.isSparse {
@@ -939,9 +975,10 @@ private struct KeyFace: View {
         .frame(width: size, height: size)
     }
 
-    private func filledBackground(_ shape: RoundedRectangle) -> some View {
+    private func filledBackground(_ shape: RoundedRectangle, rgb: Int?) -> some View {
+        let tint = rgb.map { Color(nsColor: KeyRenderer.backgroundColor($0).nsColor) }
         let gradient = LinearGradient(
-            colors: [Palette.keyTop, Palette.keyBottom],
+            colors: [tint ?? Palette.keyTop, tint ?? Palette.keyBottom],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -955,10 +992,15 @@ private struct KeyFace: View {
         let layout = Proportions.fitting(key)
         let captionSize = max(layout.smallestCaption, size * layout.caption)
         return VStack(spacing: size * layout.spacing) {
-            Image(systemName: key.tile.symbol)
+            if let icon = key.tile.staticArtwork {
+                Image(nsImage: icon.image).resizable().scaledToFit()
+                    .frame(width: size * 0.7, height: size * layout.icon)
+            } else {
+                Image(systemName: key.tile.symbol)
                 .font(.system(size: size * layout.symbol, weight: .semibold))
-                .foregroundStyle(Palette.accent(key.tile.colorIndex))
+                .foregroundStyle(key.iconTint)
                 .frame(width: size * 0.7, height: size * layout.icon)
+            }
             if let state = key.state { liveRow(state, fontSize: size * layout.state) }
             if let value = key.valueRow { liveRow(value, fontSize: size * layout.value) }
             VStack(spacing: 0) {
@@ -977,11 +1019,11 @@ private struct KeyFace: View {
         let scale = size / 72
         return ZStack {
             if let icon = layout.icon {
-                Image(systemName: key.tile.symbol)
+                (key.tile.staticArtwork.map { Image(nsImage: $0.image) } ?? Image(systemName: key.tile.symbol))
                     .resizable()
                     .scaledToFit()
                     .font(.system(size: icon.height * scale, weight: .semibold))
-                    .foregroundStyle(Palette.accent(key.tile.colorIndex))
+                    .foregroundStyle(key.iconTint)
                     .frame(width: icon.width * scale, height: icon.height * scale)
                     .position(x: icon.midX * scale, y: (72 - icon.midY) * scale)
             }
@@ -999,7 +1041,13 @@ private struct KeyFace: View {
                                      hasIcon: key.hasIcon, hasCaptions: !key.captionLines.isEmpty)
         return ZStack {
             if let icon = layout.icon {
-                usageRow(Text(Image(systemName: key.tile.symbol)), in: icon, color: Palette.accent(key.tile.colorIndex))
+                if let artwork = key.tile.staticArtwork {
+                    Image(nsImage: artwork.image).resizable().scaledToFit()
+                        .frame(width: icon.width * size / 72, height: icon.height * size / 72)
+                        .position(x: icon.midX * size / 72, y: (72 - icon.midY) * size / 72)
+                } else {
+                    usageRow(Text(Image(systemName: key.tile.symbol)), in: icon, color: key.iconTint)
+                }
             }
             usageRow(Text(quota.account), in: layout.account, alignment: .leading)
             usageRow(Text(quota.primary), in: layout.primary)
@@ -1148,6 +1196,9 @@ private struct InspectorView: View {
     @Binding var link: GridLink
     @State private var tab = InspectorTab.display
     @State private var nameFocus = 0
+    @State private var showsName = true
+    @State private var showsIcon = false
+    @State private var showsBackground = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1172,6 +1223,7 @@ private struct InspectorView: View {
             // Another key may have been selected with the request, which settles the tab first.
             Task { @MainActor in
                 tab = .display
+                showsName = true
                 nameFocus += 1
             }
         }
@@ -1199,15 +1251,50 @@ private struct InspectorView: View {
             if !model.preview { tabBar }
             ZStack(alignment: .topLeading) {
                 InspectorPane(isActive: activeTab == .display) {
-                    captionSection
-                    iconSection
-                    accentSection
+                    fold("이름", summary: model.draft.nameSummary, expanded: $showsName) { captionSection }
+                    fold("아이콘", summary: iconSummary, expanded: $showsIcon, icon: model.draft.appIcon) {
+                        iconSection
+                        accentSection
+                    }
+                    fold("배경", summary: model.draft.backgroundSummary, expanded: $showsBackground) {
+                        AppBackgroundEditor(model: model)
+                    }
                 }
                 if !model.preview {
                     InspectorPane(isActive: activeTab == .input) { inputSection }
                 }
             }
             .disabled(model.readOnly)
+        }
+    }
+
+    private var iconSummary: String {
+        let draft = model.draft
+        let name = IconChoice.all.first { $0.symbol == draft.symbol }?.name ?? draft.symbol
+        return draft.iconSummary(symbolName: name)
+    }
+
+    private func fold<Content: View>(_ title: String, summary: String, expanded: Binding<Bool>,
+                                     icon: AppIcon? = nil, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { expanded.wrappedValue.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
+                        .font(.caption).frame(width: 12)
+                    Text(title).fontWeight(.semibold).fixedSize()
+                    Spacer(minLength: 0)
+                    if !expanded.wrappedValue {
+                        if let icon { Image(nsImage: icon.image).resizable().frame(width: 20, height: 20) }
+                        Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            .multilineTextAlignment(.trailing).help(summary)
+                    }
+                }
+                .padding(.vertical, 4).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(expanded.wrappedValue ? "펼쳐짐" : "접힘, \(summary)")
+            InspectorPane(isActive: expanded.wrappedValue) { content().padding(.top, 8) }
         }
     }
 
@@ -1288,11 +1375,13 @@ private struct InspectorView: View {
             } else if model.draft.symbol.isEmpty {
                 ActionNote(text: "아이콘 없이 이름과 둘째 줄만 표시합니다.")
             }
+            AppIconEditor(model: model)
             IconGrid(
-                selection: Binding(get: { model.draft.symbol }, set: { symbol in
+                selection: model.draft.appIcon == nil ? model.draft.symbol : nil,
+                choose: { symbol in
                     let isNew = !model.isSelectionOccupied
                     model.draft.chooseIcon(symbol, isNew: isNew)
-                }),
+                },
                 accent: Palette.accent(model.draft.colorIndex),
                 // Dynamic information needs an icon to fall back on.
                 allowsNone: model.draft.displayInformation == nil
@@ -1896,7 +1985,8 @@ private struct InspectorSummary: View {
 }
 
 private struct IconGrid: View {
-    @Binding var selection: String
+    let selection: String?
+    let choose: (String) -> Void
     let accent: Color
     let allowsNone: Bool
 
@@ -1915,7 +2005,7 @@ private struct IconGrid: View {
                     isSelected: selection == choice.symbol,
                     accent: accent
                 ) {
-                    selection = choice.symbol
+                    choose(choice.symbol)
                 }
             }
         }

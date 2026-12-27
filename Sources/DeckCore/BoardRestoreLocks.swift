@@ -79,6 +79,12 @@ struct RestoreLocks {
             if added { dynamicChanges.append("\(place) · 센서") }
             if added && (!allowDynamic || hidden) { entry.display?.showLocked = false }
         }
+        if entry.appBackground?.showLocked == true {
+            let added = prior?.visible != true || prior?.appBackground?.showLocked != true
+                || prior?.appBackground?.target != entry.appBackground?.target
+            if added { dynamicChanges.append("\(place) · 앱 실행 상태") }
+            if hidden || (added && !allowDynamic) { entry.appBackground?.showLocked = false }
+        }
         if entry.serviceLocked == true {
             let added = prior?.serviceLocked != true || prior?.serviceDisplay != entry.serviceDisplay
             if added { dynamicChanges.append("\(place) · 서비스 상태") }

@@ -201,6 +201,7 @@ struct LockGrants {
         case refresh(QuotaTarget)
         case value(KeyDisplay)
         case service(ServiceDisplay)
+        case appBackground(AppTarget)
     }
 
     private struct Permission {
@@ -336,6 +337,9 @@ struct LockGrants {
             if entry.homeStatusAllowed(longPress: isLong) { add(.shownHomeStatus(home)) }
         }
         if let display = entry.display, display.showLocked { permissions.append(Permission(grant: .value(display))) }
+        if let background = entry.appBackground, background.showLocked {
+            permissions.append(Permission(grant: .appBackground(background.target)))
+        }
         if entry.serviceLocked == true, let service = entry.serviceDisplay {
             permissions.append(Permission(grant: .service(service)))
         }
@@ -361,6 +365,7 @@ extension Board {
         }
         for panel in pages + folderIDs {
             for case let entry? in slots(panel) {
+                if entry.appBackground != nil { return true }
                 for case let .local(action)? in [entry.action, entry.longAction] where needsDisk(action) { return true }
             }
         }

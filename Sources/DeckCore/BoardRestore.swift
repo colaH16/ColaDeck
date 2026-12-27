@@ -216,6 +216,10 @@ private extension Entry {
         action = tap
         longAction = hold
         if !lost.isEmpty, tap == nil, hold == nil { importIssue = .unapproved }
+        if !trusted, appBackground != nil {
+            appBackground = nil
+            lost.append("앱 배경")
+        }
         if !trusted, display != nil || (serviceDisplay != nil && serviceDisplay != .fixed) {
             display = nil
             serviceDisplay = .fixed

@@ -280,6 +280,17 @@ enum KeyRenderer {
     private static let side = 72
 
     static let idleBackground = KeyColor(red: 0.11, green: 0.12, blue: 0.14)
+    /// Keep white labels legible even when a very bright color was picked.
+    static func backgroundColor(_ rgb: Int) -> KeyColor {
+        let color = KeyColor(rgb)
+        for step in 0...20 {
+            let factor = 1 - Double(step) / 20
+            let shade = KeyColor(red: color.red * factor, green: color.green * factor, blue: color.blue * factor)
+            if KeyColor.white.contrast(with: shade) >= 5 { return shade }
+        }
+        return idleBackground
+    }
+
     /// The pressed key looks the same in every phase; only its badge changes.
     static let mainBackground = KeyColor(0x4a4e55)
     static let badgeGlyph = KeyColor(0x10141a)
@@ -302,9 +313,9 @@ enum KeyRenderer {
                                 feedback: NeighborFeedback.Phase? = nil,
                                 strength: FeedbackStrength = .standard,
                                 isolated: Bool = false,
-                                quota: QuotaPresentation? = nil) -> Data? {
+                                quota: QuotaPresentation? = nil, backgroundRGB: Int? = nil) -> Data? {
         bitmap(tile, pressed: pressed, state: state, value: value, feedback: feedback,
-               strength: strength, isolated: isolated, quota: quota)?
+               strength: strength, isolated: isolated, quota: quota, backgroundRGB: backgroundRGB)?
             .representation(using: .jpeg, properties: [.compressionFactor: 0.92])
     }
 
@@ -313,7 +324,7 @@ enum KeyRenderer {
                                   feedback: NeighborFeedback.Phase? = nil,
                                   strength: FeedbackStrength = .standard,
                                   isolated: Bool = false,
-                                  quota: QuotaPresentation? = nil) -> NSBitmapImageRep? {
+                                  quota: QuotaPresentation? = nil, backgroundRGB: Int? = nil) -> NSBitmapImageRep? {
         guard let base = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -333,7 +344,7 @@ enum KeyRenderer {
         cg.scaleBy(x: -1, y: -1)
 
         let phase = pressed ? (feedback ?? .pressed) : feedback
-        let background = pressed ? mainBackground : phase?.background(strength) ?? idleBackground
+        let background = pressed ? mainBackground : phase?.background(strength) ?? backgroundRGB.map(backgroundColor) ?? idleBackground
         let badge: KeyLayout.Badge = phase == nil ? .none : pressed && isolated ? .large : .small
 
         let bounds = NSRect(x: 0, y: 0, width: side, height: side)
@@ -348,7 +359,7 @@ enum KeyRenderer {
         }
         if let tile {
             let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
-            let legibleTint = phase == nil ? tint : tint.legible(on: background)
+            let legibleTint = phase == nil && backgroundRGB == nil ? tint : tint.legible(on: background)
             if let quota, visibleText(state) == nil, visibleText(value) == nil {
                 drawQuota(quota, on: tile, tint: legibleTint, background: background, badge: badge, cg: cg)
             } else {
@@ -375,7 +386,7 @@ enum KeyRenderer {
         }
         let hasState = state != nil || value != nil
         let title = KeyLayout.title(hasState: hasState)
-        drawSymbol(tile.symbol, tint: tint.nsColor, in: KeyLayout.icon(hasState: hasState, badge: badge), cg: cg)
+        drawSymbol(tile, tint: tint.nsColor, in: KeyLayout.icon(hasState: hasState, badge: badge), cg: cg)
         if let state {
             drawTitle(state, in: KeyLayout.state, size: state.count > 8 ? 11 : 14)
         } else if let value {
@@ -397,7 +408,7 @@ enum KeyRenderer {
         let captions = [tile.title, tile.subtitle].compactMap { visibleText($0) }
         let layout = KeyLayout.sparse(hasIcon: !tile.symbol.isEmpty, hasState: state != nil, hasValue: value != nil,
                                       captions: captions.count, badge: badge)
-        if let icon = layout.icon { drawSymbol(tile.symbol, tint: tint.nsColor, in: icon, cg: cg) }
+        if let icon = layout.icon { drawSymbol(tile, tint: tint.nsColor, in: icon, cg: cg) }
         // The subtitle is never larger than the title.
         var largest = CGFloat.greatestFiniteMagnitude
         for (caption, row) in zip(captions, layout.captions) {
@@ -429,7 +440,7 @@ enum KeyRenderer {
         badge: KeyLayout.Badge, cg: CGContext
     ) {
         let layout = KeyLayout.captions(hasState: state != nil, hasValue: value != nil, badge: badge)
-        drawSymbol(tile.symbol, tint: tint.nsColor, in: layout.icon, cg: cg)
+        drawSymbol(tile, tint: tint.nsColor, in: layout.icon, cg: cg)
         let title = visibleText(tile.title) ?? ""
         let sizes = captionSizes(title: title, subtitle: subtitle, in: layout)
         drawLine(subtitle, size: sizes.subtitle, live: false, in: layout.subtitle, cg: cg)
@@ -518,7 +529,7 @@ enum KeyRenderer {
         let texts = [tile.title, tile.subtitle].compactMap { visibleText($0) }
         let layout = KeyLayout.quota(hasSecondary: secondary != nil, hasNote: note != nil, badge: badge,
                                      hasIcon: !tile.symbol.isEmpty, hasCaptions: !texts.isEmpty)
-        if let icon = layout.icon { drawSymbol(tile.symbol, tint: tint.nsColor, in: icon, cg: cg) }
+        if let icon = layout.icon { drawSymbol(tile, tint: tint.nsColor, in: icon, cg: cg) }
         if let account = visibleText(quota.account) {
             let size = lineSize(account, live: true, in: layout.account)
             // Lines are centered in their row. A row as wide as the text starts right after the icon.
@@ -671,8 +682,15 @@ enum KeyRenderer {
     }
 
     @MainActor private static func drawSymbol(
-        _ name: String, tint: NSColor, in box: NSRect, cg: CGContext
+        _ tile: Tile, tint: NSColor, in box: NSRect, cg: CGContext
     ) {
+        let name = tile.symbol
+        // Service warnings and lock badges can replace the user's static icon.
+        if let image = tile.staticArtwork?.bitmap {
+            let side = min(box.width, box.height)
+            cg.draw(image, in: NSRect(x: box.midX - side / 2, y: box.midY - side / 2, width: side, height: side))
+            return
+        }
         // No icon was chosen. Only an unknown name gets a replacement.
         guard !name.isEmpty else { return }
         let config = NSImage.SymbolConfiguration(pointSize: 30, weight: .semibold)

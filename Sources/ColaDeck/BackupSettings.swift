@@ -146,8 +146,20 @@ struct BackupSettings<Facts: View>: View {
     }
 
     @ViewBuilder private func retention(count: Binding<Int>, days: Binding<Int>) -> some View {
-        Stepper("최근 사본 \(count.wrappedValue)개", value: count, in: 1...500)
-        Stepper("날짜별 마지막 사본 \(days.wrappedValue)일", value: days, in: 0...365)
+        setting("최근 사본", value: count, unit: "개", range: 1...500)
+        setting("날짜별 마지막 사본", value: days, unit: "일", range: 0...365)
+    }
+
+    private func setting(_ label: String, value: Binding<Int>, unit: String, range: ClosedRange<Int>) -> some View {
+        let amount = "\(value.wrappedValue)\(unit)"
+        return LabeledContent(label) {
+            HStack(spacing: 6) {
+                Text(amount).monospacedDigit().accessibilityHidden(true)
+                Stepper(label, value: value, in: range)
+                    .labelsHidden()
+                    .accessibilityValue(amount)
+            }.fixedSize()
+        }
     }
 
     private var folder: some View {
@@ -168,7 +180,7 @@ struct BackupSettings<Facts: View>: View {
                 }
             }.disabled(busy)
             if draft.folder != nil {
-                Stepper("폴더에 저장할 간격 \(draft.interval)분", value: $draft.interval, in: 1...120)
+                setting("폴더에 저장할 간격", value: $draft.interval, unit: "분", range: 1...120)
                 retention(count: $draft.externalCount, days: $draft.externalDays)
             }
             Text("iCloud Drive나 OneDrive 폴더를 선택할 수 있습니다. 폴더에 기록한 뒤의 업로드 상태는 동기화 앱에서 확인하세요. 위치를 바꾸면 이전 폴더의 대기 사본은 그 위치를 다시 선택할 때 보냅니다.")

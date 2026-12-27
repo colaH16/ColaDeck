@@ -41,10 +41,17 @@ extension Tile {
 extension TileDraft {
     /// Makes the icon the user's own, even if it is the one the key had only borrowed or was suggested.
     mutating func chooseIcon(_ icon: String, isNew: Bool) {
+        appIcon = nil
         symbol = icon
         faceBasis.filledSymbol = nil
         faceBasis.ownsSymbol = isNew
         pickedDefaultIcon = isNew && icon == Self.blank.symbol
+    }
+
+    mutating func chooseAppIcon(_ icon: AppIcon, isNew: Bool) {
+        chooseIcon("app.fill", isNew: isNew)
+        appIcon = icon
+        if isNew && trimmedTitle.isEmpty { faceBasis.ownsTitle = true }
     }
 
     /// Whether the key has neither a caption nor an icon. The default icon of a new key does not count,
@@ -57,7 +64,7 @@ extension TileDraft {
     // MARK: Suggestions
 
     private var acceptsTitle: Bool { !faceBasis.isSaved && !faceBasis.ownsTitle }
-    private var acceptsSymbol: Bool { !faceBasis.isSaved && !faceBasis.ownsSymbol }
+    private var acceptsSymbol: Bool { appIcon == nil && !faceBasis.isSaved && !faceBasis.ownsSymbol }
 
     /// Fills in the blank title of a new key, unless the user wants none.
     mutating func suggestTitle(_ newTitle: String) {

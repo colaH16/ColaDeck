@@ -235,7 +235,7 @@ enum ElgatoAppend {
         for id in next.pages + next.folderIDs where !known.contains(id) {
             // Page and Back keys are always visible, and folder keys only follow their contents.
             let isShown = next.slots(id).compactMap { $0 }.contains {
-                ($0.kind == .regular && $0.visible) || $0.serviceLocked == true || $0.display?.showLocked == true
+                ($0.kind == .regular && $0.visible) || $0.serviceLocked == true || $0.appBackground?.showLocked == true || $0.display?.showLocked == true
                     || $0.homeStatusLocked || $0.longHomeStatusLocked
             }
             guard !isShown else { throw Failure.shownWhileLocked }

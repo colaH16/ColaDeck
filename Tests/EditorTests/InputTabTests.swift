@@ -413,6 +413,27 @@ struct InputTabTests {
         }
     }
 
+    @Test func editingOnlyBackgroundKeepsRestoredInputPermissions() throws {
+        try usingStore { model, _ in
+            enterPermittedKey(in: model)
+            model.draft.appBackground = AppBackground(target: AppTarget(path: "/A.app", bundleID: "test.a", identity: "a"))
+            model.draft.appBackground?.showLocked = true
+            let expected = model.draft
+            var modeSwitch = InputModeSwitch()
+            model.chooseInput(.readOnly, with: &modeSwitch)
+            model.draft.appBackground?.running = 0x012345
+            model.chooseInput(.press, with: &modeSwitch)
+            #expect(model.draft.action == expected.action && model.draft.longAction == expected.longAction)
+            #expect(model.draft.appBackground?.showLocked == true)
+            #expect(model.draft.appBackground?.running == 0x012345)
+            model.chooseInput(.readOnly, with: &modeSwitch)
+            model.draft.appBackground?.target = AppTarget(path: "/B.app", bundleID: "test.b", identity: "b")
+            model.chooseInput(.press, with: &modeSwitch)
+            #expect(model.draft.action == expected.action && model.draft.longAction == expected.longAction)
+            #expect(model.draft.appBackground?.showLocked == false)
+        }
+    }
+
     @Test func hidingTheKeyMeanwhileWithdrawsRestoredPermissions() throws {
         try usingStore { model, _ in
             enterPermittedKey(in: model)

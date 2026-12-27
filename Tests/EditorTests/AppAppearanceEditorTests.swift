@@ -1,0 +1,140 @@
+import DeckCore
+import Foundation
+import Testing
+@testable import ColaDeck
+
+// AC-061, AC-062. Synthetic icons and temporary boards only.
+@MainActor
+struct AppAppearanceEditorTests {
+    let target = AppTarget(path: "/Apps/Paint.app", bundleID: "test.paint", identity: "first")
+    let other = AppTarget(path: "/Apps/Other.app", bundleID: "test.other", identity: "second")
+
+    private func withModel(_ check: (EditorModel, BoardStore, AppIcon) throws -> Void) throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = BoardStore(url: directory.appending(path: "board.json"))
+        var board = Board(first: [])
+        board.usesCommonTiming = true
+        try store.save(board)
+        let icon = try #require(AppIcon(rgba: Data(repeating: 255, count: AppIcon.side * AppIcon.side * 4)))
+        try check(EditorModel(store: store), store, icon)
+    }
+
+    @Test(arguments: AppFacePart.allCases)
+    func appRecommendationsAreIndependent(_ part: AppFacePart) throws {
+        try withModel { model, store, icon in
+            let action = LocalAction.quit(target)
+            model.draft.setLocal(.media(.mute), longPress: false)
+            model.draft.setLocal(action, longPress: true)
+            model.draft.title = ""
+            model.draft.subtitle = "둘째"
+            model.draft.chooseIcon("heart.fill", isNew: true)
+            model.draft.visible = true
+            model.draft.selectBackground(other)
+            model.draft.appBackground?.showLocked = true
+            try #require(model.canSave)
+            model.saveDraft()
+            try #require(!model.isDirty, "\(model.status)")
+            let original = model.draft
+            #expect(original.appBackground?.showLocked == true)
+            let suggestion = try #require(AppFaceChange(in: model, action: action, longPress: true, icon: icon))
+            #expect(suggestion.apply(part, in: model))
+            var expected = original
+            if part != .name { expected.chooseAppIcon(icon, isNew: false) }
+            if part != .icon { expected.title = "Paint 종료" }
+            #expect(model.draft == expected)
+            model.undo()
+            #expect(model.draft == original)
+            model.redo()
+            #expect(model.draft == expected)
+            try #require(model.canSave)
+            model.saveDraft()
+            try #require(!model.isDirty, "\(model.status)")
+            #expect(EditorModel(store: store).draft == expected)
+        }
+    }
+
+    @Test func appPickCannotReplaceAnEarlierRecommendationWithoutApplyingIt() throws {
+        try withModel { model, _, _ in
+            model.draft.setLocal(.media(.mute), longPress: false)
+            let old = model.draft
+            model.draft.setLocal(.openApp(target), longPress: false)
+            #expect(model.draft.title == old.title && model.draft.symbol == old.symbol)
+            #expect(model.draft.action == .local(.openApp(target)))
+        }
+    }
+
+    @Test func failedAndStalePicksKeepManualValues() throws {
+        try withModel { model, _, icon in
+            let action = LocalAction.openApp(target)
+            model.draft.title = "수동"
+            model.draft.chooseAppIcon(icon, isNew: true)
+            model.draft.setLocal(action, longPress: false)
+            let old = model.draft
+            #expect(old.title == "수동" && old.appIcon == icon)
+            let pick = AppearancePick(in: model, path: other.path)
+            let failed = try #require(AppFaceChange(in: model, action: action, longPress: false, icon: nil))
+            #expect(!failed.apply(.icon, in: model))
+            #expect(!failed.apply(.both, in: model))
+            #expect(old == model.draft)
+            model.draft.chooseIcon("app.fill", isNew: true)
+            #expect(model.draft.appIcon == nil)
+            #expect(!pick.isCurrent(in: model))
+            #expect(!failed.apply(.name, in: model))
+            model.select(1)
+            #expect(!failed.apply(.name, in: model))
+        }
+    }
+
+    @Test func displayOnlyAndHoldStayIndependent() throws {
+        try withModel { model, store, icon in
+            model.draft.chooseAppIcon(icon, isNew: true)
+            model.draft.selectBackground(other)
+            #expect(model.draft.inputChoice == .readOnly)
+            #expect(model.draft.nameSummary == "이름 없음")
+            #expect(model.draft.iconSummary(symbolName: "") == "정적 · 앱 아이콘")
+            #expect(model.draft.backgroundSummary == "앱 실행 여부 · Other")
+            try #require(model.canSave)
+            model.saveDraft()
+            try #require(!model.isDirty, "\(model.status)")
+            #expect(EditorModel(store: store).draft.appIcon == icon)
+            model.select(1)
+            var draft = model.draft
+            let chosen = draft.chooseDiscord(.talk, mode: .hold, longPress: false)
+            #expect(chosen)
+            model.draft = draft
+            model.draft.title = ""
+            model.draft.chooseAppIcon(icon, isNew: true)
+            model.draft.selectBackground(target)
+            #expect(model.draft.inputChoice == .hold)
+            #expect(model.draft.action == draft.action)
+            #expect(model.draft.title.isEmpty && model.draft.appIcon == icon)
+            #expect(model.draft.effectiveService == draft.effectiveService)
+        }
+    }
+
+    @Test func backgroundSelectionKeepsColorsAndRequiresNewPermission() throws {
+        try withModel { model, _, _ in
+            #expect(model.draft.backgroundSummary == "기본")
+            model.draft.title = "초안"
+            model.draft.subtitle = "설정"
+            #expect(model.draft.nameSummary == "초안 / 설정")
+            model.draft.visible = true
+            model.draft.selectBackground(target)
+            #expect(model.draft.appBackground?.showLocked == false)
+            model.draft.appBackground?.showLocked = true
+            model.draft.appBackground?.running = 0xFA40AB
+            model.draft.appBackground?.stopped = 0x001122
+            #expect(model.draft.appBackground?.showLocked == true)
+            model.draft.selectBackground(other)
+            #expect(model.draft.appBackground == AppBackground(target: other, running: 0xFA40AB, stopped: 0x001122))
+            model.draft.appBackground?.showLocked = true
+            model.draft.visible = false
+            #expect(model.draft.appBackground?.showLocked == false)
+            for value in [0, 0xFFFFFF, 0xFA40AB, 0x001122] {
+                #expect(AppBackground.rgb(AppBackground.color(value)) == value)
+            }
+        }
+    }
+}

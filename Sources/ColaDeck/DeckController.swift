@@ -527,6 +527,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     let obs = OBSClient()
     private(set) lazy var quota = QuotaCoordinator(home: home)
     private let quotaFollower = QuotaFollower()
+    private var appChanges: AnyCancellable?
     private var quotaBoard: AnyCancellable?
     private let launcher = ServiceLauncher()
     private let local = LocalDispatch()
@@ -600,6 +601,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             if isProtected { self?.recovery.stop(.protected) }
         }
         feedback.onChange = { [weak self] in self?.presentFrame() }
+        appChanges = AppRunState.changes.sink { [weak self] _ in
+            guard let self, screen.entries.contains(where: { $0?.appBackground != nil }) else { return }
+            batch { self.render(onlyIfChanged: true) }
+        }
         displays.onTick = { [weak self] in self?.batch { self?.render(onlyIfChanged: true) } }
         NotificationCenter.default.addObserver(self, selector: #selector(feedbackStrengthChanged),
                                                name: FeedbackStrength.changed, object: nil)
@@ -742,6 +747,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard isTerminating || mayQuit() else { return .terminateCancel }
         // Every path below ends the app, and shutting Discord down can take a while.
         isTerminating = true
+        appChanges = nil
         recovery.stop(.quitting)
         cancelMulti()
         quotaBoard = nil
@@ -769,6 +775,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        appChanges = nil
         recovery.stop(.quitting)
         cancelMulti()
         launcher.cancel()
@@ -1383,7 +1390,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                 return cached
             }
             guard let up = KeyRenderer.jpeg(tile.tile, pressed: false, state: tile.drawnState, value: tile.drawnValue,
-                                            quota: tile.quota),
+                                            quota: tile.quota, backgroundRGB: tile.backgroundRGB),
                   let down = KeyRenderer.jpeg(tile.tile, pressed: true, state: tile.drawnState, value: tile.drawnValue,
                                               feedback: .pressed, strength: strength,
                                               isolated: tile.isolated, quota: tile.quota) else { return nil }
@@ -1400,6 +1407,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             quota.presentation(target, at: now)
         })
         var face = DeviceFace(entry, at: index, screen: screen, board: board, home: home, services: services)
+        face.backgroundRGB = screen.background(at: index, board: board).flatMap { AppRunState.color($0) }
         if let step = multi.shownStep(at: index, on: screen.page) {
             face.show(progress: step, of: entry, at: index, screen: screen, board: board, home: home,
                       services: services)

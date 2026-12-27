@@ -183,7 +183,7 @@ struct LockGesture: Identifiable {
 /// One setting about what a key shows while locked.
 struct LockSwitch: Identifiable {
     enum Kind: Hashable {
-        case visible, sensor, service
+        case visible, sensor, service, appBackground
         /// The state of the device behind the tap, or behind the long press.
         case home(Bool)
     }
@@ -250,6 +250,9 @@ struct LockKey: Identifiable {
         if let display = entry.display {
             result.append(disclosure(.sensor, "\(display.kind.menuTitle) 표시", isOn: display.showLocked))
         }
+        if let background = entry.appBackground {
+            result.append(disclosure(.appBackground, "배경에 앱 실행 상태 표시", isOn: background.showLocked))
+        }
         if entry.choosesService, let service = entry.serviceDisplay, service != .fixed {
             let title = service.quotaTarget == nil ? service.editorTitle : "\(service.editorTitle) 사용량"
             result.append(disclosure(.service, "\(title) 표시", isOn: entry.serviceLocked == true))
@@ -277,6 +280,7 @@ struct LockKey: Identifiable {
         switch kind {
         case .visible: .visible(page, index, isOn)
         case .sensor: .sensor(page, index, isOn)
+        case .appBackground: .appBackground(page, index, isOn)
         case .service: .service(page, index, isOn)
         case .home(let isLong): .home(LockInput(page: page, index: index, longPress: isLong), isOn)
         }

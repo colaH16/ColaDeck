@@ -28,7 +28,9 @@ public struct AppTarget: Codable, Hashable, Sendable {
     }
 
     public func matchesDisk() -> Bool {
-        isValid && Self.inspect(path) == self
+        // Build 18 pinned the exact plist bytes. Never infer consent for a changed
+        // manifest from that opaque digest, even if the path and UUID still match.
+        isValid && Self.inspect(path, legacyWebDigest: isWebApp && !identity.hasPrefix(Self.webVersion)) == self
     }
 
     /// Proposals only. Never pick an app by name, launch anything, or crawl the disk.
@@ -47,6 +49,10 @@ public struct AppTarget: Codable, Hashable, Sendable {
 
     /// Read fresh metadata rather than trusting a Bundle cached before an app was replaced.
     public static func inspect(_ path: String) -> AppTarget? {
+        inspect(path, legacyWebDigest: false)
+    }
+
+    private static func inspect(_ path: String, legacyWebDigest: Bool) -> AppTarget? {
         let path = path.hasSuffix("/") ? String(path.dropLast()) : path
         guard validPath(path), let real = canonical(path), validPath(real),
               let root = attributes(real, type: S_IFDIR), access(real, R_OK) == 0 else { return nil }
@@ -60,22 +66,33 @@ public struct AppTarget: Codable, Hashable, Sendable {
 
         // Keep an identity across a rename but require fresh confirmation after replacement.
         // The saved layout never needs the web manifest or start address.
-        var digest = SHA256()
-        digest.update(data: data)
-        digest.update(data: Data("\(root.st_ino):\(root.st_birthtimespec.tv_sec):\(root.st_birthtimespec.tv_nsec)".utf8))
         let web = info["LSTemplateApplication"] != nil || id.hasPrefix(webPrefix)
+        let metadata: Data
         if web {
             guard validWebTemplate(info, id: id), infoPath == real + "/Contents/Info.plist",
                   !FileManager.default.fileExists(atPath: real + "/Contents/MacOS"),
                   validSeal(url) else { return nil }
+            if legacyWebDigest {
+                metadata = data
+            } else {
+                guard let stable = webMetadata(info) else { return nil }
+                metadata = stable
+            }
         } else {
+            metadata = data
+        }
+        var digest = SHA256()
+        digest.update(data: metadata)
+        digest.update(data: Data("\(root.st_ino):\(root.st_birthtimespec.tv_sec):\(root.st_birthtimespec.tv_nsec)".utf8))
+        if !web {
             if let type = info["CFBundlePackageType"] as? String, type != "APPL" && type != "FNDR" { return nil }
             guard let executable = info["CFBundleExecutable"] as? String,
                   !executable.isEmpty, !executable.contains("/"), !executable.contains("\0"),
                   let (binary, code) = executableInside(url), binary.lastPathComponent == executable else { return nil }
             digest.update(data: Data("\(code.st_ino):\(code.st_size):\(code.st_mtimespec.tv_sec):\(code.st_mtimespec.tv_nsec)".utf8))
         }
-        return AppTarget(path: path, bundleID: id, identity: Data(digest.finalize()).base64EncodedString(),
+        let prefix = web && !legacyWebDigest ? webVersion : ""
+        return AppTarget(path: path, bundleID: id, identity: prefix + Data(digest.finalize()).base64EncodedString(),
                          resolvedPath: real, isWebApp: web)
     }
 
@@ -107,6 +124,21 @@ public struct AppTarget: Codable, Hashable, Sendable {
             if let path = canonical(root + suffix), path.hasPrefix(root + "/") { return path }
         }
         return nil
+    }
+
+    private static let webVersion = "web2:"
+
+    /// Ignore serialization order/format and refreshable presentation fields only.
+    /// Keep all URLs (including the entire start URL), scope, template, and unknown keys.
+    /// The unmodified bundle must still pass strict signature validation on every check.
+    private static func webMetadata(_ info: [String: Any]) -> Data? {
+        guard var manifest = info["Manifest"] as? [String: Any] else { return nil }
+        var stable = info
+        for key in ["name", "short_name", "description", "theme_color", "background_color"] {
+            if manifest[key] is String { manifest.removeValue(forKey: key) }
+        }
+        stable["Manifest"] = manifest
+        return try? PropertyListSerialization.data(fromPropertyList: stable, format: .xml, options: 0)
     }
 
     private static let webPrefix = "com.apple.Safari.WebApp."

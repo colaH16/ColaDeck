@@ -11,6 +11,7 @@ struct FaceChange: Equatable, Sendable {
     let action: KeyAction
     let currentTitle: String
     let currentSymbol: String
+    let currentIcon: AppIcon?
     /// Nil if the title stays.
     let title: String?
     /// Nil if the icon stays.
@@ -52,6 +53,8 @@ extension EditorModel {
                   let after = draft.shownAction(longPress: longPress),
                   before != after, draft.followsState(of: after),
                   let from = suggestion(for: before), let to = suggestion(for: after) else { continue }
+            // App picks may fill unassigned fields only. Replacements require the preview buttons.
+            if case .local(let local) = after, local.suggestsAppIcon { continue }
             let other = draft.shownAction(longPress: !longPress).flatMap { suggestion(for: $0) }
             draft.renew(from: from, to: to, besides: other)
         }
@@ -65,10 +68,11 @@ extension EditorModel {
               let face = suggestion(for: action) else { return nil }
         let name = face.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = name == draft.trimmedTitle ? nil : name
-        let symbol = face.symbol == draft.symbol ? nil : face.symbol
+        let symbol = face.symbol == draft.symbol && draft.appIcon == nil ? nil : face.symbol
         guard title != nil || symbol != nil else { return nil }
         return FaceChange(page: page, index: selection, slotRevision: slotRevision, longPress: longPress, action: action,
-                          currentTitle: draft.trimmedTitle, currentSymbol: draft.symbol, title: title, symbol: symbol)
+                          currentTitle: draft.trimmedTitle, currentSymbol: draft.symbol, currentIcon: draft.appIcon,
+                          title: title, symbol: symbol)
     }
 
     /// Puts a previewed change into the draft as one step to undo. Returns false if the key is not as it
@@ -90,13 +94,16 @@ struct SuggestedFace: View {
     let longPress: Bool
 
     var body: some View {
-        if let change = model.faceChange(longPress: longPress) {
+        if !model.readOnly, case .local(let local)? = model.draft.shownAction(longPress: longPress),
+           local.suggestsAppIcon {
+            AppSuggestion(model: model, longPress: longPress, action: local).id(local)
+        } else if let change = model.faceChange(longPress: longPress) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("추천 표시")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 if let title = change.title { titleRow(from: change.currentTitle, to: title) }
-                if let symbol = change.symbol { symbolRow(from: change.currentSymbol, to: symbol) }
+                if let symbol = change.symbol { symbolRow(from: change.currentSymbol, icon: change.currentIcon, to: symbol) }
                 Button(change.buttonTitle) { model.applyFace(change) }
                     .controlSize(.small)
                     .help("입력 중인 내용에만 적용합니다. 저장해야 키가 바뀝니다.")
@@ -122,10 +129,11 @@ struct SuggestedFace: View {
         .accessibilityLabel("이름 변경: \(current)에서 \(new)")
     }
 
-    private func symbolRow(from old: String, to new: String) -> some View {
+    private func symbolRow(from old: String, icon: AppIcon?, to new: String) -> some View {
         HStack(spacing: 6) {
             Text("아이콘").foregroundStyle(.secondary)
-            if old.isEmpty { Text("없음") } else { Image(systemName: old) }
+            if let icon { Image(nsImage: icon.image).resizable().frame(width: 18, height: 18) }
+            else if old.isEmpty { Text("없음") } else { Image(systemName: old) }
             arrow
             Image(systemName: new)
         }
@@ -136,5 +144,96 @@ struct SuggestedFace: View {
 
     private var arrow: some View {
         Image(systemName: "arrow.right").foregroundStyle(.secondary)
+    }
+}
+
+enum AppFacePart: CaseIterable {
+    case name, icon, both
+
+    var button: String {
+        switch self {
+        case .name: "이름만"
+        case .icon: "앱 아이콘만"
+        case .both: "둘 다"
+        }
+    }
+}
+
+struct AppFaceChange {
+    let scope: ModeScope
+    let before: TileDraft
+    let title: String?
+    let icon: AppIcon?
+
+    @MainActor init?(in model: EditorModel, action: LocalAction, longPress: Bool, icon: AppIcon?) {
+        guard !model.readOnly, action.suggestsAppIcon,
+              model.draft.shownAction(longPress: longPress) == .local(action) else { return nil }
+        scope = model.modeScope
+        before = model.draft
+        title = action.face.title
+        self.icon = icon
+    }
+
+    func allows(_ part: AppFacePart) -> Bool {
+        (part == .name || icon != nil) && (part == .icon || title != nil)
+    }
+
+    @MainActor @discardableResult
+    func apply(_ part: AppFacePart, in model: EditorModel) -> Bool {
+        guard allows(part), !model.readOnly, model.modeScope == scope, model.draft == before else { return false }
+        var draft = model.draft
+        if part != .icon, let title {
+            draft.title = title
+            draft.faceBasis.ownsTitle = !model.isSelectionOccupied
+        }
+        if part != .name, let icon { draft.chooseAppIcon(icon, isNew: !model.isSelectionOccupied) }
+        model.draft = draft
+        return true
+    }
+}
+
+private struct AppSuggestion: View {
+    @ObservedObject var model: EditorModel
+    let longPress: Bool
+    let action: LocalAction
+    @State private var icon: AppIcon?
+    @State private var loaded = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        if let change = AppFaceChange(in: model, action: action, longPress: longPress, icon: icon) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("추천 표시").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                HStack {
+                    if let icon { Image(nsImage: icon.image).resizable().frame(width: 30, height: 30) }
+                    if let title = change.title { Text(verbatim: title).lineLimit(2) }
+                }
+                if loaded && icon == nil {
+                    Text("앱 아이콘을 가져올 수 없습니다.").font(.caption).foregroundStyle(.orange)
+                }
+                HStack(spacing: 5) {
+                    ForEach(AppFacePart.allCases, id: \.self) { part in
+                        Button(part.button) { change.apply(part, in: model) }
+                            .disabled(!change.allows(part))
+                            .accessibilityLabel("추천 표시 적용, \(part.button)")
+                    }
+                }.controlSize(.small)
+                Text("선택한 항목만 초안에 적용합니다. 둘째 줄과 동적 정보는 유지됩니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .task(id: isEnabled) {
+                // The hidden input tab remains mounted. Only read artwork for a visible suggestion.
+                guard isEnabled, !loaded else { return }
+                var target = action.selectedApp
+                if case .app(let path) = action { target = await localLookup { AppTarget.inspect(path) } }
+                guard !Task.isCancelled else { return }
+                if let target {
+                    let result = await AppIcon.load(from: target)
+                    guard !Task.isCancelled else { return }
+                    icon = result
+                }
+                loaded = true
+            }
+        }
     }
 }

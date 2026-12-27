@@ -44,7 +44,7 @@ struct UnknownEntryField: Error {
 
 private enum EntryField: String, CodingKey {
     case tile, kind, visible, child, action, longAction, suppressDefaultLong, cancelOverride
-    case display, serviceDisplay, serviceLocked, showStatus, importIssue
+    case display, serviceDisplay, serviceLocked, showStatus, importIssue, appBackground
     case homeStatusLocked, longHomeStatusLocked
 }
 
@@ -89,6 +89,12 @@ extension Entry {
         serviceLocked = try fields.decodeIfPresent(Bool.self, forKey: .serviceLocked)
         importIssue = try fields.decodeIfPresent(ImportIssue.self, forKey: .importIssue)
         showStatus = try fields.decodeIfPresent(Bool.self, forKey: .showStatus)
+        do {
+            appBackground = try fields.decodeIfPresent(AppBackground.self, forKey: .appBackground)
+        } catch {
+            throw DecodingError.dataCorruptedError(forKey: .appBackground, in: fields,
+                                                   debugDescription: "Invalid app background")
+        }
         // Absent in v6 files from before they existed, which must not gain a permission.
         homeStatusLocked = try fields.decodeIfPresent(Bool.self, forKey: .homeStatusLocked) ?? false
         longHomeStatusLocked = try fields.decodeIfPresent(Bool.self, forKey: .longHomeStatusLocked) ?? false
