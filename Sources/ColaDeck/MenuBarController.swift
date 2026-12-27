@@ -32,6 +32,26 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var canPerform: Bool { command.isEnabled(stopping: stopping, isBoardBlocked: isBoardBlocked) }
     }
 
+    /// The app's own template icon, or nil when running outside the app bundle, such as with `swift run`.
+    static let icon = loadIcon { Bundle.main.url(forResource: $0, withExtension: "png") }
+
+    /// Combines the 1x and 2x files into one 18-point image, so each display gets its native pixels.
+    static func loadIcon(locate: (String) -> URL?) -> NSImage? {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size)
+        for name in ["ColaDeckTemplate", "ColaDeckTemplate@2x"] {
+            guard let url = locate(name), let source = NSImage(contentsOf: url) else { continue }
+            for representation in source.representations {
+                representation.size = size
+                image.addRepresentation(representation)
+            }
+        }
+        guard !image.representations.isEmpty else { return nil }
+        image.isTemplate = true
+        image.accessibilityDescription = "ColaDeck"
+        return image
+    }
+
     let menu = NSMenu()
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let toggleLine = NSMenuItem(title: "", action: #selector(MenuBarController.toggleDevice), keyEquivalent: "")
@@ -96,7 +116,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.item = item
         guard let button = item.button else { return }
-        let image = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "ColaDeck")
+        let image = Self.icon
+            ?? NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "ColaDeck")
         image?.isTemplate = true
         button.image = image
         button.target = self

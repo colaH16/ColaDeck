@@ -276,10 +276,18 @@ private struct EditorHeader: View {
 
     private var controls: some View {
         HStack(spacing: 12) {
-            Label("ColaDeck", systemImage: "square.grid.3x3.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize()
+            Label {
+                Text("ColaDeck")
+            } icon: {
+                if let icon = MenuBarController.icon {
+                    Image(nsImage: icon).renderingMode(.template).accessibilityHidden(true)
+                } else {
+                    Image(systemName: "square.grid.3x3.fill").accessibilityHidden(true)
+                }
+            }
+            .font(.system(size: 16, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize()
             Divider().frame(height: 16)
             if !needsAccessibility { statusText }
             if let key = device.pressed.min() {

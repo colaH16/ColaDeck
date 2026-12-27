@@ -4,6 +4,7 @@
 <dict>
     <key>CFBundleName</key><string>ColaDeck</string>
     <key>CFBundleExecutable</key><string>ColaDeck</string>
+    <key>CFBundleIconFile</key><string>ColaDeck</string>
     <key>CFBundleIdentifier</key><string>com.github.colaH16.ColaDeck</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleDevelopmentRegion</key><string>ko</string>
