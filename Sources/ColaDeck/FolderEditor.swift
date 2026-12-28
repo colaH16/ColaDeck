@@ -363,10 +363,10 @@ struct FolderBackButton: View {
         Button {
             model.goBack()
         } label: {
-            Image(systemName: "chevron.left")
+            Image(systemName: "arrow.uturn.backward")
         }
         .disabled(!model.canGoBack)
-        .help("뒤로")
+        .help("들어오기 전 화면으로 돌아갑니다. (격자에서 ⌘↑)")
         .accessibilityLabel("뒤로")
     }
 }
@@ -421,7 +421,7 @@ struct FolderManager: View {
             let names = FolderLinks.names(in: model.layout)
             List(folders, id: \.self) { id in
                 FolderRow(model: model, id: id, names: names) {
-                    model.navigate(to: id)
+                    model.browsePage(id)
                     dismiss()
                 }
             }

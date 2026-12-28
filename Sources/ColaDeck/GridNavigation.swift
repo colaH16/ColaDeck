@@ -15,6 +15,7 @@ enum GridCommand: Equatable {
     case clear, cancel, save
     /// Opens the page or folder of the key, or returns from it.
     case open, back
+    case previousPage, nextPage
     /// A key that is still held down. Swallowed, so that nothing happens twice.
     case held
 
@@ -37,7 +38,9 @@ enum GridCommand: Equatable {
             switch direction {
             case .down: return .open
             case .up: return .back
-            default: return nil
+            case .left: return .previousPage
+            case .right: return .nextPage
+            @unknown default: return nil
             }
         }
         // Reaches the grid only while the save button is disabled.
@@ -85,7 +88,8 @@ struct GridLink: Equatable {
 
 /// A move that is aimed with the keyboard and changes nothing yet.
 struct GridMove: Equatable {
-    let page: UUID
+    /// Changes even when a device round trip returns to the same page and selected slot.
+    private let dragNonce: String
     let revision: Int
     let source: Int
     private(set) var target: Int
@@ -94,7 +98,7 @@ struct GridMove: Equatable {
     @MainActor init?(_ model: EditorModel, toward direction: MoveCommandDirection) {
         guard model.canMoveKey(at: model.selection),
               let target = DeckSpec.neighbor(of: model.selection, toward: direction) else { return nil }
-        page = model.page
+        dragNonce = model.dragNonce
         revision = model.slotRevision
         source = model.selection
         self.target = target
@@ -109,7 +113,7 @@ struct GridMove: Equatable {
 
     /// Undo, reloading, another key or another page end the move.
     @MainActor func isCurrent(in model: EditorModel) -> Bool {
-        page == model.page && revision == model.slotRevision && source == model.selection
+        dragNonce == model.dragNonce && revision == model.slotRevision && source == model.selection
             && model.canMoveKey(at: source)
     }
 }

@@ -269,7 +269,7 @@ struct PageManager: View {
     }
 
     private func open(_ id: UUID) {
-        model.navigate(to: id)
+        model.browsePage(id)
         dismiss()
     }
 

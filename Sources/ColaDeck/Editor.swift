@@ -136,6 +136,27 @@ struct Editor: View {
             StatusBar(model: model, session: session)
         }
         .background(Palette.window)
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { note in
+            if let menu = note.object as? NSMenu { model.trackNavigationMenu(menu, active: true) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { note in
+            if let menu = note.object as? NSMenu { model.trackNavigationMenu(menu, active: false) }
+            resumeNavigation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            resumeNavigation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { _ in
+            resumeNavigation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSText.didEndEditingNotification)) { _ in
+            resumeNavigation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ShortcutFieldView.finishedEditing)) { _ in
+            resumeNavigation()
+        }
+        .onChange(of: model.hasIncompleteInput) { resumeNavigation() }
+        .onAppear { resumeNavigation() }
         .preferredColorScheme(.dark)
         .sheet(item: sheet, onDismiss: { grid.returnToGrid() }) { sheet in
             Group {
@@ -153,6 +174,14 @@ struct Editor: View {
         }
         // The inspector is gone while there is no board, and cannot notice that its key is, too.
         .onChange(of: model.diagnostic == nil) { session.cancelSelection(in: model) }
+    }
+
+    private func resumeNavigation() {
+        // AppKit may still have the sheet or field editor attached during its notification.
+        guard model.needsDeviceLocation else { return }
+        Task { @MainActor in
+            if model.needsDeviceLocation { device.refreshEditorLocation() }
+        }
     }
 
     private var sheet: Binding<EditorSession.Sheet?> {
@@ -336,16 +365,21 @@ private struct PageControls: View {
     @State private var managingMultis = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             FolderBackButton(model: model)
-            Menu(model.pageMenuTitle) {
-                ForEach(model.menuPages, id: \.self) { id in
-                    Button(model.label(for: id)) { model.navigate(to: id) }
+            HStack(spacing: 2) {
+                pageButton(forward: false)
+                Menu(model.pageMenuTitle) {
+                    ForEach(model.menuPages, id: \.self) { id in
+                        Button(model.label(for: id)) { model.browsePage(id) }
+                    }
                 }
+                .frame(width: 115)
+                .disabled(model.menuPages.isEmpty)
+                .help(model.pageMenuTitle)
+                pageButton(forward: true)
+                linkToggle
             }
-            .frame(width: 135)
-            .disabled(model.menuPages.isEmpty)
-            .help(model.pageMenuTitle)
             Button { managingPages = true } label: { Label("페이지 관리", systemImage: "rectangle.stack") }
                 .disabled(model.readOnly)
                 .help("페이지를 추가·삭제하고 이름, 순서와 잠금 중 표시를 바꿉니다.")
@@ -367,6 +401,34 @@ private struct PageControls: View {
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 12)
+    }
+
+    private func pageButton(forward: Bool) -> some View {
+        let name = forward ? "다음 페이지" : "이전 페이지"
+        return Button { model.cyclePage(forward: forward) } label: {
+            Image(systemName: forward ? "chevron.right" : "chevron.left")
+        }
+        .disabled(!model.canCyclePage)
+        .help("\(name) (격자에서 \(forward ? "⌘→" : "⌘←"))")
+        .accessibilityLabel(name)
+        .accessibilityIdentifier(forward ? "page.next" : "page.previous")
+    }
+
+    private var linkToggle: some View {
+        Toggle(isOn: $model.navigationLinked) { Image(systemName: "link") }
+            .toggleStyle(.button)
+            .disabled(model.readOnly)
+            .help(linkHelp)
+            .accessibilityLabel("편집 화면과 기기의 이동 연동")
+            .accessibilityHint(linkHelp)
+            .accessibilityIdentifier("page.link")
+    }
+
+    private var linkHelp: String {
+        if model.readOnly { return "잠금 미리보기나 편집 보호 상태에서는 이동 연동을 바꿀 수 없습니다." }
+        return model.navigationLinked
+            ? "이동 연동 켜짐 · 편집 화면과 기기가 페이지·폴더를 함께 이동합니다. 누르면 끕니다."
+            : "이동 연동 꺼짐 · 편집 화면과 기기가 따로 이동합니다. 누르면 켭니다."
     }
 }
 
@@ -448,7 +510,7 @@ private struct DeckPreview: View {
         }
         let fixed = model.slots.contains { $0?.kind == .back } ? " 뒤로 키는 움직이지 않습니다." : ""
         return "키를 끌거나 ⌥방향키로 위치를 고른 뒤 Return으로 이동·교환하세요.\(fixed)\n"
-            + "방향키 선택 · Return 편집 · Esc 격자로 · Delete 비우기 · ⌘↓ 열기 · ⌘↑ 돌아가기"
+            + "방향키 선택 · Return 편집 · Esc 격자로 · Delete 비우기 · ⌘↓/두 번 클릭 폴더 열기 · ⌘↑ 돌아가기 · ⌘←→ 페이지"
     }
 
     // MARK: Keyboard
@@ -477,8 +539,30 @@ private struct DeckPreview: View {
             }
             model.goBack()
             announcePlace()
+        case .previousPage: cyclePage(forward: false)
+        case .nextPage: cyclePage(forward: true)
         }
         return .handled
+    }
+
+    /// Does nothing while a move is aimed, which belongs to this page.
+    private func cyclePage(forward: Bool) {
+        guard activeMove == nil else { return }
+        guard model.canCyclePage else { return GridVoice.refuse("이동할 다른 페이지가 없습니다.") }
+        model.cyclePage(forward: forward)
+        announcePlace()
+    }
+
+    /// Waits for the click itself to select the key first, so that it cannot select inside the folder.
+    private func doubleClick(_ index: Int) {
+        guard !model.readOnly else { return }
+        let nonce = model.dragNonce
+        Task { @MainActor in
+            guard !model.readOnly, model.dragNonce == nonce, model.selection == index else { return }
+            let page = model.page
+            model.openFolderOnDoubleClick(index)
+            if model.page != page { announcePlace() }
+        }
     }
 
     private func transfer(_ command: ClipCommand, at index: Int) {
@@ -613,7 +697,8 @@ private struct DeckPreview: View {
                     move = nil
                     model.select(index)
                     if model.preview { model.follow(index) }
-                }
+                },
+                onDoubleClick: { doubleClick(index) }
             )
         }
         .accessibilityActions {
@@ -921,6 +1006,7 @@ private struct SlotView: View {
     let canDrag: Bool
     let payload: String
     let onSelect: () -> Void
+    let onDoubleClick: () -> Void
 
     var body: some View {
         draggableFace
@@ -929,6 +1015,8 @@ private struct SlotView: View {
             .overlay { dropBadge }
             .contentShape(Rectangle())
             .onTapGesture(perform: onSelect)
+            // Simultaneous, so that a single click does not wait for a second one.
+            .simultaneousGesture(TapGesture(count: 2).onEnded { onDoubleClick() })
             .help(helpText)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(index + 1)번 키")

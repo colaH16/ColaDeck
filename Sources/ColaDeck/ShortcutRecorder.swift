@@ -226,10 +226,13 @@ class ShortcutFieldView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func isAccessibilityElement() -> Bool { false }
 
+    static let finishedEditing = Notification.Name("ColaDeck.shortcutFinishedEditing")
+
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
         stopMonitoring()
         session.focusLost()
+        NotificationCenter.default.post(name: Self.finishedEditing, object: self)
         return true
     }
 

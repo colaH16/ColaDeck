@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import DeckCore
 
-/// Navigation on the physical device is independent from the editor selection.
+/// Only the saved board and the actual console session determine what the device can show.
 struct DeviceScreen {
     /// The key and gesture that opened the next panel. Folders are shared, so the way back
     /// and the locked permission both depend on the key that was actually used.
@@ -10,6 +10,9 @@ struct DeviceScreen {
         let page: UUID
         let index: Int
         let longPress: Bool
+        /// The editor opened the folder itself, with or without a key that leads there. `index` is only
+        /// the key to return to. Grants nothing while locked.
+        var manager = false
     }
 
     private enum Route {
@@ -65,6 +68,16 @@ struct DeviceScreen {
         return self.place == place
     }
 
+    /// Goes where the editor is. Only an unlocked screen follows, and only by a route that the saved board
+    /// allows exactly as given. Otherwise nothing changes. No key action runs.
+    mutating func browse(to place: Place, board: Board) -> Bool {
+        guard session == .unlocked, place.session == session else { return false }
+        var next = self
+        guard next.restore(place, board: board) else { return false }
+        self = next
+        return true
+    }
+
     /// Returns to the start page unless every step to the current panel is still allowed.
     mutating func refresh(_ board: Board) {
         guard session != .unknown, !locked || board.activeLockedStart != nil else {
@@ -90,6 +103,8 @@ struct DeviceScreen {
               !locked || board.reachableLockedPages.contains(panels[0]) else { return false }
         return path.indices.allSatisfy { index in
             let step = path[index]
+            guard entries.indices.contains(step.index) else { return false }
+            if step.manager { return session == .unlocked && board.folderName(panels[index + 1]) != nil }
             if isOpenedByList(step, target: panels[index + 1], board: board) { return true }
             return board.canEnter(from: step.page, index: step.index, longPress: step.longPress, locked: locked)
                 && board.destination(from: step.page, index: step.index, locked: locked, longPress: step.longPress,
@@ -580,6 +595,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private var observation: AnyCancellable?
     private var protection: AnyCancellable?
     private var conflict: AnyCancellable?
+    private var navigationSetting: AnyCancellable?
+    private var asleep = false
+    /// Kept apart from the board, so that neither a backup nor undo changes it.
+    private static let navigationLinkedKey = "navigationLinked"
     private static let blockedStatus = "배치 보호 중 · 모든 키 중지"
     private static let elgatoStatus = "Elgato 앱 실행 · USB 반납 중…"
     private var applications: NSKeyValueObservation?
@@ -594,6 +613,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         menuBar.install(for: self)
         // Load the board before anything else can start.
         startBackups()
+        followNavigation()
         protection = editor.$diagnostic.sink { [weak self] failure in
             guard let self else { return }
             if failure != nil {
@@ -604,7 +624,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         }
         // Also set while the file only conflicts, and always before `diagnostic`.
         conflict = editor.$isProtected.sink { [weak self] isProtected in
-            if isProtected { self?.recovery.stop(.protected) }
+            guard isProtected, let self else { return }
+            editor.receiveDevicePlace(nil)
+            recovery.stop(.protected)
         }
         feedback.onChange = { [weak self] in self?.presentFrame() }
         batteryChanges = BatteryMonitor.shared.$devices.dropFirst().receive(on: DispatchQueue.main)
@@ -664,6 +686,56 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         policy.restoreServices(home: home, discord: discord, obs: obs)
     }
 
+    // MARK: Navigation shared with the editor
+
+    private func followNavigation() {
+        editor.navigationLinked = UserDefaults.standard.object(forKey: Self.navigationLinkedKey) as? Bool ?? true
+        editor.isEditingNavigationTarget = { [weak self] in
+            guard let self else { return true }
+            let window = menuBar.editorAnchor?.window
+            return window?.attachedSheet != nil || NSApp.modalWindow != nil
+                || editorSession.sheet(for: editor) != nil || editorSession.isUnfinished(in: editor)
+                || HistoryKeysView.yields(to: window?.firstResponder)
+        }
+        editor.onBrowse = { [weak self] place in self?.browseDevice(place) }
+        // Published before the new value is stored, so this has to run a moment later.
+        navigationSetting = editor.$navigationLinked.dropFirst().removeDuplicates().receive(on: DispatchQueue.main)
+            .sink { [weak self] linked in
+                UserDefaults.standard.set(linked, forKey: Self.navigationLinkedKey)
+                self?.refreshEditorLocation()
+            }
+    }
+
+    /// Whether the device and the editor may move each other right now.
+    private var canLinkNavigation: Bool {
+        editor.navigationLinked && worker?.acceptingInput == true && generation != 0
+            && !asleep && !stopping && !recovering && !handingOff && !isTerminating
+            && !editor.isProtected && editor.diagnostic == nil && board == editor.layout
+            && screen.session == .unlocked && ConsoleSession.current() == .unlocked
+    }
+
+    /// Gives the editor the place of the device, or nil to drop one that it has not shown yet.
+    func refreshEditorLocation() {
+        editor.receiveDevicePlace(canLinkNavigation ? screen.place : nil)
+    }
+
+    /// The user has opened a page or folder in the editor. The device follows without running any key.
+    private func browseDevice(_ place: DeviceScreen.Place) {
+        // This is newer than any movement of the device that the editor has yet to show.
+        editor.receiveDevicePlace(nil)
+        var next = screen
+        guard editor.canSendBrowse, canLinkNavigation, place != screen.place,
+              next.browse(to: place, board: board) else { return }
+        batch {
+            abandonInput()
+            feedback.clear()
+            pressed = []
+            screen = next
+            // A new revision, even for identical keys, so that a key held now counts only after its release.
+            render()
+        }
+    }
+
     /// Independent of USB: saved keys keep their usage current even before a device connects.
     private func followQuota() {
         quota.onChange = { [weak self] in self?.batch { self?.render(onlyIfChanged: true) } }
@@ -711,16 +783,27 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         obs.cancelInput()
         discord.cancelInput()
         stopping = true
+        editor.receiveDevicePlace(nil)
         returnNotice = StartupPolicy.elgatoNotice
         status = Self.elgatoStatus
         worker.stop()
     }
 
-    @objc private func screenLocked() { handoffTask?.cancel(); editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.locked) }
+    @objc private func screenLocked() { leave(.locked) }
     @objc private func screenUnlocked() { sessionWatch.observe(.unlocked); backups.notify() }
-    @objc private func leavingSession() { handoffTask?.cancel(); editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.unknown) }
+    @objc private func leavingSession() { leave(.unknown) }
+
+    private func leave(_ session: ConsoleSession) {
+        handoffTask?.cancel()
+        editor.receiveDevicePlace(nil)
+        editor.invalidateTargetPicks()
+        backups.locked()
+        sessionWatch.observe(session)
+    }
 
     @objc private func sleeping() {
+        asleep = true
+        editor.receiveDevicePlace(nil)
         handoffTask?.cancel()
         editor.invalidateTargetPicks()
         backups.locked()
@@ -736,6 +819,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         home.systemWillSleep()
     }
     @objc private func waking() {
+        asleep = false
         worker?.suspend(false)
         recovery.sleep(false)
         quotaFollower.sleep(false)
@@ -811,6 +895,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func blockKeys() {
         // Set first: cancelling input can request a feedback frame of the old board.
         if worker != nil { stopping = true }
+        editor.receiveDevicePlace(nil)
         launcher.cancel()
         obs.cancelInput()
         discord.cancelInput()
@@ -830,6 +915,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard !isTerminating, !stopping, !handingOff else { return }
         handoffFailure = nil
         handingOff = true
+        editor.receiveDevicePlace(nil)
         // Freeze presses now, including a hold whose confirmation is already queued.
         // Keep an existing connection until the official target has been verified.
         abandonInput()
@@ -855,6 +941,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func releaseForElgato() {
         recovery.stop(.user)
         if worker != nil { stopping = true }
+        editor.receiveDevicePlace(nil)
         abandonInput()
         feedback.clear()
         pressed = []
@@ -885,6 +972,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             obs.cancelInput()
             discord.cancelInput()
             stopping = true
+            self.editor.receiveDevicePlace(nil)
             status = "반납 중…"
             worker.stop()
             return
@@ -909,6 +997,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         board = editor.layout
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
             guard let self else { return }
+            // Keep a deferred request across a save. It will read the refreshed route on dismissal.
             let wasRunning = self.multiRunner.key != nil
             self.obs.cancelInput()
             self.discord.cancelInput()
@@ -930,6 +1019,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         }, interrupted: { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connection == id, self.worker != nil else { return }
+                self.editor.receiveDevicePlace(nil)
                 self.abandonInput()
                 self.feedback.clear()
                 self.pressed = []
@@ -1012,6 +1102,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             return
         }
         stopping = true
+        editor.receiveDevicePlace(nil)
         worker.stop()
         abandonInput()
         returnNotice = reason.notice
@@ -1021,7 +1112,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func workerReady(_ isReady: Bool, from id: UInt64) {
         guard worker != nil, id == connection, !stopping, recovering else { return }
         recovery.ready(isReady)
-        if !recovering { showPageStatus() }
+        if !recovering {
+            showPageStatus()
+            refreshEditorLocation()
+        }
     }
 
     private func connectionEnded(_ error: USBError?, of worker: DeckWorker) {
@@ -1096,6 +1190,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             returnPlace = nil
             sessionWatch.begin(state)
             render()
+            refreshEditorLocation()
         case .physical(let physical, let time):
             feedback.observe(physical, at: time)
             _ = stopMulti(multi.observe(physical))
@@ -1353,6 +1448,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func showPage(openedBy key: Int, started: TimeInterval, from depth: Int) {
         feedback.carry(key, started: started, as: screen.path.count > depth ? .folderOpened : .pressed)
         render()
+        refreshEditorLocation()
     }
 
     /// Carries out only the chosen action. The other one never launches or changes anything.
@@ -1622,6 +1718,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         worker = nil
         generation = 0
         screen = DeviceScreen()
+        editor.receiveDevicePlace(nil)
         BatteryMonitor.shared.setPanel(false)
         images.removeAll()
         pressed = []

@@ -307,7 +307,7 @@ final class EditorModel: ObservableObject {
     @Published private var preservedInput: PreservedInput?
 
     /// Rotated on every committed edit, navigation and profile change to invalidate drags in flight.
-    @Published private var dragNonce: String = UUID().uuidString
+    @Published private(set) var dragNonce: String = UUID().uuidString
 
     /// The route from a root page to `page`, which itself is not included.
     @Published private var path: [Step] = []
@@ -330,6 +330,34 @@ final class EditorModel: ObservableObject {
     /// Dropped with every commit, revert, selection, navigation and profile change.
     private var removedInputs: RemovedInputs?
     var onStored: ((Board) -> Void)?
+    /// Whether the editor and the device follow each other to pages and folders. The controller keeps it.
+    @Published var navigationLinked = true
+    /// Called after the user moved to a page or folder while linked and editing.
+    var onBrowse: ((DeviceScreen.Place) -> Void)?
+    var isEditingNavigationTarget: () -> Bool = { false }
+    private(set) var needsDeviceLocation = false
+
+    var canSendBrowse: Bool { navigationLinked && !readOnly }
+
+    // Menu actions can refer to a slot by index. Keep its page stable until tracking ends.
+    private let trackingMenus = NSHashTable<NSObject>.weakObjects()
+
+    func trackNavigationMenu(_ menu: NSObject, active: Bool) {
+        if active { trackingMenus.add(menu) } else { trackingMenus.remove(menu) }
+    }
+
+    /// Never queue a route. The controller will read the current session and saved route again
+    /// once the editor is free. A disconnection, lock or a newer manual choice cancels the request.
+    func receiveDevicePlace(_ place: DeviceScreen.Place?) {
+        needsDeviceLocation = false
+        guard canSendBrowse, let place, place.session == .unlocked else { return }
+        guard !hasIncompleteInput, trackingMenus.anyObject == nil, !isEditingNavigationTarget() else {
+            needsDeviceLocation = true
+            return
+        }
+        followDevice(place)
+    }
+
     let store: BoardStore
     private let load: () throws -> Board
     /// Gets the names of the pages that a save would newly open to the lock screen.
@@ -550,6 +578,7 @@ final class EditorModel: ObservableObject {
 
     private func selectProfile(_ newProfile: Profile) {
         guard newProfile != profile else { return }
+        needsDeviceLocation = false
         profile = newProfile
         incompleteSlot = nil
         dropPendingSave()
@@ -573,7 +602,7 @@ final class EditorModel: ObservableObject {
             path = []
             show(id)
         } else if id == path.last?.page {
-            goBack()
+            returnToPrevious()
         } else if !readOnly, layout.contains(id), id != page {
             // Browsing in the manager keeps the place to return to.
             if path.last?.origin != .manager {
@@ -600,7 +629,7 @@ final class EditorModel: ObservableObject {
     func follow(_ index: Int, longPress: Bool = false) {
         guard let destination = linkDestination(index, longPress: longPress) else { return }
         if slots[index]?.kind == .back {
-            goBack()
+            returnToPrevious()
         } else if layout.pages.contains(destination) {
             path = []
             show(destination)
@@ -608,11 +637,80 @@ final class EditorModel: ObservableObject {
             path.append(Step(page: page, index: index, origin: .key(longPress: longPress)))
             show(destination)
         }
+        announceBrowse()
     }
 
     func goBack() {
-        guard let step = path.popLast() else { return }
+        if returnToPrevious() { announceBrowse() }
+    }
+
+    @discardableResult
+    private func returnToPrevious() -> Bool {
+        guard let step = path.popLast() else { return false }
         show(step.page, selecting: step.index)
+        return true
+    }
+
+    /// A jump that the user chose, as from the page menu or the folder manager.
+    func browsePage(_ id: UUID) {
+        navigate(to: id)
+        if page == id { announceBrowse() }
+    }
+
+    var canCyclePage: Bool { neighborPage(forward: true) != nil }
+
+    func cyclePage(forward: Bool) {
+        if let id = neighborPage(forward: forward) { browsePage(id) }
+    }
+
+    /// Next to the current page in `menuPages`, or to the page that the current folder was entered from.
+    private func neighborPage(forward: Bool) -> UUID? {
+        let ring = menuPages
+        guard ring.count > 1, let index = ring.firstIndex(of: path.first?.page ?? page) else { return nil }
+        return ring[(index + (forward ? 1 : ring.count - 1)) % ring.count]
+    }
+
+    /// Opens the folder of the saved key, by a short press if that opens one, or else by a long press.
+    func openFolderOnDoubleClick(_ index: Int) {
+        guard isSlot(index), let entry = slots[index] else { return }
+        let longPress = Self.folder(of: entry, longPress: false) == nil
+        if Self.folder(of: entry, longPress: longPress) != nil { follow(index, longPress: longPress) }
+    }
+
+    /// The shown page or folder as a place on the unlocked device. Nil while nothing can be edited.
+    var navigationPlace: DeviceScreen.Place? {
+        guard !readOnly else { return nil }
+        let steps = path.map { step -> DeviceScreen.Step in
+            switch step.origin {
+            case .key(let longPress):
+                DeviceScreen.Step(page: step.page, index: step.index, longPress: longPress)
+            case .manager:
+                DeviceScreen.Step(page: step.page, index: step.index, longPress: false, manager: true)
+            }
+        }
+        return DeviceScreen.Place(session: .unlocked, page: page, path: steps)
+    }
+
+    /// Shows where the device went. Only the view moves: no key runs, input stays and `onBrowse` is not called.
+    func followDevice(_ place: DeviceScreen.Place) {
+        guard navigationLinked, !hasIncompleteInput, let current = navigationPlace, place != current else { return }
+        var screen = DeviceScreen()
+        screen.transition(to: .unlocked, board: layout)
+        guard screen.restore(place, board: layout) else { return }
+        // Going back selects the key that was used to enter.
+        let depth = place.path.count
+        let isReturn = depth < path.count && path[depth].page == place.page && current.path.starts(with: place.path)
+        let index = isReturn ? path[depth].index : 0
+        path = place.path.map {
+            Step(page: $0.page, index: $0.index, origin: $0.manager ? .manager : .key(longPress: $0.longPress))
+        }
+        show(place.page, selecting: index)
+    }
+
+    private func announceBrowse() {
+        guard navigationLinked, let place = navigationPlace else { return }
+        needsDeviceLocation = false
+        onBrowse?(place)
     }
 
     private func show(_ id: UUID, selecting index: Int = 0) {
@@ -652,6 +750,7 @@ final class EditorModel: ObservableObject {
             case .key(let longPress):
                 isOpen = layout.destination(from: step.page, index: step.index, locked: preview, longPress: longPress,
                                             path: path[..<depth].map(\.page)) == next
+                    || listOpens(next, from: step, longPress: longPress)
             }
             guard isOpen else {
                 path.removeSubrange(depth...)
@@ -660,6 +759,13 @@ final class EditorModel: ObservableObject {
             }
         }
         if !layout.contains(page) { showStart() }
+    }
+
+    /// Whether the key runs a list that ends in this folder, which is how the device may have entered it.
+    private func listOpens(_ folder: UUID, from step: Step, longPress: Bool) -> Bool {
+        guard !preview, let entry = layout.slots(step.page)[step.index], entry.kind == .regular,
+              case .multi(let id)? = longPress ? entry.longAction : entry.action else { return false }
+        return layout.folderName(folder) != nil && layout.multi(id)?.steps.last?.command == .folder(folder)
     }
 
     // MARK: Pages and folders
