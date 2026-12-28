@@ -533,6 +533,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private(set) lazy var quota = QuotaCoordinator(home: home)
     private let quotaFollower = QuotaFollower()
     private var appChanges: AnyCancellable?
+    private var batteryChanges: AnyCancellable?
     private var quotaBoard: AnyCancellable?
     private let launcher = ServiceLauncher()
     private let local = LocalDispatch()
@@ -606,6 +607,11 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             if isProtected { self?.recovery.stop(.protected) }
         }
         feedback.onChange = { [weak self] in self?.presentFrame() }
+        batteryChanges = BatteryMonitor.shared.$devices.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, screen.entries.contains(where: { $0?.battery != nil }) else { return }
+                batch { self.render(onlyIfChanged: true) }
+            }
         appChanges = AppRunState.changes.sink { [weak self] _ in
             guard let self, screen.entries.contains(where: { $0?.appBackground != nil }) else { return }
             batch { self.render(onlyIfChanged: true) }
@@ -756,6 +762,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         isTerminating = true
         handoffTask?.cancel()
         appChanges = nil
+        batteryChanges = nil
+        BatteryMonitor.shared.setPanel(false)
         recovery.stop(.quitting)
         cancelMulti()
         quotaBoard = nil
@@ -785,6 +793,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         isTerminating = true
         handoffTask?.cancel()
         appChanges = nil
+        batteryChanges = nil
+        BatteryMonitor.shared.setPanel(false)
         recovery.stop(.quitting)
         cancelMulti()
         launcher.cancel()
@@ -1474,6 +1484,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         })
         var face = DeviceFace(entry, at: index, screen: screen, board: board, home: home, services: services)
         face.backgroundRGB = screen.background(at: index, board: board).flatMap { AppRunState.color($0) }
+        if let battery = screen.battery(at: index, board: board) {
+            face.applyBattery(BatteryFace(battery, percent: BatteryMonitor.shared.percent(battery)))
+        }
         if let step = multi.shownStep(at: index, on: screen.page) {
             face.show(progress: step, of: entry, at: index, screen: screen, board: board, home: home,
                       services: services)
@@ -1484,6 +1497,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func render(onlyIfChanged: Bool = false) {
         guard worker != nil, generation != 0, !stopping, editor.diagnostic == nil else { return }
         if !onlyIfChanged { baseFrame = nil }
+        BatteryMonitor.shared.setPanel(screen.entries.indices.contains { screen.battery(at: $0, board: board) != nil })
         let tiles = displayTiles()
         let holding = discord.hasPress || obs.hasPress || keys.press != nil
         // Avoid dropping a physical release while a temporary action owns the key.
@@ -1494,7 +1508,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         if plan.valuesOnly && !displays.admits() { return }
         deferredRevision = plan.isDeferred
         visibleTiles = tiles
-        displays.drawn(hasValues: tiles.contains { $0?.value != nil || $0?.quota != nil })
+        // Battery changes already request a repaint. Only expiring values need the short timer.
+        displays.drawn(hasValues: tiles.indices.contains {
+            tiles[$0]?.quota != nil || (tiles[$0]?.value != nil && screen.entries[$0]?.battery?.icon != true)
+        })
         if !plan.keepsInput {
             if !onlyIfChanged { launcher.cancel(); obs.resetFrame() }
             discord.cancelInput()
@@ -1605,6 +1622,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         worker = nil
         generation = 0
         screen = DeviceScreen()
+        BatteryMonitor.shared.setPanel(false)
         images.removeAll()
         pressed = []
         stayActive(false)

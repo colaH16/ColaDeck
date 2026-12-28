@@ -183,7 +183,7 @@ struct LockGesture: Identifiable {
 /// One setting about what a key shows while locked.
 struct LockSwitch: Identifiable {
     enum Kind: Hashable {
-        case visible, sensor, service, appBackground
+        case visible, sensor, service, appBackground, battery
         /// The state of the device behind the tap, or behind the long press.
         case home(Bool)
     }
@@ -253,6 +253,10 @@ struct LockKey: Identifiable {
         if let background = entry.appBackground {
             result.append(disclosure(.appBackground, "배경에 앱 실행 상태 표시", isOn: background.showLocked))
         }
+        if let battery = entry.battery {
+            result.append(disclosure(.battery, "주변 기기 배터리 잔량 표시", isOn: battery.showLocked,
+                                     hint: "배터리 아이콘과 배경에 함께 적용됩니다."))
+        }
         if entry.choosesService, let service = entry.serviceDisplay, service != .fixed {
             let title = service.quotaTarget == nil ? service.editorTitle : "\(service.editorTitle) 사용량"
             result.append(disclosure(.service, "\(title) 표시", isOn: entry.serviceLocked == true))
@@ -281,6 +285,7 @@ struct LockKey: Identifiable {
         case .visible: .visible(page, index, isOn)
         case .sensor: .sensor(page, index, isOn)
         case .appBackground: .appBackground(page, index, isOn)
+        case .battery: .battery(page, index, isOn)
         case .service: .service(page, index, isOn)
         case .home(let isLong): .home(LockInput(page: page, index: index, longPress: isLong), isOn)
         }
@@ -553,7 +558,7 @@ struct LockConnectionNote: View {
         case .discord?: found.append(.service(.discord))
         case .obs?: found.append(.service(.obs))
         case .aiUsage?: found.append(.quota)
-        case nil: break
+        case .battery?, nil: break
         }
         var seen: Set<ConnectionRoute> = []
         return found.filter { seen.insert($0).inserted }

@@ -55,7 +55,10 @@ extension TileDraft {
     /// or OBS action of a new key also brings its state. Permission to show a state while locked ends
     /// with the state.
     mutating func settleService(replacing old: TileDraft) {
-        if display != nil {
+        if battery?.icon == true {
+            serviceDisplay = .fixed
+            serviceBasis.origin = nil
+        } else if display != nil {
             serviceDisplay = nil
             serviceBasis.origin = nil
         } else if serviceDisplay != old.serviceDisplay {
@@ -154,6 +157,7 @@ extension EditorModel {
         guard !readOnly else { return }
         let old = draft
         var updated = old
+        updated.removeBatteryIcon()
         updated.display = nil
         updated.serviceDisplay = source
         updated.serviceBasis.origin = nil

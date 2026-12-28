@@ -64,6 +64,7 @@ public struct Entry: Codable, Equatable, Sendable {
     /// A live value to show. Every kind fits every key, whatever the key does and wherever it is.
     public var display: KeyDisplay? = nil
     public var appBackground: AppBackground? = nil
+    public var battery: BatteryRule? = nil
     /// The Discord or OBS state, or account usage, to show; nil follows the action. Never set together with `display`.
     public var serviceDisplay: ServiceDisplay? = nil
     /// Whether that state may appear while locked. True only for a visible key with a chosen state;
@@ -881,7 +882,9 @@ public struct Board: Codable, Equatable, Sendable {
                 }
                 entry.tile = try entry.tile.validated()
                 try Self.validateActions(of: &entry, in: panel.source)
-                guard entry.display?.isValid ?? true, entry.appBackground?.isValid ?? true else {
+                guard entry.display?.isValid ?? true, entry.appBackground?.isValid ?? true,
+                      entry.battery?.isValid(service: entry.serviceDisplay, hasDisplay: entry.display != nil,
+                                             hasAppBackground: entry.appBackground != nil) ?? true else {
                     throw BoardError.invalidStructure
                 }
                 let wasVisible = entry.visible
@@ -911,7 +914,10 @@ public struct Board: Codable, Equatable, Sendable {
                     }
                 }
                 // An edit inside the folder can hide its key. That must not fail, but ends the permission.
-                if !entry.visible { entry.appBackground?.showLocked = false }
+                if !entry.visible {
+                    entry.appBackground?.showLocked = false
+                    entry.battery?.showLocked = false
+                }
                 if entry.serviceLocked == true, !entry.visible { entry.serviceLocked = false }
                 // A value may be permitted before the folder has visible keys, so only hiding the key ends that.
                 if wasVisible, !entry.visible { entry.display?.showLocked = false }
@@ -1164,7 +1170,7 @@ public struct Board: Codable, Equatable, Sendable {
                 entry.tile = try entry.tile.legacyValidated()
                 guard entry.action == nil || entry.kind == .regular,
                       entry.longAction == nil, !entry.suppressDefaultLong, entry.cancelOverride == nil,
-                      entry.display == nil, entry.serviceDisplay == nil, entry.serviceLocked == nil,
+                      entry.display == nil, entry.serviceDisplay == nil, entry.serviceLocked == nil, entry.battery == nil,
                       entry.showStatus == nil, entry.importIssue == nil, entry.importDraft == nil, entry.tile.subtitle == nil,
                       !entry.homeStatusLocked, !entry.longHomeStatusLocked,
                       (entry.child != nil) == (entry.kind == .folder)

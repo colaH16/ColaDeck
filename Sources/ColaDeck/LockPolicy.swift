@@ -19,6 +19,7 @@ enum LockChange: Equatable {
     /// The Discord, OBS or usage state chosen for a key.
     case service(UUID, Int, Bool)
     case appBackground(UUID, Int, Bool)
+    case battery(UUID, Int, Bool)
     /// The state of the device or preset that a gesture controls.
     case home(LockInput, Bool)
     case page(UUID, Bool)
@@ -201,6 +202,15 @@ enum LockPolicy {
             }
             return [place: [.appBackground]]
 
+        case .battery(let page, let index, let on):
+            let place = LockPlace(page: page, index: index)
+            try edit(place, in: &board) { entry in
+                guard entry.battery?.target != nil else { throw LockPolicyError.blocked("배터리 대상이 없는 키입니다.") }
+                if on { try requireVisible(entry) }
+                entry.battery?.showLocked = on
+            }
+            return [place: [.battery]]
+
         case .service(let page, let index, let on):
             let place = LockPlace(page: page, index: index)
             try edit(place, in: &board) { entry in
@@ -290,6 +300,7 @@ enum LockPolicy {
         result.display?.showLocked = false
         if entry.serviceLocked == true { result.serviceLocked = nil }
         result.appBackground?.showLocked = false
+        result.battery?.showLocked = false
         result.homeStatusLocked = false
         result.longHomeStatusLocked = false
         return result
@@ -352,6 +363,7 @@ private enum LockEffect: Hashable {
     case value
     case service
     case appBackground
+    case battery
     case home(Bool)
 }
 
@@ -384,6 +396,7 @@ private struct LockState {
                 }
                 if entry.shownDisplay(locked: true) != nil { active.append(.value) }
                 if entry.appBackground?.showLocked == true { active.append(.appBackground) }
+                if entry.battery?.showLocked == true { active.append(.battery) }
                 if entry.shownService(locked: true) != nil { active.append(.service) }
                 for isLong in [false, true] where entry.homeStatusAllowed(longPress: isLong) {
                     active.append(.home(isLong))
@@ -400,6 +413,7 @@ private struct LockState {
         }
         if entry.display?.showLocked == true { found.append(.value) }
         if entry.appBackground?.showLocked == true { found.append(.appBackground) }
+        if entry.battery?.showLocked == true { found.append(.battery) }
         if entry.serviceLocked == true { found.append(.service) }
         if entry.homeStatusLocked { found.append(.home(false)) }
         if entry.longHomeStatusLocked { found.append(.home(true)) }
@@ -437,7 +451,7 @@ private struct LockReport {
             changedPage = id
             lines = ["\(name(id)): 잠금 중 표시 \(on ? "켬" : "끔")"]
         case .execute(_, let value), .visible(_, _, let value), .sensor(_, _, let value),
-             .service(_, _, let value), .appBackground(_, _, let value), .home(_, let value):
+             .service(_, _, let value), .appBackground(_, _, let value), .battery(_, _, let value), .home(_, let value):
             on = value
             lines = list(on ? "허용" : "해제", direct)
         }
@@ -554,6 +568,7 @@ private struct LockReport {
         case .value:
             return "\(entry.display?.kind.menuTitle ?? "동적 정보") 표시"
         case .appBackground: return "배경에 앱 실행 상태 표시"
+        case .battery: return "주변 기기 배터리 잔량 표시"
         case .service:
             let title = entry.serviceDisplay?.editorTitle ?? "상태"
             return entry.serviceDisplay?.quotaTarget == nil ? "\(title) 표시" : "\(title) 사용량 표시"

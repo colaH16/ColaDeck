@@ -28,7 +28,7 @@ enum SaveBlock: Equatable, Sendable {
     case titleTooLarge
     case subtitleTooLong(excess: Int)
     case subtitleTooLarge
-    case missingSensor
+    case missingSensor, missingBattery
     case invalidThreshold
     case invalidTarget(LocalKind, longPress: Bool)
     /// The multi-action is not in the library anymore.
@@ -42,7 +42,7 @@ enum SaveBlock: Equatable, Sendable {
         case .conflict, .unavailable, .preview, .unchanged, .other: return nil
         case .awaitsAction, .awaitsTarget, .invalidTarget, .missingMulti: return .input
         case .missingTitle, .whitespaceTitle, .titleTooLong, .titleTooLarge, .subtitleTooLong, .subtitleTooLarge,
-             .missingSensor, .invalidThreshold, .invalidIcon: return .display
+             .missingSensor, .missingBattery, .invalidThreshold, .invalidIcon: return .display
         }
     }
 
@@ -76,6 +76,7 @@ enum SaveBlock: Equatable, Sendable {
         case .subtitleTooLong(let excess):
             return "둘째 줄은 \(DeckSpec.maxTitleLength)자까지 쓸 수 있습니다. \(excess)자를 줄이거나 비우세요."
         case .subtitleTooLarge: return "둘째 줄의 데이터가 너무 큽니다. 특수 문자나 이모지를 줄이세요."
+        case .missingBattery: return "배터리 잔량을 표시할 기기를 고르세요."
         case .missingSensor: return "표시할 센서를 고르세요."
         case .invalidThreshold:
             let range = KeyDisplay.alertHourRange
@@ -126,6 +127,7 @@ private extension TileDraft {
         if let display, !display.isReadyToSave {
             return display.entityID.isEmpty ? .missingSensor : .invalidThreshold
         }
+        if let battery, battery.target == nil { return .missingBattery }
         if !hasValidIcon { return .invalidIcon }
         for longPress in [false, true] {
             if case .local(let target)? = boundAction(longPress: longPress), !target.isValid {

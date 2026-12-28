@@ -14,6 +14,7 @@ struct TileDraft: Equatable, Sendable {
     var colorIndex: Int
     var appIcon: AppIcon?
     var appBackground: AppBackground?
+    var battery: BatteryRule?
 
     var kind: KeyKind = .regular
     var visible = false
@@ -70,6 +71,7 @@ struct TileDraft: Equatable, Sendable {
         self.init(title: tile.title, symbol: tile.symbol, colorIndex: tile.colorIndex)
         appIcon = tile.appIcon
         appBackground = entry.appBackground
+        battery = entry.battery
         kind = entry.kind
         visible = entry.visible
         child = entry.child
@@ -106,6 +108,8 @@ struct TileDraft: Equatable, Sendable {
               trimmedSubtitle.count <= DeckSpec.maxTitleLength else { return false }
         guard colorIndex >= 0, colorIndex < DeckSpec.colorCount else { return false }
         guard hasValidLocalActions else { return false }
+        guard battery?.isValid(service: serviceDisplay, hasDisplay: display != nil,
+                               hasAppBackground: appBackground != nil) ?? true else { return false }
         guard display?.isReadyToSave ?? true else { return false }
         return symbol.count <= DeckSpec.maxSymbolLength
     }
@@ -118,6 +122,7 @@ struct TileDraft: Equatable, Sendable {
         tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
         var entry = Entry(tile: tile, kind: kind, visible: visible)
         entry.appBackground = appBackground
+        entry.battery = battery
         entry.display = display
         if display == nil {
             entry.serviceDisplay = serviceDisplay
@@ -847,7 +852,7 @@ final class EditorModel: ObservableObject {
         case .execute(let inputs, _):
             return ordered(Set(inputs.map { SlotKey(page: $0.page, index: $0.index) })).first
         case .visible(let page, let index, _), .sensor(let page, let index, _), .service(let page, let index, _),
-             .appBackground(let page, let index, _):
+             .appBackground(let page, let index, _), .battery(let page, let index, _):
             return SlotKey(page: page, index: index)
         case .home(let input, _):
             return SlotKey(page: input.page, index: input.index)
@@ -1302,6 +1307,10 @@ final class EditorModel: ObservableObject {
         if new.kind != old.kind || (new.kind == .regular && !new.visible)
             || new.appBackground?.target != old.appBackground?.target {
             new.appBackground?.showLocked = false
+        }
+        if new.kind != old.kind || (new.kind == .regular && !new.visible)
+            || new.battery?.target == nil || new.battery?.target != old.battery?.target {
+            new.battery?.showLocked = false
         }
         renewSuggestions(in: &new, replacing: old)
         if var preset = new.preset {
@@ -2137,7 +2146,7 @@ final class EditorModel: ObservableObject {
     }
 
     /// Whether `Board` shows folder keys that open this folder while locked.
-    private static func showsFolderKey(for id: UUID, in board: Board) -> Bool {
+    static func showsFolderKey(for id: UUID, in board: Board) -> Bool {
         board.climateSource(id) == nil && board.slots(id).contains {
             $0?.visible == true && ($0?.kind == .regular || $0?.kind == .folder)
         }
@@ -2146,21 +2155,24 @@ final class EditorModel: ObservableObject {
     /// A draft can now point to a different folder. Withdraw a grant from the saved
     /// folder only if it was carried over for that same display or background target.
     private static func lostFolderPermissions(_ draft: TileDraft, at slot: SlotKey,
-                                              from previous: Board, to next: Board) -> (display: Bool, background: Bool) {
+                                              from previous: Board, to next: Board)
+        -> (display: Bool, background: Bool, battery: Bool) {
         guard draft.kind == .folder,
               draft.serviceLocked || draft.display?.showLocked == true || draft.appBackground?.showLocked == true
-        else { return (false, false) }
+                || draft.battery?.showLocked == true
+        else { return (false, false, false) }
         func hidden(_ id: UUID?) -> Bool {
             guard let id else { return false }
             return showsFolderKey(for: id, in: previous) && !showsFolderKey(for: id, in: next)
         }
-        if hidden(draft.child) { return (true, true) }
+        if hidden(draft.child) { return (true, true, true) }
         guard let saved = previous.slots(slot.page)[slot.index], saved.child != draft.child,
-              hidden(saved.child) else { return (false, false) }
+              hidden(saved.child) else { return (false, false, false) }
         let inheritedDisplay = draft.display == nil ? saved.serviceLocked == true : saved.display == draft.display
         let inheritedBackground = saved.appBackground?.showLocked == true
             && saved.appBackground?.target == draft.appBackground?.target
-        return (inheritedDisplay, inheritedBackground)
+        let inheritedBattery = saved.battery?.showLocked == true && saved.battery?.target == draft.battery?.target
+        return (inheritedDisplay, inheritedBackground, inheritedBattery)
     }
 
     private static func isMissing(_ action: KeyAction?, in board: Board) -> Bool {
@@ -2213,6 +2225,7 @@ final class EditorModel: ObservableObject {
             updated.display?.showLocked = false
         }
         if lost.background { updated.appBackground?.showLocked = false }
+        if lost.battery { updated.battery?.showLocked = false }
         guard updated != draft else { return draft }
         updated.settleService(replacing: draft)
         return updated

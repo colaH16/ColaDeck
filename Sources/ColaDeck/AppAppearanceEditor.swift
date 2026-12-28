@@ -10,6 +10,7 @@ extension TileDraft {
     }
 
     func iconSummary(symbolName: String) -> String {
+        if battery?.icon == true { return "동적 · 배터리" }
         if let display { return "동적 · \(display.kind.menuTitle)" }
         if let service = effectiveService, service != .fixed { return "동적 · \(service.editorTitle)" }
         if appIcon != nil { return "정적 · 앱 아이콘" }
@@ -17,11 +18,13 @@ extension TileDraft {
     }
 
     var backgroundSummary: String {
+        if battery?.background != nil { return "배터리" }
         guard let appBackground else { return "기본" }
         return "앱 실행 여부 · \(MultiStepOrigin.appName(appBackground.target.path))"
     }
 
     mutating func selectBackground(_ target: AppTarget) {
+        removeBatteryBackground()
         if appBackground == nil { appBackground = AppBackground(target: target) }
         else { appBackground?.target = target }
     }
@@ -157,13 +160,19 @@ struct AppBackgroundEditor: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
                 Picker("배경 조건", selection: Binding(
-                    get: { model.draft.appBackground != nil },
-                    set: { enabled in
-                        if enabled { choose() } else { model.draft.appBackground = nil }
+                    get: { model.draft.backgroundMode },
+                    set: { mode in
+                        guard !model.readOnly else { return }
+                        switch mode {
+                        case .plain: model.draft.usePlainBackground()
+                        case .app: choose()
+                        case .battery: model.draft.useBatteryBackground(savedTarget: model.selectedEntry?.battery?.target)
+                        }
                     }
                 )) {
-                    Text("기본").tag(false)
-                    Text("앱 실행 여부").tag(true)
+                    Text("기본").tag(BackgroundMode.plain)
+                    Text("앱 실행 여부").tag(BackgroundMode.app)
+                    Text("배터리").tag(BackgroundMode.battery)
                 }.pickerStyle(.segmented).labelsHidden().disabled(pick != nil)
                 if let background = model.draft.appBackground {
                     Button(action: choose) {
@@ -180,7 +189,9 @@ struct AppBackgroundEditor: View {
                 failure = nil
                 pick = dropped
             }
-            if let background = model.draft.appBackground {
+            if model.draft.battery?.background != nil {
+                BatteryEditor(model: model, editsBackground: true)
+            } else if let background = model.draft.appBackground {
                 color("실행 중", \.running, background)
                 color("미실행", \.stopped, background)
                 Toggle("잠금 중 앱 실행 상태 공개", isOn: Binding(

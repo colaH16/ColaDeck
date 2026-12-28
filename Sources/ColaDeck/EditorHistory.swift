@@ -204,6 +204,7 @@ struct LockGrants {
         case value(KeyDisplay)
         case service(ServiceDisplay)
         case appBackground(AppTarget)
+        case battery(BatteryTarget)
     }
 
     private struct Permission {
@@ -341,6 +342,9 @@ struct LockGrants {
         if let display = entry.display, display.showLocked { permissions.append(Permission(grant: .value(display))) }
         if let background = entry.appBackground, background.showLocked {
             permissions.append(Permission(grant: .appBackground(background.target)))
+        }
+        if let battery = entry.battery, battery.showLocked, let target = battery.target {
+            permissions.append(Permission(grant: .battery(target)))
         }
         if entry.serviceLocked == true, let service = entry.serviceDisplay {
             permissions.append(Permission(grant: .service(service)))

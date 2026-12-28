@@ -139,6 +139,6 @@ extension TileDraft {
 
     /// Nil for a static icon.
     private var fallbackSymbol: String? {
-        display?.kind.readoutSymbol ?? effectiveService?.editorSymbol
+        battery?.icon == true ? "battery.100" : display?.kind.readoutSymbol ?? effectiveService?.editorSymbol
     }
 }

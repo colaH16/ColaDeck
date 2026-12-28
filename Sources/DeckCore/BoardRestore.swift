@@ -230,6 +230,10 @@ private extension Entry {
             importIssue = .unsupported
             lost.append("가져온 초안의 동작 재지정")
         }
+        if !trusted, battery != nil {
+            battery = nil
+            lost.append("배터리")
+        }
         if !trusted, appBackground != nil {
             appBackground = nil
             lost.append("앱 배경")

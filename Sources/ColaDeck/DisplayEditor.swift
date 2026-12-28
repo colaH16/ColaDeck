@@ -96,7 +96,7 @@ extension DisplayKind {
 
 /// Where dynamic information comes from, as offered in the display tab.
 enum DisplayInformation: CaseIterable, Hashable, Sendable {
-    case homeAssistant, discord, obs, aiUsage
+    case homeAssistant, discord, obs, aiUsage, battery
 
     /// Nil for a static icon.
     init?(_ service: ServiceDisplay) {
@@ -114,13 +114,14 @@ enum DisplayInformation: CaseIterable, Hashable, Sendable {
         case .discord: return "Discord"
         case .obs: return "OBS"
         case .aiUsage: return "AI 사용량"
+        case .battery: return "배터리"
         }
     }
 
     /// The states to choose from. The first one is the default.
     var services: [ServiceDisplay] {
         switch self {
-        case .homeAssistant: return []
+        case .homeAssistant, .battery: return []
         case .discord: return [.microphone, .deafen]
         case .obs: return [.recording, .replay]
         case .aiUsage: return [.claudeMax, .claudePro, .codex]
@@ -157,6 +158,7 @@ extension ServiceDisplay {
 extension TileDraft {
     /// Nil for a static icon. Includes the state that older keys show because of their action.
     var displayInformation: DisplayInformation? {
+        if battery?.icon == true { return .battery }
         if display != nil { return .homeAssistant }
         return effectiveService.flatMap { DisplayInformation($0) }
     }
@@ -168,6 +170,7 @@ extension TileDraft {
 
     /// A key shows either a value or a service, so nothing chosen for the service stays behind.
     fileprivate mutating func showValue(_ value: KeyDisplay) {
+        removeBatteryIcon()
         if display == nil { showStatus = true }
         display = value
         serviceDisplay = nil
@@ -238,6 +241,7 @@ extension EditorModel {
     /// Makes a static key dynamic: with what was saved, else the state of its own action, else a sensor.
     func chooseDynamicDisplay(server: UUID?) {
         guard !readOnly, draft.displayInformation == nil else { return }
+        if selectedEntry?.battery?.icon == true { return chooseInformation(.battery, server: server) }
         if selectedEntry?.display == nil {
             if restoreSavedService() { return }
             if let service = draft.suggestedService { return chooseServiceDisplay(service) }
@@ -247,6 +251,10 @@ extension EditorModel {
 
     func chooseInformation(_ information: DisplayInformation, server: UUID?) {
         guard !readOnly, draft.displayInformation != information else { return }
+        if information == .battery {
+            draft.useBatteryIcon(savedTarget: selectedEntry?.battery?.target)
+            return
+        }
         if information == .homeAssistant { return chooseSensorDisplay(server: server) }
         guard let first = information.services.first, !restoreSavedService(from: information) else { return }
         let suggested = draft.suggestedService.flatMap { information.services.contains($0) ? $0 : nil }
@@ -258,6 +266,7 @@ extension EditorModel {
         guard let entry = selectedEntry, entry.display == nil else { return false }
         let saved = TileDraft(entry: entry)
         var restored = draft
+        restored.removeBatteryIcon()
         restored.display = nil
         restored.serviceDisplay = saved.serviceDisplay
         restored.serviceLocked = false
@@ -369,6 +378,8 @@ struct DisplaySection: View {
                 informationPicker(information)
                 if information == .homeAssistant {
                     DisplayItemEditor(home: home, model: model)
+                } else if information == .battery {
+                    BatteryEditor(model: model, editsBackground: false)
                 } else {
                     ServiceDisplayEditor(model: model, quota: quota, information: information)
                 }

@@ -690,11 +690,12 @@ private struct PreviewSources {
 /// Everything drawn on a key in the editor, by the same rules as on the device.
 struct KeyPreview: Equatable {
     var backgroundRGB: Int? = nil
-    let tile: Tile
+    private var batteryDescription: String?
+    private(set) var tile: Tile
     /// The state of a service, or its warning.
     let state: String?
     /// The Home Assistant value.
-    let value: String?
+    private(set) var value: String?
     /// The AI usage, drawn between a small icon and the captions.
     let quota: QuotaPresentation?
 
@@ -716,9 +717,13 @@ struct KeyPreview: Equatable {
         return Color(nsColor: tint.legible(on: KeyRenderer.backgroundColor(backgroundRGB)).nsColor)
     }
 
-    func painted(_ rgb: Int?) -> Self {
+    func painted(_ rgb: Int?, battery: BatteryFace? = nil) -> Self {
         var copy = self
         copy.backgroundRGB = rgb
+        battery?.decorate(&copy.tile, value: &copy.value, background: &copy.backgroundRGB, warning: state != nil)
+        if let battery, !battery.rule.icon, battery.rule.background != nil {
+            copy.batteryDescription = "배터리 " + battery.reading
+        }
         return copy
     }
 
@@ -748,7 +753,7 @@ struct KeyPreview: Equatable {
     var accessibilityText: String {
         // The usage names its account by itself.
         let names = captionLines.isEmpty && quota == nil ? [Self.nameless] : captionLines
-        return (names + [state, value, quota?.detail].compactMap { $0 }).joined(separator: ", ")
+        return (names + [state, value, quota?.detail, batteryDescription].compactMap { $0 }).joined(separator: ", ")
     }
 
     /// Never drawn on the key.
@@ -780,6 +785,7 @@ extension TileDraft {
         tile.subtitle = trimmedSubtitle.isEmpty ? nil : trimmedSubtitle
         var entry = Entry(tile: tile, kind: kind, visible: visible)
         entry.appBackground = appBackground
+        entry.battery = battery
         entry.action = action
         entry.longAction = longAction
         entry.display = display?.isReadyToSave == true ? display : nil
@@ -800,24 +806,49 @@ private struct LiveKey<Content: View>: View {
     @ViewBuilder let content: (KeyPreview?) -> Content
 
     var body: some View {
-        if let rule = entry?.shownAppBackground(locked: locked) {
-            LiveBackground(rule: rule) { rgb in live(rgb) }
+        if let rule = entry?.shownBattery(locked: locked) {
+            LiveBattery(rule: rule) { battery in painted(battery) }
         } else {
-            live(nil)
+            painted(nil)
         }
     }
 
-    private func live(_ background: Int?) -> some View {
+    @ViewBuilder private func painted(_ battery: BatteryFace?) -> some View {
+        if let rule = entry?.shownAppBackground(locked: locked) {
+            LiveBackground(rule: rule) { rgb in live(rgb, battery: battery) }
+        } else {
+            live(nil, battery: battery)
+        }
+    }
+
+    private func live(_ background: Int?, battery: BatteryFace?) -> some View {
         LiveValue(home: sources.home, display: entry?.shownDisplay(locked: locked)) { value in
             if let entry, entry.followsService {
                 ObservedFace(discord: sources.discord, obs: sources.obs, quota: sources.quota,
                              entry: entry, locked: locked) { face, usage in
-                    content(KeyPreview(entry, face: face, value: value, quota: usage).painted(background))
+                    content(KeyPreview(entry, face: face, value: value, quota: usage).painted(background, battery: battery))
                 }
             } else {
-                content(entry.map { KeyPreview($0, value: value).painted(background) })
+                content(entry.map { KeyPreview($0, value: value).painted(background, battery: battery) })
             }
         }
+    }
+}
+
+private struct LiveBattery<Content: View>: View {
+    let rule: BatteryRule
+    @ViewBuilder let content: (BatteryFace) -> Content
+    @ObservedObject private var monitor = BatteryMonitor.shared
+
+    init(rule: BatteryRule, @ViewBuilder content: @escaping (BatteryFace) -> Content) {
+        self.rule = rule
+        self.content = content
+    }
+
+    var body: some View {
+        content(BatteryFace(rule, percent: monitor.percent(rule)))
+            .onAppear { monitor.beginPicking() }
+            .onDisappear { monitor.endPicking() }
     }
 }
 
@@ -1411,8 +1442,9 @@ private struct InspectorView: View {
         VStack(alignment: .leading, spacing: 7) {
             DisplaySection(home: home, quota: sources.quota, model: model, actionText: actionText)
                 .padding(.bottom, 6)
-            SectionLabel(text: model.draft.display == nil ? "아이콘" : "대체 아이콘")
-            if model.draft.display != nil {
+            let fallback = model.draft.display != nil || model.draft.battery?.icon == true
+            SectionLabel(text: fallback ? "대체 아이콘" : "아이콘")
+            if fallback {
                 ActionNote(text: "값을 숨길 때 이 아이콘을 표시합니다.")
             } else if let service = model.draft.effectiveService, service.quotaTarget == nil {
                 ActionNote(text: "상태를 표시하는 동안에는 아이콘이나 색이 달라질 수 있습니다.")

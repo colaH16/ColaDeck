@@ -164,12 +164,22 @@ struct LockPreviewSession {
         }
     }
 
+    var showsBattery: Bool {
+        guard let board else { return false }
+        return screen.entries.indices.contains { screen.battery(at: $0, board: board) != nil }
+    }
+
     /// The faces the device would draw at this moment. Keys that are not visible have none.
-    @MainActor func faces(home: HomeAssistant, services: ServiceReader, now: Date) -> [DeviceFace?] {
+    @MainActor func faces(home: HomeAssistant, services: ServiceReader, now: Date,
+                          percent: (BatteryRule) -> Int? = { _ in nil }) -> [DeviceFace?] {
         screen.entries.enumerated().map { index, entry in
             guard let board, let entry else { return nil }
-            return DeviceFace(entry, at: index, screen: screen, board: board, home: home, now: now,
-                              services: services)
+            var face = DeviceFace(entry, at: index, screen: screen, board: board, home: home, now: now,
+                                  services: services)
+            if let rule = screen.battery(at: index, board: board) {
+                face.applyBattery(BatteryFace(rule, percent: percent(rule)))
+            }
+            return face
         }
     }
 
@@ -346,7 +356,7 @@ private final class LockPreviewImages {
             guard let face else { return nil }
             let image = next[face] ?? images[face]
                 ?? KeyRenderer.bitmap(face.tile, pressed: false, state: face.drawnState, value: face.drawnValue,
-                                      quota: face.quota)?.cgImage
+                                      quota: face.quota, backgroundRGB: face.backgroundRGB)?.cgImage
             next[face] = image
             return image
         }
@@ -372,6 +382,7 @@ private struct LockPreviewDeck: View {
     @ObservedObject var quota: QuotaCoordinator
     @Binding var session: LockPreviewSession
     @State private var images = LockPreviewImages()
+    @ObservedObject private var batteries = BatteryMonitor.shared
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -381,6 +392,11 @@ private struct LockPreviewDeck: View {
             panel(faces, images: images.draw(faces))
         }
         .frame(width: Self.size.width, height: Self.size.height)
+        .background {
+            if session.showsBattery {
+                Color.clear.onAppear { batteries.beginPicking() }.onDisappear { batteries.endPicking() }
+            }
+        }
         .background {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(Color(red: 0.08, green: 0.084, blue: 0.092))
@@ -421,7 +437,7 @@ private struct LockPreviewDeck: View {
         let services = ServiceReader(discord: discord, obs: obs, quota: { [quota] target, now in
             quota.presentation(target, at: now)
         })
-        return session.faces(home: home, services: services, now: Date())
+        return session.faces(home: home, services: services, now: Date(), percent: batteries.percent)
     }
 
     private func panel(_ faces: [DeviceFace?], images: [CGImage?]) -> some View {

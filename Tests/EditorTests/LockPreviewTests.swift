@@ -104,6 +104,32 @@ final class LockPreviewTests: XCTestCase {
         return Fixture(board: board, first: first, second: second, closed: closed, folder: folder)
     }
 
+    func testBatteryPreviewChecksPermissionBeforeReadingAndDrawing() throws {
+        let sources = Sources()
+        let target = BatteryTarget(kind: .mouse, id: String(repeating: "c", count: 64))
+        var board = Board(first: [])
+        let page = board.normalStart
+        var entry = Entry(tile: Tile(title: "Mouse", symbol: "magicmouse", colorIndex: 0), visible: true)
+        entry.serviceDisplay = .fixed
+        entry.battery = BatteryRule(target: target, icon: true, background: BatteryPalette())
+        try board.set(entry, at: 0, on: page)
+        try board.setPageLocked(page, enabled: true)
+        let hidden = preview(board)
+        XCTAssertFalse(hidden.showsBattery)
+        let plain = hidden.faces(home: sources.home, services: sources.services, now: sources.now) { _ in
+            XCTFail("Hidden reading requested")
+            return 12
+        }
+        XCTAssertNil(plain[0]?.value)
+        XCTAssertNil(plain[0]?.backgroundRGB)
+        let permitted = preview(try LockPolicy.plan(.battery(page, 0, true), in: board).after)
+        XCTAssertTrue(permitted.showsBattery)
+        let shown = permitted.faces(home: sources.home, services: sources.services, now: sources.now) { _ in 12 }
+        XCTAssertEqual(shown[0]?.value, "12%")
+        XCTAssertEqual(shown[0]?.backgroundRGB, BatteryPalette().low)
+        XCTAssertEqual(sources.counter.attempts, 0)
+    }
+
     private func preview(_ board: Board) -> LockPreviewSession {
         var session = LockPreviewSession()
         session.show(.success(board), from: .saved)

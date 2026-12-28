@@ -85,6 +85,12 @@ struct RestoreLocks {
             if added { dynamicChanges.append("\(place) · 앱 실행 상태") }
             if hidden || (added && !allowDynamic) { entry.appBackground?.showLocked = false }
         }
+        if entry.battery?.showLocked == true {
+            let added = prior?.visible != true || prior?.battery?.showLocked != true
+                || prior?.battery?.target != entry.battery?.target
+            if added { dynamicChanges.append("\(place) · 주변 기기 배터리 잔량") }
+            if hidden || (added && !allowDynamic) { entry.battery?.showLocked = false }
+        }
         if entry.serviceLocked == true {
             let added = prior?.serviceLocked != true || prior?.serviceDisplay != entry.serviceDisplay
             if added { dynamicChanges.append("\(place) · 서비스 상태") }
