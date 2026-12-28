@@ -6,7 +6,15 @@ import Foundation
 final class DiscordClient: ObservableObject {
     @Published private(set) var status = "Discord PTB 연결 안 됨"
     @Published private(set) var active = false
-    @Published private(set) var warning = false
+    @Published private(set) var warning = false {
+        didSet {
+            // Only an explicit successful recheck clears warning. Keep an uncertain
+            // release visible even after the press is discarded or the user retries.
+            if !warning { uncertainHold = false }
+            else if keys.press?.action.temporary == true || pttDown { uncertainHold = true }
+        }
+    }
+    private(set) var uncertainHold = false
     @Published private(set) var voice: DiscordVoice?
     @Published private(set) var vaultBusy = false
     @Published private(set) var vaultNotice = ""
@@ -207,6 +215,9 @@ final class DiscordClient: ObservableObject {
         if !keys.sent && !writing { job?.cancel() }
         status = "연결 해제 중"
     }
+
+    // A temporary voice change may still be restoring after cancelInput().
+    var inputBusy: Bool { keys.busy || pttDown || writing || multi != nil }
 
     func cancelInput() { keys.cancel() }
     func sleep(_ value: Bool) {

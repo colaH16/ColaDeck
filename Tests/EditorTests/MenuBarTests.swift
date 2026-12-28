@@ -18,7 +18,8 @@ private final class Calls {
         })
         result.onOpenEditor { self.log.append("window") }
         result.follow({ self.device }, toggle: { self.log.append("toggle") },
-                      stopRecovery: { self.log.append("stop recovery") })
+                      stopRecovery: { self.log.append("stop recovery") },
+                      handoff: { self.log.append("elgato") })
         return result
     }
 }
@@ -72,13 +73,34 @@ struct MenuBarTests {
 
     @Test func menuKeepsItsEntriesAndShortcuts() {
         let calls = Calls(), menuBar = calls.controller(), items = menuBar.menu.items
-        #expect(items.map(\.title) == ["키 배치 편집…", "USB 연결 안 됨", "MK.2 연결", "", "ColaDeck 종료"])
-        #expect(items.map(\.isSeparatorItem) == [false, false, false, true, false])
-        #expect(items.map(\.keyEquivalent) == ["e", "", "", "", "q"])
-        #expect(items[0].isEnabled && !items[1].isEnabled && items[2].isEnabled && items[4].isEnabled)
+        #expect(items.map(\.title) == ["키 배치 편집…", "USB 연결 안 됨", "MK.2 연결", "Elgato 열기", ElgatoHandoff.notice, "", "ColaDeck 종료"])
+        #expect(items.map(\.isSeparatorItem) == [false, false, false, false, false, true, false])
+        #expect(items.map(\.keyEquivalent) == ["e", "", "", "", "", "", "q"])
+        #expect(items[0].isEnabled && !items[1].isEnabled && items[2].isEnabled && items[3].isEnabled && !items[4].isEnabled && items[6].isEnabled)
         #expect(items[0].target === menuBar && items[0].action == #selector(MenuBarController.openEditor))
         #expect(items[2].target === menuBar && items[2].action == #selector(MenuBarController.toggleDevice))
-        #expect(items[4].target == nil && items[4].action == #selector(NSApplication.terminate(_:)))
+        #expect(items[6].target == nil && items[6].action == #selector(NSApplication.terminate(_:)))
+    }
+
+    @Test func handoffDoesNotReplaceThePlainReturnOrActOnStaleLabels() {
+        let calls = Calls(), bar = calls.controller()
+        let item = bar.menu.items[3]
+        #expect(item.target === bar && item.action == #selector(MenuBarController.openElgato))
+        calls.device.isConnected = true
+        bar.openElgato()
+        #expect(calls.log.isEmpty)
+        bar.refresh()
+        #expect(item.title == "USB 반납 후 Elgato 열기")
+        bar.openElgato()
+        calls.device.handingOff = true
+        bar.openElgato()
+        bar.toggleDevice()
+        bar.refresh()
+        #expect(!item.isEnabled && !bar.menu.items[2].isEnabled)
+        calls.device.handingOff = false
+        calls.device.stopping = true
+        bar.openElgato()
+        #expect(calls.log == ["elgato"])
     }
 
     @Test func toggleFollowsTheDeviceAndWaitsWhileStopping() {

@@ -25,11 +25,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var status = ""
         var isConnected = false
         var stopping = false
+        var handingOff = false
         /// Lost the device and trying to get it back. Goes before the other two, which can change with every attempt.
         var recovering = false
         var isBoardBlocked = false
         var command: DeckUSBCommand { DeckUSBCommand(isConnected: isConnected, recovering: recovering) }
-        var canPerform: Bool { command.isEnabled(stopping: stopping, isBoardBlocked: isBoardBlocked) }
+        var canPerform: Bool { !handingOff && command.isEnabled(stopping: stopping, isBoardBlocked: isBoardBlocked) }
     }
 
     /// The app's own template icon, or nil when running outside the app bundle, such as with `swift run`.
@@ -55,6 +56,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     let menu = NSMenu()
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let toggleLine = NSMenuItem(title: "", action: #selector(MenuBarController.toggleDevice), keyEquivalent: "")
+    private let elgatoLine = NSMenuItem(title: "", action: #selector(MenuBarController.openElgato), keyEquivalent: "")
+    private var handoff: @MainActor () -> Void = {}
     private let activate: @MainActor () -> Bool
     private var showWindow: @MainActor () -> Void = {}
     private var device: @MainActor () -> Device = { Device() }
@@ -73,11 +76,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let edit = NSMenuItem(title: "키 배치 편집…", action: #selector(openEditor), keyEquivalent: "e")
         edit.target = self
         toggleLine.target = self
+        elgatoLine.target = self
+        let note = NSMenuItem(title: ElgatoHandoff.notice, action: nil, keyEquivalent: "")
+        note.isEnabled = false
         statusLine.isEnabled = false
         // Without a target, this reaches the app through the responder chain.
         let quit = NSMenuItem(title: "ColaDeck 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.autoenablesItems = false
-        menu.items = [edit, statusLine, toggleLine, .separator(), quit]
+        menu.items = [edit, statusLine, toggleLine, elgatoLine, note, .separator(), quit]
         menu.delegate = self
         refresh()
     }
@@ -88,7 +94,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func follow(_ device: @escaping @MainActor () -> Device, toggle: @escaping @MainActor () -> Void,
-                stopRecovery: @escaping @MainActor () -> Void) {
+                stopRecovery: @escaping @MainActor () -> Void, handoff: @escaping @MainActor () -> Void = {}) {
+        self.handoff = handoff
         self.device = device
         self.toggle = toggle
         self.stopRecovery = stopRecovery
@@ -100,14 +107,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         follow({ [weak controller] in
             guard let controller else { return Device() }
             return Device(status: controller.status, isConnected: controller.isConnected,
-                          stopping: controller.stopping, recovering: controller.recovering,
+                          stopping: controller.stopping, handingOff: controller.handingOff, recovering: controller.recovering,
                           isBoardBlocked: controller.editor.isProtected)
         }, toggle: { [weak controller] in
             guard let controller else { return }
             controller.toggle(editor: controller.editor)
         }, stopRecovery: { [weak controller] in
             controller?.stopRecovery()
-        })
+        }, handoff: { [weak controller] in controller?.openElgato() })
         // Sent before the change, so read it one turn later. The main queue also runs while the menu is open.
         changes = controller.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.refresh()
@@ -156,6 +163,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         showWindow()
     }
 
+    @objc func openElgato() {
+        let current = device()
+        guard !current.stopping, !current.handingOff, displayedCommand == current.command else { return }
+        handoff()
+    }
+
     @objc func toggleDevice() {
         let current = device()
         // The menu label may be one queue turn behind the device. Never run a command other than the shown one.
@@ -179,6 +192,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         statusLine.title = current.status
         toggleLine.title = displayedCommand.title
         toggleLine.isEnabled = current.canPerform
+        elgatoLine.title = ElgatoHandoff.title(connected: current.isConnected || current.recovering)
+        elgatoLine.isEnabled = !current.stopping && !current.handingOff
     }
 
     private static func activateApp() -> Bool {

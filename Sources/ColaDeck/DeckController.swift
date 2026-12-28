@@ -471,6 +471,11 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
     @Published private(set) var isConnected = false
     @Published private(set) var stopping = false
+    @Published private(set) var handingOff = false
+    private var handoffTask: Task<Void, Never>?
+    private var handoffFailure: USBError?
+    private var ignoreInputThrough: TimeInterval = 0
+    private var usbRelease = ElgatoHandoff.USBRelease()
     /// The last brightness change failed. Outlives the connection, because the final restore can fail, too.
     @Published private(set) var brightnessFailed = false
     @Published private(set) var pressed = Set<Int>()
@@ -687,7 +692,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     private var officialAppRunning: Bool {
         NSWorkspace.shared.runningApplications.contains {
-            $0.bundleIdentifier?.lowercased() == "com.elgato.streamdeck"
+            $0.bundleIdentifier?.lowercased() == ElgatoHandoff.identifier.lowercased()
         }
     }
 
@@ -705,11 +710,12 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         worker.stop()
     }
 
-    @objc private func screenLocked() { editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.locked) }
+    @objc private func screenLocked() { handoffTask?.cancel(); editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.locked) }
     @objc private func screenUnlocked() { sessionWatch.observe(.unlocked); backups.notify() }
-    @objc private func leavingSession() { editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.unknown) }
+    @objc private func leavingSession() { handoffTask?.cancel(); editor.invalidateTargetPicks(); backups.locked(); sessionWatch.observe(.unknown) }
 
     @objc private func sleeping() {
+        handoffTask?.cancel()
         editor.invalidateTargetPicks()
         backups.locked()
         worker?.suspend(true)
@@ -748,6 +754,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard isTerminating || mayQuit() else { return .terminateCancel }
         // Every path below ends the app, and shutting Discord down can take a while.
         isTerminating = true
+        handoffTask?.cancel()
         appChanges = nil
         recovery.stop(.quitting)
         cancelMulti()
@@ -776,6 +783,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        handoffTask?.cancel()
         appChanges = nil
         recovery.stop(.quitting)
         cancelMulti()
@@ -806,7 +814,58 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         worker?.stop()
     }
 
+    // A request owns the transfer until its last await returns. Cancellation is sticky
+    // across a lock/unlock pair, even if verification was still in progress.
+    func openElgato() {
+        guard !isTerminating, !stopping, !handingOff else { return }
+        handoffFailure = nil
+        handingOff = true
+        // Freeze presses now, including a hold whose confirmation is already queued.
+        // Keep an existing connection until the official target has been verified.
+        abandonInput()
+        feedback.clear()
+        pressed = []
+        handoffTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.ignoreInputThrough = HIDReport.now
+                self.handoffTask = nil
+                self.handingOff = false
+            }
+            let handoff = ElgatoHandoff(
+                unlocked: { !self.isTerminating && ConsoleSession.current() == .unlocked },
+                release: { self.releaseForElgato() },
+                readiness: { self.handoffReadiness }
+            )
+            let result = await handoff.perform()
+            if !self.isTerminating { self.status = result.message }
+        }
+    }
+
+    private func releaseForElgato() {
+        recovery.stop(.user)
+        if worker != nil { stopping = true }
+        abandonInput()
+        feedback.clear()
+        pressed = []
+        status = "동작 정리 및 USB 반납 확인 중…"
+        worker?.stop()
+    }
+
+    private var handoffReadiness: ElgatoHandoff.Readiness {
+        if let handoffFailure { return .failed(handoffFailure.message) }
+        let usb = usbRelease.readiness(workerActive: worker != nil || stopping || recovering)
+        guard usb == .ready else { return usb }
+        if discord.uncertainHold {
+            return .failed("Discord 임시 동작의 종료를 확인하지 못해 Elgato를 열지 않았습니다.")
+        }
+        if discord.inputBusy ||
+           launcher.hasPendingAction || multiRunner.key != nil { return .waiting }
+        return .ready
+    }
+
     func toggle(editor: EditorModel) {
+        guard !handingOff else { return }
         guard !recovering else { return stopRecovery() }
         // Whatever the user decides here, a later removal starts with new limits.
         recovery.stop(.user)
@@ -920,7 +979,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     private var recoveryObstacle: USBRecovery.Reason? {
-        USBRecovery.obstacle(quitting: isTerminating, enabled: recoveryEnabled, isProtected: editor.isProtected,
+        if handingOff && worker == nil { return .user }
+        return USBRecovery.obstacle(quitting: isTerminating, enabled: recoveryEnabled, isProtected: editor.isProtected,
                              officialApp: officialAppRunning)
     }
 
@@ -956,6 +1016,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     private func connectionEnded(_ error: USBError?, of worker: DeckWorker) {
         let wasStopping = stopping
+        usbRelease.ended(error, didConnect: worker.didConnect)
+        if handingOff, let error { handoffFailure = error }
         let identity = worker.identity, didConnect = worker.didConnect, removed = worker.removed
         // A worker that never showed a page leaves the place of the one before it.
         returnPlace = screen.place ?? returnPlace
@@ -988,6 +1050,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             return
         }
         if case .ended(let error) = event { return connectionEnded(error, of: worker) }
+        if case .session(let state, _) = event, state != .unlocked { handoffTask?.cancel() }
         guard !stopping, editor.diagnostic == nil else { return }
         batch { handle(event) }
     }
@@ -995,6 +1058,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func handle(_ event: DeckEvent) {
         switch event {
         case .holding, .input:
+            guard !handingOff else { return }
+            if case .input(_, _, _, _, _, _, let time) = event, time <= ignoreInputThrough { return }
             // Sent before the worker noticed that the device is gone, or before a recovered one is ready.
             guard worker?.acceptingInput == true, !recovering else { return abandonInput() }
         default: break
@@ -1125,7 +1190,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func runHeld(_ press: HAKeys.Press, due: TimeInterval) {
         let now = HIDReport.now
         // An input delivered before the confirmation may have decided or ended this press.
-        guard keys.press == press, !stopping, now - due < PressTiming.maxTimerDelay else { return }
+        guard keys.press == press, !stopping, !handingOff, now - due < PressTiming.maxTimerDelay else { return }
         guard ConsoleSession.current() == screen.session else {
             resetKeys()
             follow(.interrupted, time: now)
@@ -1242,7 +1307,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     private func testRefusal() -> String? {
-        if stopping { return "USB 반납이 끝난 뒤 다시 실행하세요." }
+        if stopping || handingOff { return "USB 반납이 끝난 뒤 다시 실행하세요." }
         // The device coming back would end the test.
         if recovering { return "USB 재연결이 끝난 뒤 다시 실행하세요." }
         // The first session of a new connection ends every list.
@@ -1319,7 +1384,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         case .local(.quit(let target)):
             let request = UUID()
             let outcome = quitApp.run(target, screen: screen.session, isCurrent: {
-                self.worker?.acceptingInput == true && !self.stopping && !self.isTerminating && self.editor.diagnostic == nil
+                self.worker?.acceptingInput == true && !self.stopping && !self.handingOff && !self.isTerminating && self.editor.diagnostic == nil
             }) { [weak self] result in
                 self?.line.update(request, with: result.rawValue)
             }

@@ -299,7 +299,7 @@ struct DeckUSBButton: View {
                             toggle: { device.toggle(editor: model) })
         }
         .fixedSize()
-        .disabled(!command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected))
+        .disabled(device.handingOff || !command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected))
         .help(command.help)
         .accessibilityIdentifier("usb.command")
     }
@@ -533,6 +533,12 @@ struct SettingsHub: View {
         Section("지금 연결") {
             LabeledContent("Stream Deck MK.2", value: device.status)
             DeckUSBButton(model: model, device: device)
+            Button(ElgatoHandoff.title(connected: device.isConnected || device.recovering)) {
+                device.openElgato()
+            }
+            .disabled(device.stopping || device.handingOff)
+            .accessibilityIdentifier("usb.elgato")
+            SettingsNote(ElgatoHandoff.notice + " 종료한 뒤 MK.2를 직접 연결하세요.")
             if device.brightnessFailed { BrightnessWarning() }
         }
         Section("자동 복구") {

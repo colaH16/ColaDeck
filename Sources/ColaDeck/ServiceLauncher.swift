@@ -17,6 +17,12 @@ enum DeckService: CaseIterable, Sendable {
 
     func accepts(_ url: URL) -> Bool {
         let team = self == .discord ? "53Q6R32WPB" : "2MMRE5MTB8"
+        return SignedApplication.accepts(url, identifier: id, team: team)
+    }
+}
+
+enum SignedApplication {
+    static func accepts(_ url: URL, identifier id: String, team: String) -> Bool {
         let check = "anchor apple generic and identifier \"\(id)\" and certificate leaf[subject.OU] = \"\(team)\""
         var code: SecStaticCode?
         var rule: SecRequirement?

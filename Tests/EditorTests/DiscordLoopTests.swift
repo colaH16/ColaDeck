@@ -280,13 +280,17 @@ struct DiscordLoopTests {
         let written = ptb.writes
         ptb.quit()
         try await eventually("lost hold warning") { client.voice == nil && client.warning }
+        #expect(client.uncertainHold)
         ptb.available = true
         try await eventually("reconnection") { client.voice != nil && ptb.handshakes == 2 }
         release(entries, client, ptb)
         try await settle(ptb)
         #expect(ptb.writes == written && !client.hasPress && !client.ready)
+        client.cancelInput()
+        #expect(client.uncertainHold)
         client.recheck()
         try await eventually("explicit recheck") { client.ready }
+        #expect(!client.uncertainHold)
         #expect(ptb.writes == written)
     }
 
