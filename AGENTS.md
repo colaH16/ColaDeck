@@ -214,5 +214,6 @@
 명세와 결정 기록은 비공개 레포 `colaH16/sdd`의 `projects/ColaDeck`에 있고 `docs/sdd`로 연결해 쓴다. `docs/sdd`가 없으면 추측해서 개발하지 말고 사용자에게 연결을 요청한다.
 
 - 먼저 constitution, working-agreement, spec, plan, verification, decisions에서 해당 결정과 검증 범위를 확인한다.
+- 설계와 SDD 명세를 처음 확정하거나 의미를 바꿀 때는 작성과 독립된 Claude 세션과 함께 검토한다. 달성할 목표와 현재 문제를 먼저 밝히고 관찰과 가설을 구분한다. 예상 실패와 영향, 해결안과 대안, 각 안을 검증할 시험과 합격·중단 기준을 함께 검토한다. 1절의 독립 검토 순서와 비공개 범위를 지킨다. [user/h D-001]
 - 현재 진행 상황은 비공개 계획과 검증표를 따른다. 공통 작업 약속 외에 추가 위임은 없다.
 - 로컬 검사는 `swift test`, 앱 빌드는 `Scripts/build-app.sh`를 사용한다. 실기 검증과 정식 배포는 별도다.
