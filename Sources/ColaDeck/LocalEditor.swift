@@ -537,7 +537,10 @@ struct LocalActionEditor: View {
 
     /// The draft holds exactly what was typed, so an unfinished address can never be saved as another one.
     @ViewBuilder private var addressField: some View {
-        TextField("https://example.com", text: Binding(get: { address }, set: { edit($0) }))
+        let scope = model.modeScope
+        TextField("https://example.com", text: Binding(get: { address }, set: {
+            if model.modeScope == scope { edit($0) }
+        }))
             .textFieldStyle(.roundedBorder)
             .autocorrectionDisabled()
             .accessibilityLabel("웹 주소")

@@ -694,15 +694,27 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             guard let self else { return true }
             let window = menuBar.editorAnchor?.window
             return window?.attachedSheet != nil || NSApp.modalWindow != nil
-                || editorSession.sheet(for: editor) != nil || editorSession.isUnfinished(in: editor)
-                || HistoryKeysView.yields(to: window?.firstResponder)
+                || editorSession.sheet(for: editor) != nil
+        }
+        editor.isChoosingAction = { [weak self] in
+            guard let self else { return true }
+            return editorSession.isUnfinished(in: editor)
+        }
+        editor.navigationInput = { [weak self] in
+            NavigationInput(self?.menuBar.editorAnchor?.window?.firstResponder)
+        }
+        editor.finishTextInput = { [weak self] in
+            guard let window = self?.menuBar.editorAnchor?.window,
+                  NavigationInput(window.firstResponder) == .text else { return false }
+            return window.makeFirstResponder(nil) && NavigationInput(window.firstResponder) == .idle
         }
         editor.onBrowse = { [weak self] place in self?.browseDevice(place) }
         // Published before the new value is stored, so this has to run a moment later.
         navigationSetting = editor.$navigationLinked.dropFirst().removeDuplicates().receive(on: DispatchQueue.main)
             .sink { [weak self] linked in
                 UserDefaults.standard.set(linked, forKey: Self.navigationLinkedKey)
-                self?.refreshEditorLocation()
+                // Unlinking already cancelled the old request synchronously. A new local click may follow it.
+                if linked, self?.editor.navigationLinked == true { self?.refreshEditorLocation() }
             }
     }
 
@@ -1448,7 +1460,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func showPage(openedBy key: Int, started: TimeInterval, from depth: Int) {
         feedback.carry(key, started: started, as: screen.path.count > depth ? .folderOpened : .pressed)
         render()
-        refreshEditorLocation()
+        editor.deviceDidBrowse(refreshDevice: refreshEditorLocation)
     }
 
     /// Carries out only the chosen action. The other one never launches or changes anything.

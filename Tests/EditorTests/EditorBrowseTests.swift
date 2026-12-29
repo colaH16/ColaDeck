@@ -3,7 +3,7 @@ import Testing
 import DeckCore
 @testable import ColaDeck
 
-/// Pages and folders browsed together by the editor and the device.
+/// AC-068 · Pages and folders browsed together by the editor and the device.
 @MainActor
 struct EditorBrowseTests {
     private typealias Place = DeviceScreen.Place
@@ -50,9 +50,19 @@ struct EditorBrowseTests {
             try board.set(key(.nextPage, long: .folder(held)), at: 2, on: first)
             try board.set(key(.multi(list.id)), at: 3, on: first)
             try board.set(key(.nextPage), at: 4, on: first)
+            try board.set(key(.local(.folder("/tmp")), long: .folder(held)), at: 7, on: first)
+            var lookalike = key(.local(.folder("/tmp")), long: .local(.media(.previous)))
+            lookalike.tile = Tile(title: "이전", symbol: "arrow.left", colorIndex: 0)
+            try board.set(lookalike, at: 10, on: first)
+            try board.set(Entry(tile: folderKey.tile, kind: .previous), at: 12, on: first)
+            try board.set(key(.obs(.launch), long: .previousPage), at: 13, on: first)
+            try board.set(key(.previousPage), at: 2, on: second)
+            try board.set(key(.nextPage), at: 4, on: second)
             try board.set(key(.folder(shared)), at: 7, on: second)
+            try board.set(Entry(tile: folderKey.tile, kind: .next), at: 14, on: third)
             try board.set(key(.folder(inner)), at: 5, on: shared)
             try board.set(key(), at: 6, on: shared)
+            try board.set(key(.nextPage), at: 11, on: shared)
             try board.setPageLocked(first, enabled: true)
             try board.setPageLocked(second, enabled: true)
         }
@@ -123,20 +133,119 @@ struct EditorBrowseTests {
         }
     }
 
-    @Test func doubleClickOpensTheSavedFolderByTapOrElseByHolding() throws {
+    private func doubleClick(_ model: EditorModel, _ index: Int) {
+        let nonce = model.dragNonce
+        #expect(model.selectGridSlot(index, nonce: nonce))
+        model.browseOnDoubleClick(index, nonce: nonce)
+    }
+
+    @Test func clickSelectsAndDoubleClickFollowsOnlyOnceOnItsOriginalGrid() throws {
         try usingModel { model, setup, log in
-            model.openFolderOnDoubleClick(1)
-            #expect(model.page == setup.shared)
-            model.goBack()
-            model.openFolderOnDoubleClick(2)
-            #expect(model.navigationPlace
-                == place(setup.held, [Step(page: setup.first, index: 2, longPress: true)]))
-            model.goBack()
-            log.places = []
-            model.openFolderOnDoubleClick(4) // A page key.
-            model.openFolderOnDoubleClick(9)
-            model.openFolderOnDoubleClick(99)
+            let nonce = model.dragNonce
+            #expect(model.selectGridSlot(2, nonce: nonce))
+            #expect(model.selection == 2 && model.page == setup.first && log.places.isEmpty)
+            model.browseOnDoubleClick(4, nonce: nonce) // A different key.
             #expect(model.page == setup.first && log.places.isEmpty)
+            model.browseOnDoubleClick(2, nonce: nonce) // Tap next wins over hold folder.
+            #expect(model.page == setup.second && model.selection == 0)
+            #expect(!model.selectGridSlot(2, nonce: nonce))
+            #expect(model.selection == 0)
+            model.select(2)
+            model.browseOnDoubleClick(2, nonce: nonce) // Same position, now bound to previous.
+            #expect(model.page == setup.second && log.places == [place(setup.second)])
+            doubleClick(model, 2)
+            #expect(model.page == setup.first && log.places.count == 2)
+        }
+    }
+
+    @Test func pageKeysWrapAndOnlyDirectSavedLinksAreFollowed() throws {
+        try usingModel { model, setup, log in
+            for index in [3, 9, 10] { doubleClick(model, index) } // Multi-action, blank, lookalike.
+            #expect(!model.selectGridSlot(99, nonce: model.dragNonce))
+            #expect(model.page == setup.first && log.places.isEmpty)
+            doubleClick(model, 12)
+            doubleClick(model, 14)
+            doubleClick(model, 13) // Ordinary tap, hold previous.
+            doubleClick(model, 14)
+            #expect(log.places == [place(setup.third), place(setup.first), place(setup.third), place(setup.first)])
+            doubleClick(model, 7) // Finder folder on tap, internal folder on hold.
+            #expect(model.navigationPlace
+                == place(setup.held, [Step(page: setup.first, index: 7, longPress: true)]))
+            doubleClick(model, 0)
+            #expect(model.page == setup.first && model.selection == 7 && log.places.count == 6)
+        }
+    }
+
+    @Test func onePageDoesNotResetSelectionOrFallThroughToTheHoldLink() throws {
+        try usingModel { existing, _, log in
+            var board = Board(first: [])
+            let root = board.normalStart
+            let folder = try board.createFolder(name: "폴더")
+            var key = Entry(tile: Tile(title: "키", symbol: "star", colorIndex: 0))
+            key.action = .nextPage
+            key.longAction = .folder(folder)
+            try board.set(key, at: 6, on: root)
+            key.longAction = nil
+            try board.set(key, at: 6, on: folder)
+            let model = EditorModel(store: existing.store, load: { board })
+            model.onBrowse = { log.places.append($0) }
+            doubleClick(model, 6)
+            #expect(model.page == root && model.selection == 6 && log.places.isEmpty)
+            model.navigate(to: folder)
+            doubleClick(model, 6)
+            #expect(model.page == folder && model.selection == 6 && log.places.isEmpty)
+            doubleClick(model, 0)
+            #expect(model.page == root && model.selection == 6 && log.places == [place(root)])
+        }
+    }
+
+    // AC-044, AC-068 · Two different routes share one unsaved folder slot.
+    @Test(arguments: [true, false])
+    func doubleClicksKeepDraftsAndUseTheActualRootAndReturnKey(linked: Bool) throws {
+        try usingModel { model, setup, log in
+            model.navigationLinked = linked
+            model.select(8)
+            model.draft.action = .nextPage
+            doubleClick(model, 8)
+            #expect(model.page == setup.first && model.isDirty && log.places.isEmpty)
+            doubleClick(model, 1)
+            model.select(11)
+            model.draft.title = "수정 중"
+            model.draft.symbol = "heart.fill"
+            model.draft.action = .previousPage
+            let draft = model.draft
+            doubleClick(model, 0)
+            #expect(model.page == setup.first && model.selection == 1)
+            doubleClick(model, 4)
+            doubleClick(model, 7)
+            model.select(11)
+            #expect(model.isDirty && model.draft == draft && model.draftEntries.count == 2)
+            doubleClick(model, 5)
+            doubleClick(model, 0)
+            #expect(model.page == setup.shared && model.selection == 5)
+            doubleClick(model, 0)
+            #expect(model.page == setup.second && model.selection == 7)
+            doubleClick(model, 7)
+            doubleClick(model, 11)
+            #expect(model.page == setup.third && !model.canGoBack)
+            let first = Step(page: setup.first, index: 1, longPress: false)
+            let second = Step(page: setup.second, index: 7, longPress: false)
+            let nested = Step(page: setup.shared, index: 5, longPress: false)
+            let moves = [
+                place(setup.shared, [first]), place(setup.first), place(setup.second),
+                place(setup.shared, [second]), place(setup.inner, [second, nested]),
+                place(setup.shared, [second]), place(setup.second), place(setup.shared, [second]), place(setup.third)
+            ]
+            #expect(log.places == (linked ? moves : []))
+            #expect(model.draftEntries.count == 2 && model.layout == setup.board)
+            let saved = try model.store.load()
+            #expect(saved == setup.board)
+            model.undo()
+            #expect(model.page == setup.shared && model.selection == 11 && model.draft.action == .nextPage)
+            #expect(model.draft.title == draft.title && model.draft.symbol == draft.symbol)
+            model.redo()
+            #expect(model.draft == draft && model.isDirty)
+            #expect(log.places == (linked ? moves : []))
         }
     }
 
@@ -223,7 +332,9 @@ struct EditorBrowseTests {
             #expect(model.page == setup.second)
             model.cyclePage(forward: true)
             #expect(model.page == setup.first)
-            model.openFolderOnDoubleClick(1)
+            doubleClick(model, 1)
+            #expect(model.page == setup.first)
+            model.follow(1) // Preview uses its own single-click path.
             #expect(model.page == setup.shared)
             model.goBack()
             #expect(log.places.isEmpty)
@@ -267,7 +378,7 @@ struct EditorBrowseTests {
             #expect(entered)
             model.receiveDevicePlace(screen.place)
             #expect(model.page == setup.shared && log.places.count == 1)
-            model.openFolderOnDoubleClick(5)
+            doubleClick(model, 5)
             #expect(screen.page == setup.inner && screen.path.count == 2)
             let returned = screen.press([0], board: setup.board)
             #expect(returned)

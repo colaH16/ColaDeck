@@ -1,6 +1,19 @@
 import AppKit
 import SwiftUI
 
+/// A cursor owns its shortcuts, but only marked text must keep the editor on the same key.
+enum NavigationInput {
+    case idle, text, composing, recording
+
+    @MainActor
+    init(_ responder: NSResponder?) {
+        if responder is ShortcutFieldView { self = .recording }
+        else if (responder as? any NSTextInputClient)?.hasMarkedText() == true { self = .composing }
+        else if responder is NSText { self = .text }
+        else { self = .idle }
+    }
+}
+
 enum HistoryCommand: Equatable {
     case undo, redo
 
@@ -49,8 +62,7 @@ final class HistoryKeysView: NSView {
 
     /// Text has its own undo, a composition must not be interrupted, and a recorder wants every key.
     static func yields(to responder: NSResponder?) -> Bool {
-        responder is NSText || responder is ShortcutFieldView
-            || (responder as? any NSTextInputClient)?.hasMarkedText() == true
+        NavigationInput(responder) != .idle
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

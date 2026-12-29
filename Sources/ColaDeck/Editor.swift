@@ -155,7 +155,19 @@ struct Editor: View {
         .onReceive(NotificationCenter.default.publisher(for: ShortcutFieldView.finishedEditing)) { _ in
             resumeNavigation()
         }
+        .task(id: model.navigationPause) {
+            // Unmarking the last character need not change the string, selection or focus.
+            // Check only while a move is actually waiting for composition to finish.
+            while model.navigationPause == .composition {
+                do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
+                if model.navigationInput() != .composing {
+                    resumeIfReady()
+                }
+            }
+        }
         .onChange(of: model.hasIncompleteInput) { resumeNavigation() }
+        .onChange(of: session.isUnfinished(in: model)) { resumeNavigation() }
+        .onChange(of: session.sheet(for: model)) { resumeNavigation() }
         .onAppear { resumeNavigation() }
         .preferredColorScheme(.dark)
         .sheet(item: sheet, onDismiss: { grid.returnToGrid() }) { sheet in
@@ -178,10 +190,12 @@ struct Editor: View {
 
     private func resumeNavigation() {
         // AppKit may still have the sheet or field editor attached during its notification.
-        guard model.needsDeviceLocation else { return }
-        Task { @MainActor in
-            if model.needsDeviceLocation { device.refreshEditorLocation() }
-        }
+        guard model.navigationPause != nil else { return }
+        Task { @MainActor in resumeIfReady() }
+    }
+
+    private func resumeIfReady() {
+        if model.resumeNavigation(refreshDevice: device.refreshEditorLocation) { grid.returnToGrid() }
     }
 
     private var sheet: Binding<EditorSession.Sheet?> {
@@ -466,7 +480,7 @@ private struct DeckPreview: View {
                 panel(DeckMetrics(size: proxy.size))
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
-            Text(hint)
+            Text(model.navigationPause.map { "이동 보류 · \($0.rawValue)" } ?? hint)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -510,12 +524,13 @@ private struct DeckPreview: View {
         }
         let fixed = model.slots.contains { $0?.kind == .back } ? " 뒤로 키는 움직이지 않습니다." : ""
         return "키를 끌거나 ⌥방향키로 위치를 고른 뒤 Return으로 이동·교환하세요.\(fixed)\n"
-            + "방향키 선택 · Return 편집 · Esc 격자로 · Delete 비우기 · ⌘↓/두 번 클릭 폴더 열기 · ⌘↑ 돌아가기 · ⌘←→ 페이지"
+            + "방향키 선택 · Return 편집 · Esc 격자로 · Delete 비우기 · ⌘↓/두 번 클릭 탐색 · ⌘↑ 돌아가기 · ⌘←→ 페이지"
     }
 
     // MARK: Keyboard
 
     private func handle(_ press: KeyPress) -> KeyPress.Result {
+        guard isGridFocused, model.navigationInput() == .idle else { return .ignored }
         guard let command = GridCommand(press.key, modifiers: press.modifiers,
                                         isRepeat: press.phase.contains(.repeat)) else { return .ignored }
         switch command {
@@ -553,14 +568,12 @@ private struct DeckPreview: View {
         announcePlace()
     }
 
-    /// Waits for the click itself to select the key first, so that it cannot select inside the folder.
-    private func doubleClick(_ index: Int) {
+    /// Let the simultaneous single click select the source key before navigating.
+    private func doubleClick(_ index: Int, nonce: String) {
         guard !model.readOnly else { return }
-        let nonce = model.dragNonce
         Task { @MainActor in
-            guard !model.readOnly, model.dragNonce == nonce, model.selection == index else { return }
             let page = model.page
-            model.openFolderOnDoubleClick(index)
+            model.browseOnDoubleClick(index, nonce: nonce)
             if model.page != page { announcePlace() }
         }
     }
@@ -678,6 +691,7 @@ private struct DeckPreview: View {
     }
 
     private func slot(_ index: Int, size: CGFloat, lockedSlots: [Entry?]) -> some View {
+        let nonce = model.dragNonce
         let entry = model.slots[index]
         let slotDrop = drop(at: index)
         let status = GridSlotStatus(model, at: index, lockedSlots: lockedSlots)
@@ -693,13 +707,14 @@ private struct DeckPreview: View {
                 canDrag: model.canMoveKey(at: index),
                 payload: model.dragPayload(for: index),
                 onSelect: {
+                    guard model.selectGridSlot(index, nonce: nonce) else { return }
                     isGridFocused = true
                     move = nil
-                    model.select(index)
                     if model.preview { model.follow(index) }
                 },
-                onDoubleClick: { doubleClick(index) }
+                onDoubleClick: { doubleClick(index, nonce: nonce) }
             )
+            .id(nonce) // A first tap must not pair with a tap on another page at the same coordinates.
         }
         .accessibilityActions {
             GridSlotActions(model: model, index: index) { request in
@@ -1306,7 +1321,7 @@ private struct CaptionField: View {
     private var text: Binding<String> {
         Binding(
             get: { model.draft[keyPath: caption] },
-            set: { model.typeCaption($0, into: caption, session: isFocused ? typingSession : nil) }
+            set: { model.typeCaption($0, into: caption, session: isFocused ? typingSession : nil, scope: scope) }
         )
     }
 
@@ -1335,7 +1350,7 @@ private struct CaptionField: View {
                 }
                 // The tab of this field may have been enabled just now.
                 .onChange(of: focusRequest) { Task { @MainActor in isFocused = true } }
-                .onSubmit(onSubmit)
+                .onSubmit { if model.modeScope == scope { onSubmit() } }
                 .accessibilityLabel(accessibilityLabel)
             if check.isTooLong {
                 Text("\(subject) \(DeckSpec.maxTitleLength)자, \(Tile.maxTitleBytes)바이트까지 쓸 수 있습니다.")

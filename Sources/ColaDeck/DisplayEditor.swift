@@ -532,7 +532,12 @@ private struct AlertHoursField: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                TextField("기준 시간", text: $text)
+                let scope = model.modeScope
+                TextField("기준 시간", text: Binding(get: { text }, set: { new in
+                    guard model.modeScope == scope, new != text else { return }
+                    text = new
+                    model.setAlertHours(KeyDisplay.alertHours(from: new))
+                }))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 90)
                 Text("시간 이상이면 알림")
@@ -541,7 +546,6 @@ private struct AlertHoursField: View {
                 DisplayNote(text: "1~99999 사이의 시간을 숫자로 입력하세요.", color: .orange)
             }
         }
-        .onChange(of: text) { _, new in model.setAlertHours(KeyDisplay.alertHours(from: new)) }
         // Follows a revert, but never rewrites what is being typed.
         .onChange(of: hours) { _, new in
             if KeyDisplay.alertHours(from: text) != new ?? 0 { text = Self.text(new) }

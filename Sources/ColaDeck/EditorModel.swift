@@ -331,11 +331,45 @@ final class EditorModel: ObservableObject {
     private var removedInputs: RemovedInputs?
     var onStored: ((Board) -> Void)?
     /// Whether the editor and the device follow each other to pages and folders. The controller keeps it.
-    @Published var navigationLinked = true
+    @Published var navigationLinked = true {
+        didSet { if oldValue && !navigationLinked { cancelNavigation() } }
+    }
     /// Called after the user moved to a page or folder while linked and editing.
     var onBrowse: ((DeviceScreen.Place) -> Void)?
     var isEditingNavigationTarget: () -> Bool = { false }
-    private(set) var needsDeviceLocation = false
+    var isChoosingAction: () -> Bool = { false }
+    var navigationInput: () -> NavigationInput = { .idle }
+    var finishTextInput: () -> Bool = { false }
+
+    enum NavigationPause: String {
+        case composition = "글자 조합 중"
+        case text = "입력 확인 중"
+        case recording = "단축키 기록 중"
+        case menu = "메뉴 사용 중"
+        case action = "동작 선택 중"
+        case sheet = "설정 또는 편집 창 사용 중"
+    }
+
+    /// A device request never stores the route. A manual request belongs to just this view of the board.
+    private enum Browse {
+        case device(selection: Int?)
+        case page(UUID), back, follow(Int, Bool), select(Int)
+    }
+
+    private var deferredBrowse: Browse?
+    @Published private(set) var navigationPause: NavigationPause?
+    var needsDeviceLocation: Bool {
+        if case .device = deferredBrowse { return true }
+        return false
+    }
+
+    var pendingGridSelection: Int? {
+        switch deferredBrowse {
+        case .select(let index): index
+        case .device(let selection): selection
+        default: nil
+        }
+    }
 
     var canSendBrowse: Bool { navigationLinked && !readOnly }
 
@@ -346,15 +380,88 @@ final class EditorModel: ObservableObject {
         if active { trackingMenus.add(menu) } else { trackingMenus.remove(menu) }
     }
 
+    private func cancelNavigation() {
+        deferredBrowse = nil
+        if navigationPause != nil { navigationPause = nil }
+    }
+
+    private func cancelManualBrowse() {
+        if needsDeviceLocation { deferredBrowse = .device(selection: nil) }
+        else { cancelNavigation() }
+    }
+
+    private func prepareBrowse(_ request: Browse) -> Bool {
+        func pause(_ reason: NavigationPause) -> Bool {
+            // A first click can still become a double click. It does not supersede a device move.
+            if case .select(let index) = request, needsDeviceLocation {
+                deferredBrowse = .device(selection: index)
+            } else {
+                deferredBrowse = request
+            }
+            if navigationPause != reason { navigationPause = reason }
+            return false
+        }
+        if case .device = request {
+            if trackingMenus.anyObject != nil { return pause(.menu) }
+            if hasIncompleteInput || isChoosingAction() { return pause(.action) }
+            if isEditingNavigationTarget() { return pause(.sheet) }
+        }
+        switch navigationInput() {
+        case .composing: return pause(.composition)
+        case .recording: return pause(.recording)
+        case .text:
+            // AppKit delivers the last edit to the original binding before we change the slot.
+            guard finishTextInput() else { return pause(.text) }
+        case .idle: break
+        }
+        if case .select = request { cancelManualBrowse() } else { cancelNavigation() }
+        return true
+    }
+
+    func finishGridInput(for index: Int) -> Bool {
+        prepareBrowse(.select(index))
+    }
+
+    /// True only when a deferred single click selected a key and the grid should take focus.
+    @discardableResult
+    func resumeNavigation(refreshDevice: () -> Void) -> Bool {
+        if needsDeviceLocation { refreshDevice() }
+        guard let deferredBrowse, !needsDeviceLocation else { return false }
+        if trackingMenus.anyObject != nil { navigationPause = .menu; return false }
+        if isEditingNavigationTarget() { navigationPause = .sheet; return false }
+        cancelNavigation()
+        switch deferredBrowse {
+        case .device: break
+        case .page(let id): browsePage(id)
+        case .back: goBack()
+        case .follow(let index, let longPress): follow(index, longPress: longPress)
+        case .select(let index): return selectGridSlot(index, nonce: dragNonce)
+        }
+        return false
+    }
+
+    /// An ordinary device page turn has no effect on a local edit while unlinked.
+    /// Lock and disconnect events still invalidate both kinds of navigation directly.
+    func deviceDidBrowse(refreshDevice: () -> Void) {
+        if navigationLinked { refreshDevice() }
+    }
+
     /// Never queue a route. The controller will read the current session and saved route again
     /// once the editor is free. A disconnection, lock or a newer manual choice cancels the request.
     func receiveDevicePlace(_ place: DeviceScreen.Place?) {
-        needsDeviceLocation = false
-        guard canSendBrowse, let place, place.session == .unlocked else { return }
-        guard !hasIncompleteInput, trackingMenus.anyObject == nil, !isEditingNavigationTarget() else {
-            needsDeviceLocation = true
+        guard !readOnly, let place, place.session == .unlocked else {
+            cancelNavigation()
             return
         }
+        guard navigationLinked else { return }
+        guard place != navigationPlace else {
+            // A report of the current page only resolves the device request, never a manual move.
+            if case .device(let selection) = deferredBrowse {
+                if let selection { deferredBrowse = .select(selection) } else { cancelNavigation() }
+            }
+            return
+        }
+        guard prepareBrowse(.device(selection: pendingGridSelection)) else { return }
         followDevice(place)
     }
 
@@ -417,7 +524,9 @@ final class EditorModel: ObservableObject {
 
     /// Changes a caption from its text field. `session` stands for one field while it keeps the focus:
     /// typing with the same one in a row is a single step to undo. Nil is always a step of its own.
-    func typeCaption(_ text: String, into caption: WritableKeyPath<TileDraft, String>, session: UUID?) {
+    func typeCaption(_ text: String, into caption: WritableKeyPath<TileDraft, String>, session: UUID?,
+                     scope: ModeScope? = nil) {
+        if let scope, scope != modeScope { return }
         var updated = draft
         updated[keyPath: caption] = text
         if caption == \.title, selectedEntry == nil {
@@ -547,6 +656,7 @@ final class EditorModel: ObservableObject {
 
     func select(_ index: Int) {
         guard isSlot(index), index != selection else { return }
+        cancelManualBrowse()
         removedInputs = nil
         incompleteSlot = nil
         selection = index
@@ -578,7 +688,7 @@ final class EditorModel: ObservableObject {
 
     private func selectProfile(_ newProfile: Profile) {
         guard newProfile != profile else { return }
-        needsDeviceLocation = false
+        cancelNavigation()
         profile = newProfile
         incompleteSlot = nil
         dropPendingSave()
@@ -627,7 +737,8 @@ final class EditorModel: ObservableObject {
 
     /// Does what the saved key does on the device, if it leads to another page or folder.
     func follow(_ index: Int, longPress: Bool = false) {
-        guard let destination = linkDestination(index, longPress: longPress) else { return }
+        guard let destination = linkDestination(index, longPress: longPress),
+              prepareBrowse(.follow(index, longPress)) else { return }
         if slots[index]?.kind == .back {
             returnToPrevious()
         } else if layout.pages.contains(destination) {
@@ -641,7 +752,7 @@ final class EditorModel: ObservableObject {
     }
 
     func goBack() {
-        if returnToPrevious() { announceBrowse() }
+        if canGoBack, prepareBrowse(.back), returnToPrevious() { announceBrowse() }
     }
 
     @discardableResult
@@ -653,6 +764,7 @@ final class EditorModel: ObservableObject {
 
     /// A jump that the user chose, as from the page menu or the folder manager.
     func browsePage(_ id: UUID) {
+        guard prepareBrowse(.page(id)) else { return }
         navigate(to: id)
         if page == id { announceBrowse() }
     }
@@ -670,11 +782,23 @@ final class EditorModel: ObservableObject {
         return ring[(index + (forward ? 1 : ring.count - 1)) % ring.count]
     }
 
-    /// Opens the folder of the saved key, by a short press if that opens one, or else by a long press.
-    func openFolderOnDoubleClick(_ index: Int) {
-        guard isSlot(index), let entry = slots[index] else { return }
-        let longPress = Self.folder(of: entry, longPress: false) == nil
-        if Self.folder(of: entry, longPress: longPress) != nil { follow(index, longPress: longPress) }
+    /// Both tap gestures belong to the grid that drew the key, even if a new page is already showing.
+    func selectGridSlot(_ index: Int, nonce: String) -> Bool {
+        guard nonce == dragNonce, isSlot(index), finishGridInput(for: index), nonce == dragNonce else { return false }
+        select(index)
+        return true
+    }
+
+    /// Only direct links on the saved key count. A tap takes precedence even in a one-page layout.
+    func browseOnDoubleClick(_ index: Int, nonce: String) {
+        guard !readOnly, nonce == dragNonce, (pendingGridSelection ?? selection) == index,
+              isSlot(index), let entry = slots[index] else { return }
+        for longPress in [false, true] {
+            guard let destination = linkDestination(index, longPress: longPress) else { continue }
+            if entry.kind != .back, layout.pages.contains(destination), !canCyclePage { return }
+            follow(index, longPress: longPress)
+            return
+        }
     }
 
     /// The shown page or folder as a place on the unlocked device. Nil while nothing can be edited.
@@ -709,7 +833,7 @@ final class EditorModel: ObservableObject {
 
     private func announceBrowse() {
         guard navigationLinked, let place = navigationPlace else { return }
-        needsDeviceLocation = false
+        cancelNavigation()
         onBrowse?(place)
     }
 
@@ -2395,6 +2519,7 @@ final class EditorModel: ObservableObject {
 
     /// Whatever ends a drag also ends the chance to bring removed inputs back.
     private func rotateDragNonce() {
+        cancelManualBrowse()
         removedInputs = nil
         dragNonce = UUID().uuidString
     }
