@@ -73,16 +73,25 @@ struct BackupDocument: Codable, Equatable {
         return result
     }
 
+    /// Judges by the magic alone. Such a file has all of its icons inside, or it is unreadable.
+    static func isStandalone(_ data: Data) -> Bool {
+        [plain, protected, BackupIconFormat.portable].contains { data.starts(with: $0) }
+    }
+
     static func seal(_ data: Data, password: String?) throws -> Data {
+        try seal(data, password: password, magic: protected)
+    }
+
+    static func seal(_ data: Data, password: String?, magic: Data) throws -> Data {
         var salt = Data(count: saltSize)
         guard salt.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, saltSize, $0.baseAddress!) }) == errSecSuccess
         else { throw BackupArchiveError.storage }
         let key = try key(password, salt: salt)
-        let box = try AES.GCM.seal(data, using: key, authenticating: protected)
+        let box = try AES.GCM.seal(data, using: key, authenticating: magic)
         guard let combined = box.combined,
-              try AES.GCM.open(AES.GCM.SealedBox(combined: combined), using: key, authenticating: protected) == data
+              try AES.GCM.open(AES.GCM.SealedBox(combined: combined), using: key, authenticating: magic) == data
         else { throw BackupArchiveError.invalid }
-        return protected + salt + combined
+        return magic + salt + combined
     }
 
     static func open(_ data: Data, password: String?) throws -> Data {
@@ -92,18 +101,29 @@ struct BackupDocument: Codable, Equatable {
     /// `authenticated` is true only when the password opened an encrypted envelope.
     /// A password supplied for a plain file proves nothing.
     static func unlock(_ data: Data, password: String?) throws -> (data: Data, authenticated: Bool) {
-        guard data.starts(with: protected) else { return (data, false) }
-        let contents = data.dropFirst(protected.count)
+        try unlock(data, password: password, magic: protected)
+    }
+
+    static func unlock(_ data: Data, password: String?, magic: Data) throws -> (data: Data, authenticated: Bool) {
+        guard data.starts(with: magic) else { return (data, false) }
+        let contents = data.dropFirst(magic.count)
         let salt = contents.prefix(saltSize)
         guard salt.count == saltSize,
               let box = try? AES.GCM.SealedBox(combined: contents.dropFirst(saltSize)),
-              let result = try? AES.GCM.open(box, using: key(password, salt: salt), authenticating: protected)
+              let result = try? AES.GCM.open(box, using: key(password, salt: salt), authenticating: magic)
         else { throw BackupArchiveError.password }
         return (result, true)
     }
 
     // PBKDF2-HMAC-SHA256. Work factor and algorithm are fixed by the file version,
     // never read from an untrusted input. Each copy gets a new random salt and nonce.
+    /// Do not give a reader of an old manifest access to new icon files after a password change.
+    /// Only the random folder salt is kept in the local catalog. The derived key travels inside
+    /// each authenticated snapshot, so restoring needs only that snapshot, its icons and password.
+    static func cloudKey(_ password: String?, folderSalt: Data) throws -> Data {
+        try key(password, salt: Data("ColaDeck icons 1".utf8) + folderSalt).withUnsafeBytes { Data($0) }
+    }
+
     private static func key(_ password: String?, salt: Data) throws -> SymmetricKey {
         guard let password, !password.isEmpty else { throw BackupArchiveError.password }
         var bytes = Data(count: 32)

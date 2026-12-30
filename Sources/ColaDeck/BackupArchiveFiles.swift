@@ -125,6 +125,46 @@ final class BackupDirectory {
         return data
     }
 
+    /// The first bytes of a regular file of any size.
+    func head(_ name: String, count: Int) throws -> Data? {
+        guard BackupOrigin.isComponent(name) else { throw BackupArchiveError.invalid }
+        let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else {
+            if errno == ENOENT { return nil }
+            throw BackupArchiveError.storage
+        }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw BackupArchiveError.invalid }
+        return try handle.read(upToCount: count) ?? Data()
+    }
+
+    /// Every entry, hidden ones included. Throws rather than returning an incomplete list.
+    func names() throws -> [String] {
+        let copy = openat(descriptor, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC)
+        guard copy >= 0 else { throw BackupArchiveError.storage }
+        guard let stream = fdopendir(copy) else {
+            close(copy)
+            throw BackupArchiveError.storage
+        }
+        defer { closedir(stream) }
+        var result: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw BackupArchiveError.storage }
+                return result
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let bytes = withUnsafeBytes(of: &entry.pointee.d_name) { Array($0.prefix(length)) }
+            guard let name = String(bytes: bytes, encoding: .utf8), result.count < 100_000 else {
+                throw BackupArchiveError.storage
+            }
+            if name != "." && name != ".." { result.append(name) }
+        }
+    }
+
     func write(_ data: Data, name: String, replace: Bool = false) throws {
         guard BackupOrigin.isComponent(name), data.count <= BackupDocument.limit else { throw BackupArchiveError.invalid }
         let temp = ".\(UUID().uuidString).tmp"

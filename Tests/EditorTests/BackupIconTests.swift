@@ -28,6 +28,7 @@ struct BackupIconTests {
         let manager = FileManager.default
         return try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .flatMap { try manager.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil) }
+            .filter { $0.lastPathComponent != "icons" }
     }
 
     /// Opaque noise, so that compression alone cannot hide a repeated icon.
@@ -129,8 +130,9 @@ struct BackupIconTests {
         #expect((catalog as? [String: Any])?["version"] as? Int == 1)
     }
 
+    // AC-088. Automatic exports need their sibling icons, but nothing from the source Mac.
     @Test(arguments: [false, true])
-    func delayedExportsAreSelfContained(encrypted: Bool) async throws {
+    func delayedExportsNeedNoLocalArchive(encrypted: Bool) async throws {
         defer { cleanup() }
         let policy = BackupPolicy(localCount: 1, localDays: 0, folder: folder, folderCount: 5,
                                   folderDays: 0, encrypted: encrypted)

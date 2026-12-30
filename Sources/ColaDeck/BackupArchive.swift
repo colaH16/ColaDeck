@@ -74,6 +74,8 @@ actor BackupArchive {
         /// Positions in `Catalog.icons`, in the order of the snapshot's own list. Only for a local
         /// file with shared icons.
         var icons: [Int]?
+        /// Identifiers in the `BackupCloudFolder` of an exported manifest. Nil for standalone copies.
+        var cloud: [Int]?
         var exportName: String { (alternateID ?? id).uuidString + ".coladeckbackup" }
 
         var name: String { id.uuidString + ".coladeckbackup" }
@@ -88,6 +90,22 @@ actor BackupArchive {
         let computer: String?
         let name: String
         let receipt: Receipt
+    }
+
+    /// A device folder at a destination, and its key in `Catalog.cloud`.
+    private struct CloudPlace: Sendable {
+        let key: String
+        let name: String
+    }
+
+    private struct Cleanup: Sendable {
+        var expired: [ExpiredExport] = []
+        var places: [CloudPlace] = []
+    }
+
+    private struct Swept: Sendable {
+        var retired = Set<String>()
+        var icons = Set<Int>()
     }
 
     private struct Delivery: Codable {
@@ -114,6 +132,75 @@ actor BackupArchive {
         /// app would drop this list and the blobs could no longer be pruned safely.
         var icons: [BackupIconReceipt]?
         var iconChecksum: Data?
+        /// Shared icons of automatic exports. An older app drops this together with the references
+        /// and checksum. Their files then count as unknown, so they are kept.
+        var cloud: [String: BackupCloudFolder]?
+        var cloudChecksum: Data?
+
+        static func cloudPrefix(_ destination: String) -> String {
+            (destination.count > 1 && destination.hasSuffix("/") ? String(destination.dropLast()) : destination) + "\n"
+        }
+
+        func cloudPlace(of record: Record, grid: DeckGrid) -> CloudPlace? {
+            guard let destination = record.destination,
+                  let name = try? BackupOrigin.folder(computer: record.computer, grid: grid, device: device)
+            else { return nil }
+            return CloudPlace(key: Self.cloudPrefix(destination) + name, name: name)
+        }
+
+        /// Like `referenceChecksum`: a damaged reference must never let a used icon be deleted.
+        func cloudReferenceChecksum() throws -> Data? {
+            guard let cloud else { return nil }
+            struct Reference: Encodable {
+                let id: UUID
+                let digest: Data?
+                let destination: String?
+                let computer: String?
+                let icons: [Int]
+            }
+            let references = records.compactMap { record in
+                record.cloud.map { Reference(id: record.id, digest: record.exported?.digest,
+                                             destination: record.destination, computer: record.computer, icons: $0) }
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            var hash = SHA256()
+            hash.update(data: try encoder.encode(cloud))
+            hash.update(data: try encoder.encode(references))
+            return Data(hash.finalize())
+        }
+
+        func hasValidCloud(grid: DeckGrid) -> Bool {
+            let known = (cloud ?? [:]).mapValues { Set($0.icons.map(\.id)) }
+            return (cloud ?? [:]).allSatisfy { $0.value.isValid } && records.allSatisfy { record in
+                guard let used = record.cloud else { return true }
+                guard record.kind == .automatic, record.exported != nil, !used.isEmpty, Set(used).count == used.count,
+                      let place = cloudPlace(of: record, grid: grid), let ids = known[place.key] else { return false }
+                return used.allSatisfy(ids.contains)
+            }
+        }
+
+        func usedCloudIcons(grid: DeckGrid) -> [String: Set<Int>] {
+            var used: [String: Set<Int>] = [:]
+            for record in records {
+                guard let icons = record.cloud, let place = cloudPlace(of: record, grid: grid) else { continue }
+                used[place.key, default: []].formUnion(icons)
+            }
+            return used
+        }
+
+        /// The device folders at a destination that still hold expired manifests or unused icons.
+        func cloudCleanup(at destination: String, grid: DeckGrid) -> [CloudPlace] {
+            let prefix = Self.cloudPrefix(destination)
+            let used = usedCloudIcons(grid: grid)
+            return (cloud ?? [:]).compactMap { key, folder in
+                let live = used[key] ?? []
+                guard key.hasPrefix(prefix),
+                      !folder.retired.isEmpty || folder.icons.contains(where: { !live.contains($0.id) })
+                else { return nil }
+                return CloudPlace(key: key, name: String(key.dropFirst(prefix.count)))
+            }
+        }
 
         /// Detect damage even when a corrupted position still indexes another valid icon.
         /// Cover the snapshot identity and its exact receipt as well as the ordered table.
@@ -140,6 +227,9 @@ actor BackupArchive {
         /// Keep the catalog far below the file limit, however many snapshots and icons there are.
         private static let maxIcons = 50_000
         private static let maxReferences = 1_000_000
+        /// Limits for new shared exports. Beyond them, copies are standalone.
+        static let maxCloudIcons = 20_000
+        static let maxCloudReferences = 500_000
 
         var hasValidIcons: Bool {
             let table = icons ?? []
@@ -245,7 +335,8 @@ actor BackupArchive {
         guard let data = try directory.bytes("catalog.json") else { return Catalog(model: grid == .mk2 ? nil : grid) }
         let catalog = try JSONDecoder().decode(Catalog.self, from: data)
         guard (1...2).contains(catalog.version), (catalog.model ?? .mk2) == grid else { throw BackupArchiveError.unsupported }
-        guard catalog.hasValidIcons, try catalog.referenceChecksum() == catalog.iconChecksum else {
+        guard catalog.hasValidIcons, try catalog.referenceChecksum() == catalog.iconChecksum,
+              catalog.hasValidCloud(grid: grid), try catalog.cloudReferenceChecksum() == catalog.cloudChecksum else {
             throw BackupArchiveError.invalid
         }
         return catalog
@@ -257,6 +348,7 @@ actor BackupArchive {
                                in local: BackupDirectory) throws {
         let released = index.releaseIcons()
         index.iconChecksum = try index.referenceChecksum()
+        index.cloudChecksum = try index.cloudReferenceChecksum()
         try local.write(JSONEncoder().encode(index), name: "catalog.json", replace: true)
         prune(expired, in: local)
         BackupIconStore.prune(released, in: local)
@@ -280,6 +372,11 @@ actor BackupArchive {
         if data.starts(with: BackupIconFormat.local) {
             guard location(parent) == location(root) else { throw BackupArchiveError.unsupported }
             return (try shared(data, digest: digest, name: url.lastPathComponent, in: directory, grid: grid), digest, false)
+        }
+        if BackupCloudFormat.isManifest(data) {
+            // Only the outermost file counts. A manifest inside an ordinary envelope is unsupported.
+            let opened = try BackupCloudStore.open(data, password: password, in: directory)
+            return (opened.document, digest, opened.key != nil)
         }
         let opened = try BackupDocument.unlock(data, password: password)
         return (try BackupDocument.decode(opened.data), digest, opened.authenticated)
@@ -345,18 +442,24 @@ actor BackupArchive {
         let snapshotBytes = local.reduce(Int64(0)) { $0 + ($1.local?.size ?? 0) }
         // Shared icons count once, however many snapshots use them.
         let iconBytes = (index.icons ?? []).reduce(Int64(0)) { $0 + Int64($1.size) }
+        let prefix = folder.map(Catalog.cloudPrefix)
+        let cloudBytes = (index.cloud ?? [:]).reduce(Int64(0)) { total, item in
+            guard let prefix, item.key.hasPrefix(prefix) else { return total }
+            return item.value.icons.reduce(total) { $0 + $1.size }
+        }
         return BackupStatus(
             entries: local.map { $0.entry(in: root) }, pending: pending.count, oldestPending: pending.last?.date,
             pendingSince: delivery.pendingSince ?? pending.last?.date,
             requiresPassword: !pending.isEmpty && (policy.encrypted || pending.contains(where: \.encrypted)),
             localBytes: snapshotBytes + iconBytes,
-            folderBytes: copies.reduce(0) { $0 + ($1.exported?.size ?? 0) },
+            folderBytes: copies.reduce(cloudBytes) { $0 + ($1.exported?.size ?? 0) },
             lastExport: delivery.lastExport, missed: delivery.missed,
             firstMissed: delivery.firstMissed, lastMissed: delivery.lastMissed)
     }
 
     @discardableResult
-    func save(_ payload: BackupPayload, kind: BackupKind, policy: BackupPolicy, protecting: UUID? = nil) throws -> BackupEntry {
+    func save(_ payload: BackupPayload, kind: BackupKind, policy: BackupPolicy, protecting: UUID? = nil,
+              commandOnly: Bool = false) throws -> BackupEntry {
         guard payload.board.grid == grid else { throw BackupProblem.changed }
         let local = try BackupDirectory(root, create: true)
         try local.lock()
@@ -381,6 +484,11 @@ actor BackupArchive {
             if index.deliveries[folder]?.pendingSince == nil {
                 index.deliveries[folder, default: Delivery()].pendingSince = record.date
             }
+            // A separate process cannot know which copies the editor is sending or its latest retention settings.
+            if commandOnly {
+                try Self.commit(&index, in: local)
+                return record.entry(in: root)
+            }
             // A queued copy is pinned locally until delivered or outside folder retention.
             let keep = retained(index.records.filter { $0.destination == folder },
                                 count: policy.folderCount, days: policy.folderDays, today: document.date)
@@ -396,39 +504,118 @@ actor BackupArchive {
         return record.entry(in: root)
     }
 
+    private struct Export: Sendable {
+        let receipt: Receipt
+        var alternate: UUID?
+        /// Nil for a standalone copy.
+        var icons: [BackupCloudFile]?
+    }
+
     private struct Batch: Sendable {
-        var completed: [UUID: (receipt: Receipt, alternate: UUID?)] = [:]
+        var completed: [UUID: Export] = [:]
         var failure: (any Error)?
     }
 
+    /// Stores the secret of every folder that may get shared icons before anything is written there.
+    /// An interrupted export can then be adopted, and never leaves icons with a forgotten secret.
+    private func prepareCloud(_ index: Catalog, pending: [Record]) throws -> Catalog {
+        func missing(_ index: Catalog) -> Set<String> {
+            Set(pending.filter { $0.kind == .automatic }.compactMap { index.cloudPlace(of: $0, grid: grid)?.key })
+                .subtracting((index.cloud ?? [:]).keys)
+        }
+        guard !missing(index).isEmpty else { return index }
+        let local = try BackupDirectory(root)
+        try local.lock()
+        var latest = try catalog(local)
+        guard latest.device == index.device else { throw BackupArchiveError.storage }
+        var folders = latest.cloud ?? [:]
+        for key in missing(latest) { folders[key] = BackupCloudFolder() }
+        latest.cloud = folders
+        try Self.commit(&latest, in: local)
+        return latest
+    }
+
+    /// Excludes another process with the same archive from exporting to, or cleaning, one device
+    /// folder. Held on this Mac, because not every file provider supports locks.
+    private static func exportLock(_ key: String, in local: BackupDirectory) throws -> BackupDirectory {
+        let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        let lock = try local.child("exports", create: true).child(name, create: true)
+        try lock.lock()
+        return lock
+    }
+
+    static func deliveryLock(for url: URL, in local: BackupDirectory) throws -> BackupDirectory {
+        try exportLock("delivery\0" + location(url), in: local)
+    }
+
+    /// AC-089. The command must not drain a pre-existing queue or report another delivery as its own.
+    func flushManual(id: UUID, policy: BackupPolicy, password: String?) async throws {
+        guard let folder = policy.folder?.path(percentEncoded: false) else { throw BackupArchiveError.storage }
+        try await deliver(policy: policy, password: password, only: id)
+        let records = try catalog(BackupDirectory(root)).records
+        guard records.contains(where: {
+            $0.id == id && $0.kind == .manual && $0.destination == folder && $0.exported != nil
+        }) else { throw BackupArchiveError.storage }
+    }
+
     func flush(policy: BackupPolicy, password: String?) async throws {
+        try await deliver(policy: policy, password: password, only: nil)
+    }
+
+    private func deliver(policy: BackupPolicy, password: String?, only requested: UUID?) async throws {
         guard let url = policy.folder else { return }
 
         let revision = retentionRevision
+        // A CLI process and the editor have separate actors. Serialize provider writers
+        // across processes without blocking local saves on slow provider I/O.
+        let delivery = try Self.deliveryLock(for: url, in: BackupDirectory(root))
+        defer { withExtendedLifetime(delivery) {} }
         let snapshot = try catalog(BackupDirectory(root))
         let folder = url.path(percentEncoded: false)
-        let pending = snapshot.records.filter { $0.destination == folder && $0.pending }
-        guard !pending.isEmpty else { return }
+        let candidates = snapshot.records.filter { item in
+            item.destination == folder && item.pending
+                && (requested == nil || (item.id == requested && item.kind == .manual))
+        }
+        guard !candidates.isEmpty else { return }
         guard destinations.insert(folder).inserted else { throw BackupArchiveError.storage }
-        let ids = Set(pending.map(\.id))
+        let ids = Set(candidates.map(\.id))
         inFlight.formUnion(ids)
         defer {
             inFlight.subtract(ids)
             destinations.remove(folder)
         }
         let device = snapshot.device
+        let index = try prepareCloud(snapshot, pending: candidates)
+        // Catalog compaction can move icon positions. Resolve records against this same index.
+        let pending = index.records.filter { ids.contains($0.id) && $0.pending && $0.destination == folder }
+        guard pending.count == ids.count else { throw BackupArchiveError.storage }
         let batch = try await Self.providerIO { [root, grid, beforeExport] in
             let local = try BackupDirectory(root)
             let parent = try BackupDirectory(url)
             var batch = Batch()
+            var folders = index.cloud ?? [:]
+            var stored = folders.values.reduce(0) { $0 + $1.icons.count }
+            var references = index.records.reduce(0) { $0 + ($1.cloud?.count ?? 0) }
             for item in pending {
                 do {
                     beforeExport()
                     let name = try BackupOrigin.folder(computer: item.computer, grid: grid, device: device)
                     let target = try parent.child(name, create: true)
-                    batch.completed[item.id] = try Self.export(item, icons: snapshot.receipts(of: item),
-                        local: local, target: target,
-                        encrypted: policy.encrypted || item.encrypted, password: password)
+                    let key = item.kind == .automatic ? index.cloudPlace(of: item, grid: grid)?.key : nil
+                    let lock = try key.map { try Self.exportLock($0, in: local) }
+                    let result = try withExtendedLifetime(lock) {
+                        try Self.export(item, icons: index.receipts(of: item), local: local, target: target,
+                                        encrypted: policy.encrypted || item.encrypted, password: password,
+                                        cloud: key.flatMap { folders[$0] },
+                                        fits: { stored + $0 <= Catalog.maxCloudIcons
+                                            && references + $0 <= Catalog.maxCloudReferences })
+                    }
+                    if let key, let icons = result.icons {
+                        _ = folders[key]?.adopt(icons)
+                        stored = folders.values.reduce(0) { $0 + $1.icons.count }
+                        references += icons.count
+                    }
+                    batch.completed[item.id] = result
                 } catch {
                     batch.failure = error
                 }
@@ -436,27 +623,99 @@ actor BackupArchive {
             return batch
         }
         if !batch.completed.isEmpty {
-            let expired = try merge(batch, device: device, folder: folder, policy: policy,
-                                    revision: revision, newest: snapshot.records.first?.id)
-            if !expired.isEmpty {
+            let cleanup = try merge(batch, device: device, folder: folder, policy: policy,
+                                    revision: requested == nil ? revision : nil, newest: snapshot.records.first?.id)
+            if !cleanup.expired.isEmpty {
                 // Cleanup is best effort. Delivery was already verified and committed.
                 try? await Self.providerIO { [grid] in
                     let parent = try BackupDirectory(url)
-                    for item in expired {
+                    for item in cleanup.expired {
                         guard let name = try? BackupOrigin.folder(computer: item.computer, grid: grid, device: device),
                               let target = try? parent.child(name, create: false) else { continue }
                         Self.prune([(item.name, item.receipt)], in: target)
                     }
                 }
             }
+            if batch.failure == nil, !cleanup.places.isEmpty {
+                // `destinations` still keeps other exports of this archive out of the folder.
+                let swept = try? await Self.providerIO { [root, grid] in
+                    var result: [String: Swept] = [:]
+                    for place in cleanup.places {
+                        result[place.key] = try? Self.sweep(place, at: url, root: root, grid: grid)
+                    }
+                    return result
+                }
+                if let swept { try? settle(swept) }
+            }
         }
         if let failure = batch.failure { throw failure }
+    }
+
+    /// Deletes icons that no export needs anymore. It gives up unless every entry of the device
+    /// folder is understood: a manifest missing from the catalog, for example from an interrupted
+    /// export or a copy made by the user, may need any of the icons.
+    private static func sweep(_ place: CloudPlace, at url: URL, root: URL, grid: DeckGrid) throws -> Swept {
+        let local = try BackupDirectory(root)
+        let lock = try exportLock(place.key, in: local)
+        return try withExtendedLifetime(lock) {
+            var result = Swept()
+            // Read under the lock, so it covers every finished export of this archive.
+            let index = try catalog(local, grid: grid)
+            guard let folder = index.cloud?[place.key] else { return result }
+            let target = try BackupDirectory(url).child(place.name, create: false)
+            for (name, digest) in folder.retired where (try? target.prune(name, digest: digest)) != nil {
+                result.retired.insert(name)
+            }
+
+            let owned = index.records.filter { index.cloudPlace(of: $0, grid: grid)?.key == place.key }
+            var used = Set<Int>()
+            var manifests: [String: Data] = [:]
+            for record in owned {
+                if let exported = record.exported {
+                    guard let icons = record.cloud else { continue }
+                    used.formUnion(icons)
+                    manifests[record.exportName] = exported.digest
+                } else if record.kind == .automatic {
+                    // A pending publication can use any password generation. Keep the whole
+                    // pool until all automatic snapshots have delivery receipts.
+                    return result
+                }
+            }
+            let unused = folder.icons.filter { !used.contains($0.id) }
+            guard !unused.isEmpty, let entries = try? target.names() else { return result }
+            for name in entries where name != BackupCloudStore.folder && name != ".DS_Store" {
+                guard name.hasSuffix(".coladeckbackup"), let head = try? target.head(name, count: 10) else { return result }
+                if BackupDocument.isStandalone(head) { continue }
+                guard BackupCloudFormat.isManifest(head), let digest = manifests[name],
+                      let data = try? target.bytes(name), Receipt(data).digest == digest else { return result }
+            }
+            guard let icons = try? target.child(BackupCloudStore.folder, create: false) else { return result }
+            for icon in unused {
+                // Files that changed, or that we did not write, stay. We only stop tracking them.
+                if let digest = icon.digest, (try? icons.prune(icon.name, digest: digest)) == nil { continue }
+                result.icons.insert(icon.id)
+            }
+            return result
+        }
+    }
+
+    private func settle(_ swept: [String: Swept]) throws {
+        guard swept.values.contains(where: { !$0.retired.isEmpty || !$0.icons.isEmpty }) else { return }
+        let local = try BackupDirectory(root)
+        try local.lock()
+        var index = try catalog(local)
+        let used = index.usedCloudIcons(grid: grid)
+        for (key, result) in swept {
+            for name in result.retired { index.cloud?[key]?.retired[name] = nil }
+            index.cloud?[key]?.forget(result.icons.subtracting(used[key] ?? []))
+        }
+        try Self.commit(&index, in: local)
     }
 
     /// Rebase the delivery receipts onto the latest local catalog under a short lock.
     /// Never carry that lock (or a mutable catalog) across a suspension.
     private func merge(_ batch: Batch, device: UUID, folder: String, policy: BackupPolicy,
-                       revision: UUID, newest: UUID?) throws -> [ExpiredExport] {
+                       revision: UUID?, newest: UUID?) throws -> Cleanup {
         let local = try BackupDirectory(root)
         try local.lock()
         var index = try catalog(local)
@@ -467,6 +726,9 @@ actor BackupArchive {
             guard item.destination == folder, item.pending, let result = batch.completed[item.id] else { continue }
             index.records[i].exported = result.receipt
             index.records[i].alternateID = result.alternate
+            if let icons = result.icons, let place = index.cloudPlace(of: item, grid: grid) {
+                index.records[i].cloud = index.cloud?[place.key]?.adopt(icons)
+            }
             if verified == nil { verified = item.id }
         }
         guard let verified else { throw BackupArchiveError.storage }
@@ -481,7 +743,7 @@ actor BackupArchive {
         // under superseded settings or across a concurrent save or restore.
         guard retentionRevision == revision, index.records.first?.id == newest else {
             try Self.commit(&index, in: local)
-            return []
+            return Cleanup()
         }
         var keep = retained(copies.filter { $0.exported != nil },
                             count: policy.folderCount, days: policy.folderDays, today: date)
@@ -491,36 +753,61 @@ actor BackupArchive {
             let item = index.records[i]
             guard item.destination == folder, let receipt = item.exported, !keep.contains(item.id) else { continue }
             expired.append(ExpiredExport(computer: item.computer, name: item.exportName, receipt: receipt))
+            if item.cloud != nil, let place = index.cloudPlace(of: item, grid: grid) {
+                index.cloud?[place.key]?.retired[item.exportName] = receipt.digest
+            }
             index.records[i].destination = nil
             index.records[i].exported = nil
+            index.records[i].cloud = nil
         }
         let released = rotateLocal(&index, policy: policy, today: date, protecting: verified, keepProtections: true)
         try Self.commit(&index, expired: released, in: local)
-        return expired
+        return Cleanup(expired: expired, places: index.cloudCleanup(at: folder, grid: grid))
     }
 
+    /// With `cloud`, an automatic snapshot with icons becomes a manifest that shares them. If they
+    /// cannot be shared, and for everything else, the copy is standalone.
     private static func export(_ item: Record, icons: [BackupIconReceipt], local: BackupDirectory, target: BackupDirectory,
-                               encrypted: Bool, password: String?) throws -> (Receipt, UUID?) {
+                               encrypted: Bool, password: String?, cloud: BackupCloudFolder?,
+                               fits: (Int) -> Bool) throws -> Export {
         guard let stored = try local.bytes(item.name), Receipt(stored).digest == item.local?.digest else {
             throw BackupArchiveError.invalid
         }
-        // Shared icons never leave this Mac as references. The copy gets its own.
-        let bytes = stored.starts(with: BackupIconFormat.local)
-            ? try BackupIconStore.open(stored, icons: icons, in: local).encode() : stored
-        guard try BackupDocument.decode(bytes).id == item.id else { throw BackupArchiveError.invalid }
+        // References to the icons of this archive never leave the Mac.
+        let isShared = stored.starts(with: BackupIconFormat.local)
+        let document = isShared ? try BackupIconStore.open(stored, icons: icons, in: local) : try BackupDocument.decode(stored)
+        guard document.id == item.id, document.kind == item.kind else { throw BackupArchiveError.invalid }
+        func standalone() throws -> Data { isShared ? try document.encode() : stored }
+
         var alternate: UUID?
         if let existing = try target.bytes(item.name) {
             // An interruption may have left a complete copy with a previous password.
             // Only adopt an exact match. Otherwise leave it untouched and publish under a fresh name.
-            if (existing != bytes) == encrypted,
-               (try? BackupDocument.open(existing, password: password)) == bytes {
-                return (Receipt(existing), nil)
+            if BackupCloudFormat.isManifest(existing) {
+                if let cloud, let files = try? BackupCloudStore.adopt(existing, as: document, folder: cloud,
+                                                                      encrypted: encrypted, password: password, in: target) {
+                    return Export(receipt: Receipt(existing), icons: files)
+                }
+            } else {
+                let bytes = try standalone()
+                if (existing != bytes) == encrypted,
+                   (try? BackupDocument.open(existing, password: password)) == bytes {
+                    return Export(receipt: Receipt(existing))
+                }
             }
             alternate = UUID()
         }
+        let name = (alternate ?? item.id).uuidString + ".coladeckbackup"
+        if let cloud, let shared = try BackupCloudStore.save(document, folder: cloud, encrypted: encrypted,
+                                                             password: password, in: target, fits: fits) {
+            // Every icon was read back. Only now does the manifest appear.
+            try target.write(shared.data, name: name)
+            return Export(receipt: Receipt(shared.data), alternate: alternate, icons: shared.files)
+        }
+        let bytes = try standalone()
         let data = encrypted ? try BackupDocument.seal(bytes, password: password) : bytes
-        try target.write(data, name: (alternate ?? item.id).uuidString + ".coladeckbackup")
-        return (Receipt(data), alternate)
+        try target.write(data, name: name)
+        return Export(receipt: Receipt(data), alternate: alternate)
     }
 
     private func rotateLocal(_ index: inout Catalog, policy: BackupPolicy, today: Date,
