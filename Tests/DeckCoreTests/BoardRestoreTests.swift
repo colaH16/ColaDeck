@@ -78,6 +78,26 @@ final class BoardRestoreTests: XCTestCase {
         XCTAssertEqual(all.board.multis.first?.destination, all.board.pages[1])
     }
 
+    func testFanRestoreKeepsArtworkButOnlyTrustedBackupsRestoreLiveBindings() throws {
+        var backup = Board(first: [])
+        let page = backup.normalStart, server = UUID()
+        var fan = key(.ha(HABinding(serverID: server, entityID: "fan.desk")),
+                      hold: .ha(HABinding(serverID: server, entityID: "switch.socket")))
+        fan.tile = Tile(title: "Fan", symbol: "fan.fill", colorIndex: 0)
+        fan.display = KeyDisplay(kind: .sensor, serverID: server, entityID: "sensor.speed")
+        try backup.set(fan, at: 0, on: page)
+        for trusted in [true, false] {
+            let plan = try BoardRestore.plan(current: Board(first: []), backup: backup, pages: nil, trusted: trusted)
+            let restored = try XCTUnwrap(plan.board.slots(page)[0])
+            XCTAssertEqual(restored.tile, fan.tile)
+            XCTAssertEqual(restored.action, trusted ? fan.action : nil)
+            XCTAssertEqual(restored.longAction, trusted ? fan.longAction : nil)
+            XCTAssertEqual(restored.display, trusted ? fan.display : nil)
+            XCTAssertEqual(restored.importIssue, trusted ? nil : .unapproved)
+            XCTAssertEqual(backup.slots(page)[0], fan)
+        }
+    }
+
     func testForeignBackupCannotGrantOrRunExternalActions() throws {
         var backup = Board(first: [])
         let page = backup.normalStart
