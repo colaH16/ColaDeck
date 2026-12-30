@@ -484,7 +484,10 @@ struct MultiProgress {
 @MainActor
 final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     let d200Controller = D200Controller()
-    private let d200PermissionNotice = D200PermissionNotice()
+    private let restart = AppRestart(effects: .live())
+    private lazy var d200PermissionNotice = D200PermissionNotice(effects: .live(restart: { [restart] in
+        restart.request()
+    }))
     private var d200Screen = DeviceScreen()
     @Published private var line = StatusLine("USB 연결 안 됨")
     private(set) var status: String {
@@ -903,6 +906,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard isTerminating || mayQuit() else { return .terminateCancel }
         // Every path below ends the app, and shutting Discord down can take a while.
         isTerminating = true
+        restart.quitApproved()
         handoffTask?.cancel()
         appChanges = nil
         batteryChanges = nil
@@ -953,6 +957,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         home.disconnect()
         worker?.shutdown()
         finish()
+        // Last, because a failure shows an alert.
+        restart.appWillTerminate()
     }
 
     /// Releases active holds and returns USB. A reload never reconnects by itself,

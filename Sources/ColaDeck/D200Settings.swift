@@ -49,22 +49,23 @@ extension D200Link {
 enum D200Notice {
     static let connectTitle = "D200을 진단용으로 연결할까요?"
     static let connectMessage = """
-        D200에 내장된 기본 키보드 매크로가 보호를 시작하기 전이나 끝난 뒤, 또는 보호에 실패했을 때 \
-        실행 중인 다른 앱에 입력될 수 있습니다. 중요한 작업을 저장하고 다른 앱의 입력란을 닫은 뒤 연결하세요. \
-        연결 중에는 D200의 키를 누르지 마세요.
+        보호를 시작하기 전이나 끝난 뒤, 보호에 실패했을 때 D200의 기본 키보드 매크로가 \
+        다른 앱에 입력될 수 있습니다. 완전한 격리는 보장할 수 없습니다.
 
-        키 입력이 다른 앱과 완전히 격리된다고 보장할 수 없습니다. 지금은 진단만 하며, \
-        배치에 저장한 동작은 실행하지 않습니다. Mac을 잠가도 D200 화면이 가려지지 않을 수 있습니다.
+        • 작업을 저장하고 다른 앱의 입력란을 닫으세요.
+        • 연결 중에는 D200의 키를 누르지 마세요.
+        • 지금은 진단만 하며 저장한 동작은 실행하지 않습니다.
+        • Mac을 잠가도 D200 화면이 가려지지 않을 수 있습니다.
         """
 
-    static let registerTitle = "D200 도우미를 등록할까요?"
+    static let registerTitle = "D200 헬퍼를 등록할까요?"
     static let registerMessage = """
         D200 연결에 필요한 백그라운드 항목을 macOS에 등록합니다. \
         등록한 뒤 시스템 설정의 로그인 항목에서 ColaDeck을 직접 허용해야 할 수 있습니다. \
         등록만으로는 D200에 연결하지 않습니다.
         """
 
-    static let removeTitle = "D200 도우미 등록을 해제할까요?"
+    static let removeTitle = "D200 헬퍼 등록을 해제할까요?"
     static let removeMessage = "다시 등록할 때까지 D200에 연결할 수 없습니다. D200 배치와 MK.2 연결은 그대로입니다."
 
     /// For the menu bar, which has no window to attach a sheet to.
@@ -100,8 +101,8 @@ enum D200Helper {
         switch status {
         case .enabled: "등록하고 승인했습니다. D200은 ‘D200 연결’을 누를 때만 연결합니다."
         case .requiresApproval: "시스템 설정의 로그인 항목에서 ColaDeck을 허용한 뒤 돌아오면 상태를 다시 확인합니다."
-        case .notRegistered: "D200에 연결하려면 먼저 도우미를 등록하세요. 자동으로 등록하지 않습니다."
-        case .notFound: "아직 등록하지 않았거나 앱에서 도우미를 찾지 못했습니다. 등록되지 않으면 ColaDeck을 응용 프로그램 폴더로 옮긴 뒤 다시 시도하세요."
+        case .notRegistered: "D200에 연결하려면 먼저 헬퍼를 등록하세요. 자동으로 등록하지 않습니다."
+        case .notFound: "아직 등록하지 않았거나 앱에서 헬퍼를 찾지 못했습니다. 등록되지 않으면 ColaDeck을 응용 프로그램 폴더로 옮긴 뒤 다시 시도하세요."
         @unknown default: "시스템 설정의 로그인 항목에서 상태를 확인하세요."
         }
     }
@@ -126,7 +127,7 @@ struct D200HeaderStatus: View {
             .accessibilityIdentifier("d200.status")
         Button("D200 설정…", action: onOpenSettings)
             .fixedSize()
-            .help("D200 도우미, 연결과 진단을 엽니다. 창을 열어도 연결하지 않습니다.")
+            .help("D200 헬퍼, 연결과 진단을 엽니다. 창을 열어도 연결하지 않습니다.")
             .accessibilityIdentifier("d200.settings")
     }
 }
@@ -185,7 +186,7 @@ struct D200Settings<Facts: View>: View {
                 }
             }
             .disabled(!link.canPerform)
-            .accessibilityHint(link.isConnected || link.isHelperReady ? "" : "먼저 도우미를 등록하고 승인하세요.")
+            .accessibilityHint(link.isConnected || link.isHelperReady ? "" : "먼저 헬퍼를 등록하고 승인하세요.")
             .accessibilityIdentifier("d200.command")
             .alert(D200Notice.connectTitle, isPresented: $confirmsConnection) {
                 Button("연결") {
@@ -208,23 +209,23 @@ struct D200Settings<Facts: View>: View {
     private var helper: some View {
         let status = controller.serviceStatus
         let isRegistered = D200Helper.isRegistered(status)
-        return Section("D200 도우미") {
+        return Section("D200 헬퍼") {
             LabeledContent("상태", value: D200Helper.title(status))
             SettingsNote(D200Helper.note(status))
             HStack(spacing: 10) {
                 if isRegistered {
                     Button("등록 해제…", role: .destructive) { confirmsRemoval = true }
                         .disabled(controller.busy || controller.connected)
-                        .accessibilityLabel("D200 도우미 등록 해제")
+                        .accessibilityLabel("D200 헬퍼 등록 해제")
                         .accessibilityHint(controller.connected ? "먼저 D200 연결을 해제하세요." : "")
                         .accessibilityIdentifier("d200.helper.remove")
                 } else {
-                    Button("도우미 등록…") { confirmsRegistration = true }
+                    Button("헬퍼 등록…") { confirmsRegistration = true }
                         .disabled(controller.busy)
                         .accessibilityIdentifier("d200.helper.register")
                 }
                 Button("로그인 항목 열기") { SMAppService.openSystemSettingsLoginItems() }
-                    .help("시스템 설정에서 도우미를 허용하거나 끕니다.")
+                    .help("시스템 설정에서 헬퍼를 허용하거나 끕니다.")
                     .accessibilityIdentifier("d200.helper.loginItems")
             }
             // On the row, which stays while the buttons in it change with the status.
@@ -248,7 +249,7 @@ struct D200Settings<Facts: View>: View {
                     Text(D200Notice.removeMessage)
                 }
             }
-            SettingsNote("ColaDeck을 업데이트한 뒤 도우미가 맞지 않으면 D200 연결 해제 → 등록 해제 → 다시 등록 순서로 갱신하세요.")
+            SettingsNote("ColaDeck을 업데이트한 뒤 헬퍼가 맞지 않으면 D200 연결 해제 → 등록 해제 → 다시 등록 순서로 갱신하세요.")
         }
     }
 

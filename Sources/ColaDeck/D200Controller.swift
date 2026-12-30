@@ -94,10 +94,10 @@ final class D200Controller: ObservableObject {
             case .session: "Mac 세션을 확인할 수 없어 D200 연결을 종료했습니다."
             case .sleep: "Mac 잠자기로 D200 연결을 종료했습니다."
             case .officialApp: "Ulanzi Studio를 종료한 뒤 다시 연결하세요."
-            case .serviceMissing: "D200 도우미를 먼저 등록하세요."
-            case .serviceApproval: "시스템 설정 > 일반 > 로그인 항목에서 D200 도우미를 허용하세요."
-            case .helperRefused: "D200 도우미가 기기를 보호하지 못했습니다. 다시 시도하세요."
-            case .helperLost: "D200 도우미 연결이 끊겼습니다. 기본 매크로가 동작할 수 있습니다."
+            case .serviceMissing: "D200 헬퍼를 먼저 등록하세요."
+            case .serviceApproval: "시스템 설정 > 일반 > 로그인 항목에서 D200 헬퍼를 허용하세요."
+            case .helperRefused: "D200 헬퍼가 기기를 보호하지 못했습니다. 다시 시도하세요."
+            case .helperLost: "D200 헬퍼 연결이 끊겼습니다. 기본 매크로가 동작할 수 있습니다."
             case .notFound: "D200을 찾을 수 없습니다. 한 대만 연결했는지 확인하세요."
             case .replaced: "연결 중 기기가 바뀌었습니다. 직접 다시 연결하세요."
             case .unplugged: "D200 USB 연결이 분리되었습니다."
@@ -105,8 +105,8 @@ final class D200Controller: ObservableObject {
             case .timeout: "D200이 제한 시간 안에 응답하지 않았습니다."
             case .screen: "D200 화면을 만들지 못했습니다."
             case .unclosed: "USB 반납을 확인하지 못했습니다. 기기를 분리하고 ColaDeck을 다시 실행하세요."
-            case .monitoringRequired: "Guard의 입력 모니터링 허용을 확인하지 못했습니다."
-            case .monitoringUnavailable: "Guard의 입력 모니터링 상태를 조회할 수 없습니다. 도우미 등록과 버전을 확인하세요."
+            case .monitoringRequired: "헬퍼의 입력 모니터링 허용을 확인하지 못했습니다."
+            case .monitoringUnavailable: "헬퍼의 입력 모니터링 상태를 조회할 수 없습니다. 헬퍼 등록과 버전을 확인하세요."
             case .keyboardBusy: "다른 프로그램이 D200 키보드를 사용하고 있습니다."
             case .helperDenied: "macOS가 D200 키보드 열기를 거부했습니다. 입력 모니터링 설정을 확인하세요."
             }
@@ -295,14 +295,14 @@ final class D200Controller: ObservableObject {
     func registerHelper() {
         guard !changingService, !quitting, connection == nil else { return }
         cancelRecovery()
-        changeService("D200 도우미 등록 중…") { [environment] in
+        changeService("D200 헬퍼 등록 중…") { [environment] in
             var failed = false
             do { try await environment.register() } catch { failed = true }
             // macOS can report an error although only the approval is missing.
             switch environment.serviceStatus() {
-            case .enabled: return "D200 도우미를 사용할 수 있습니다."
+            case .enabled: return "D200 헬퍼를 사용할 수 있습니다."
             case .requiresApproval: return End.serviceApproval.text
-            default: return failed ? "D200 도우미를 등록하지 못했습니다." : End.serviceMissing.text
+            default: return failed ? "D200 헬퍼를 등록하지 못했습니다." : End.serviceMissing.text
             }
         }
     }
@@ -311,13 +311,13 @@ final class D200Controller: ObservableObject {
     func removeHelper() {
         guard !changingService, !quitting else { return }
         cancelRecovery()
-        changeService("D200 도우미 제거 중…") { [weak self, environment] in
+        changeService("D200 헬퍼 제거 중…") { [weak self, environment] in
             guard let self else { return "" }
             if let connection { stop(connection, .user) }
             await idle()
             guard unclosed == nil else { return End.unclosed.text }
-            do { try await environment.unregister() } catch { return "D200 도우미를 제거하지 못했습니다." }
-            return "D200 도우미를 제거했습니다."
+            do { try await environment.unregister() } catch { return "D200 헬퍼를 제거하지 못했습니다." }
+            return "D200 헬퍼를 제거했습니다."
         }
     }
 
@@ -955,7 +955,7 @@ final class D200Controller: ObservableObject {
             status = target.isClean ? target.end.text : "\(target.end.text) USB 닫기 중 오류가 있었습니다."
             if target.locked, target.shown != .black { status += " 이전 화면이 남아 있을 수 있습니다." }
             if target.guardUnconfirmed {
-                status += " 도우미 해제 미확인 · 기본 매크로에 주의하세요."
+                status += " 헬퍼 해제 미확인 · 기본 매크로에 주의하세요."
             } else {
                 recover(after: target)
             }

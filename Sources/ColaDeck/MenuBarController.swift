@@ -241,7 +241,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         d200ToggleLine.title = link.command.title
         d200ToggleLine.isEnabled = link.canPerform
         d200ToggleLine.toolTip = link.isConnected || link.isHelperReady
-            ? nil : "편집 화면의 ‘D200 설정’에서 도우미를 먼저 등록하고 승인하세요."
+            ? nil : "편집 화면의 ‘D200 설정’에서 헬퍼를 먼저 등록하고 승인하세요."
     }
 
     private static func activateApp() -> Bool {

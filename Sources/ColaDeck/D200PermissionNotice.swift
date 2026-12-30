@@ -123,25 +123,22 @@ final class D200PermissionNotice: NSObject {
     static let link = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
     static let windowTitle = "D200 키보드 접근 안내"
     static let heading = "D200 키보드 접근 권한을 확인하세요"
-    static let message = """
-        현재 상태만으로는 실제 키보드 독점 성공 여부를 확인할 수 없습니다. \
-        시스템 설정 > 개인정보 보호 및 보안 > 입력 모니터링에서 직접 확인하세요.
-
-        권한을 바꿔도 자동으로 연결하지 않습니다. 확인한 뒤 D200을 직접 다시 연결하세요.
+    static let steps = [
+        "1. 설정 열기 (입력 모니터링)",
+        "2. ColaDeck과 헬퍼(ColaDeck Guard) 추가·허용",
+        "3. 권한을 바꿨다면 ColaDeck 재시작"
+    ]
+    static let restartNote = """
+        정상 종료 후 약 20초 뒤 다시 열립니다. 열리지 않으면 직접 실행하세요. D200을 직접 연결하세요.
         """
     static let requestScope = """
-        D200은 키보드로도 인식되므로, macOS가 장치를 열 때 입력 모니터링 권한을 요구할 수 있습니다. \
-        이 권한은 D200에만 한정되지 않습니다. 허용된 앱은 다른 앱을 사용하는 동안을 포함해 \
-        이 Mac의 모든 키보드 입력을 받을 수 있습니다.
-
-        ColaDeck을 허용해도 Guard 권한은 별도로 확인해야 합니다. Guard 상태는 Guard가 직접 조회한 값입니다. \
-        ‘허용됨’이어도 실제 키보드 독점은 연결할 때 실패할 수 있습니다.
-
-        ‘Guard 위치 보기’는 Finder에서 ColaDeck Guard.app을 선택만 하고 실행하지 않습니다. \
-        이 앱을 설정에 추가할 수 있는지, 추가하면 권한이 적용되는지는 아직 검증 중입니다.
+        허용하면 다른 앱을 쓸 때도 이 Mac의 모든 키보드 입력을 받을 수 있습니다.
+        본체와 헬퍼의 상태를 각각 확인합니다. 둘 다 허용해도 키보드 독점은 실패할 수 있습니다.
         """
-    static let requestUnavailable = """
-        지금은 권한을 요청할 수 없습니다. 바꾸려면 ‘설정 열기’를 눌러 직접 확인하세요.
+    static let requestUnavailable = "지금은 요청할 수 없습니다. ‘설정 열기’에서 직접 확인하세요."
+    static let restartFailure = """
+        실행한 뒤 ColaDeck이 옮겨지거나 바뀌었거나 개발용 빌드여서 자동으로 다시 열 수 없습니다. \
+        ColaDeck을 직접 종료한 뒤 다시 여세요.
         """
     static let checking = "확인 중…"
     static let settingsFailure = """
@@ -149,11 +146,11 @@ final class D200PermissionNotice: NSObject {
         개인정보 보호 및 보안 > 입력 모니터링으로 이동하세요.
         """
     static let guardUnverified = """
-        현재 실행 중인 ColaDeck에 포함된 Guard의 위치와 서명을 확인하지 못해 Finder를 열지 않았습니다. \
+        현재 실행 중인 ColaDeck에 포함된 헬퍼의 위치와 서명을 확인하지 못해 Finder를 열지 않았습니다. \
         개발용 빌드이거나 실행한 뒤 앱이 옮겨지거나 바뀌었을 수 있습니다.
         """
     static let finderFailure = """
-        Guard는 확인했지만 Finder에 표시하지 못했습니다. Finder에서 ColaDeck을 Control-클릭해 \
+        헬퍼는 확인했지만 Finder에 표시하지 못했습니다. Finder에서 ColaDeck을 Control-클릭해 \
         ‘패키지 내용 보기’를 고른 뒤 Contents > Library > LaunchServices에서 ColaDeck Guard를 찾으세요.
         """
 
@@ -166,16 +163,19 @@ final class D200PermissionNotice: NSObject {
         var close: @MainActor () -> Void
         var announce: @MainActor (String) -> Void
         var monitoring: D200Monitoring
+        /// False if ColaDeck could not be reopened, so it did not quit either.
+        var restart: @MainActor () -> Bool
 
         @MainActor
-        static func live() -> Self {
+        static func live(restart: @escaping @MainActor () -> Bool) -> Self {
             let window = D200PermissionWindow()
             return Self(open: { NSWorkspace.shared.open($0) },
                         reveal: { D200GuardFile.live().reveal() },
                         show: { window.show($0) },
                         close: { window.close() },
                         announce: { AccessibilityNotification.Announcement($0).post() },
-                        monitoring: .live())
+                        monitoring: .live(),
+                        restart: restart)
         }
     }
 
@@ -184,14 +184,13 @@ final class D200PermissionNotice: NSObject {
     /// Kept apart, so using one button does not remove what the other one explained.
     private var settingsProblem: String?
     private var guardProblem: String?
+    private var restartProblem: String?
     private var isVisible = false
     /// macOS is asked at most once per run, even if the status stays unknown.
     private var requested = false
     /// Identifies the latest check, so that late answers of an earlier one are ignored.
     private var check: UInt64 = 0
     private(set) var guardCheck: Task<Void, Never>?
-
-    convenience override init() { self.init(effects: .live()) }
 
     init(effects: Effects) {
         self.effects = effects
@@ -202,6 +201,7 @@ final class D200PermissionNotice: NSObject {
     func present() {
         settingsProblem = nil
         guardProblem = nil
+        restartProblem = nil
         refresh()
         isVisible = true
         checkAccess()
@@ -270,13 +270,21 @@ final class D200PermissionNotice: NSObject {
         if let guardProblem { effects.announce(guardProblem) }
     }
 
+    /// Stays open, because the user can still cancel the quit.
+    @objc func restart() {
+        guard isVisible else { return }
+        restartProblem = effects.restart() ? nil : Self.restartFailure
+        refresh()
+        if let restartProblem { effects.announce(restartProblem) }
+    }
+
     @objc func close() {
         windowClosed()
         effects.close()
     }
 
     private func refresh() {
-        view.problem = [settingsProblem, guardProblem].compactMap { $0 }.joined(separator: "\n\n")
+        view.problem = [settingsProblem, guardProblem, restartProblem].compactMap { $0 }.joined(separator: "\n\n")
     }
 }
 
@@ -288,17 +296,19 @@ final class D200PermissionView: NSView {
     let guardButton: NSButton
     let closeButton: NSButton
     let requestButton: NSButton
+    let restartButton: NSButton
+    private static let width: CGFloat = 400
     private let appLabel = NSTextField(wrappingLabelWithString: "")
     private let guardLabel = NSTextField(wrappingLabelWithString: "")
     private let hintLabel = NSTextField(wrappingLabelWithString: "")
     private let problemLabel = NSTextField(wrappingLabelWithString: "")
 
     var appStatus = "" {
-        didSet { update(appLabel, to: "ColaDeck 입력 모니터링: \(appStatus)") }
+        didSet { update(appLabel, to: "ColaDeck 권한: \(appStatus)") }
     }
 
     var guardStatus = "" {
-        didSet { update(guardLabel, to: "Guard 입력 모니터링(자체 조회): \(guardStatus)") }
+        didSet { update(guardLabel, to: "헬퍼 권한: \(guardStatus)") }
     }
 
     var requestHint: String {
@@ -324,54 +334,77 @@ final class D200PermissionView: NSView {
         // None has a key equivalent: Return could come from a macro of the D200 itself.
         settingsButton = NSButton(title: "설정 열기", target: notice,
                                   action: #selector(D200PermissionNotice.openSettings))
-        guardButton = NSButton(title: "Guard 위치 보기", target: notice,
+        guardButton = NSButton(title: "헬퍼 위치 보기", target: notice,
                                action: #selector(D200PermissionNotice.revealGuard))
         closeButton = NSButton(title: "닫기", target: notice, action: #selector(D200PermissionNotice.close))
         requestButton = NSButton(title: "ColaDeck 권한 요청…", target: notice,
                                  action: #selector(D200PermissionNotice.requestAccess))
+        restartButton = NSButton(title: "ColaDeck 재시작", target: notice,
+                                 action: #selector(D200PermissionNotice.restart))
         super.init(frame: .zero)
 
+        // Blue by color only. A default button would also answer to Return.
+        restartButton.bezelColor = .systemBlue
+        restartButton.controlSize = .large
+        restartButton.setAccessibilityHelp(D200PermissionNotice.restartNote)
+        restartButton.setAccessibilityIdentifier("d200.permission.restart")
+
         requestButton.isEnabled = false
-        requestButton.setAccessibilityHelp("macOS에 ColaDeck의 입력 모니터링 권한을 요청합니다. Guard에는 요청하지 않습니다.")
+        requestButton.setAccessibilityHelp("macOS에 ColaDeck의 입력 모니터링 권한을 요청합니다. 헬퍼에는 요청하지 않습니다.")
         requestButton.setAccessibilityIdentifier("d200.permission.request")
         appLabel.setAccessibilityIdentifier("d200.permission.status.app")
         guardLabel.setAccessibilityIdentifier("d200.permission.status.guard")
 
         settingsButton.setAccessibilityHelp("시스템 설정의 입력 모니터링 화면을 엽니다.")
-        guardButton.setAccessibilityHelp("실행 중인 ColaDeck에 포함된 ColaDeck Guard 앱을 Finder에서 선택합니다. 실행하지 않습니다.")
+        guardButton.setAccessibilityHelp("실행 중인 ColaDeck에 포함된 헬퍼(ColaDeck Guard)를 Finder에서 선택합니다. 실행하지 않습니다.")
         settingsButton.setAccessibilityIdentifier("d200.permission.settings")
         guardButton.setAccessibilityIdentifier("d200.permission.guard")
         closeButton.setAccessibilityIdentifier("d200.permission.close")
 
         let heading = NSTextField(wrappingLabelWithString: D200PermissionNotice.heading)
         heading.font = .boldSystemFont(ofSize: 15)
-        let message = NSTextField(wrappingLabelWithString: D200PermissionNotice.message)
+        let steps = D200PermissionNotice.steps.map { NSTextField(wrappingLabelWithString: $0) }
+        steps.forEach { $0.font = .boldSystemFont(ofSize: 13) }
+        let restartNote = NSTextField(wrappingLabelWithString: D200PermissionNotice.restartNote)
         let scope = NSTextField(wrappingLabelWithString: D200PermissionNotice.requestScope)
         hintLabel.textColor = .secondaryLabelColor
         hintLabel.isHidden = true
         problemLabel.textColor = .systemRed
         problemLabel.isHidden = true
-        for label in [heading, message, appLabel, guardLabel, scope, hintLabel, problemLabel] {
+        for label in [heading, appLabel, guardLabel, restartNote, scope, hintLabel, problemLabel] + steps {
             label.isSelectable = false
-            label.preferredMaxLayoutWidth = 440
+            label.preferredMaxLayoutWidth = Self.width
         }
 
-        let buttons = NSStackView(views: [settingsButton, guardButton, closeButton])
-        buttons.spacing = 10
-        let stack = NSStackView(views: [heading, message, appLabel, guardLabel, scope, requestButton,
-                                        hintLabel, problemLabel, buttons])
+        let accessButtons = NSStackView(views: [requestButton, guardButton])
+        accessButtons.spacing = 10
+        let stack = NSStackView(views: [
+            heading,
+            Self.column([steps[0], settingsButton]),
+            Self.column([steps[1], appLabel, guardLabel, accessButtons, hintLabel]),
+            Self.column([steps[2], restartButton, restartNote]),
+            scope, problemLabel, closeButton
+        ])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 14
+        stack.spacing = 16
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.widthAnchor.constraint(equalToConstant: 440),
+            stack.widthAnchor.constraint(equalToConstant: Self.width),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 20),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -20)
         ])
+    }
+
+    private static func column(_ views: [NSView]) -> NSStackView {
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        return stack
     }
 
     @available(*, unavailable)

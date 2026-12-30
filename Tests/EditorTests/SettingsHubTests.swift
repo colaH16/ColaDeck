@@ -147,10 +147,13 @@ struct SettingsHubTests {
     }
 
     @Test func d200WarningNamesEveryRisk() {
-        for risk in ["기본 키보드 매크로", "시작하기 전", "끝난 뒤", "실패", "다른 앱", "보장할 수 없습니다", "진단만", "실행하지 않습니다", "잠가도"] {
+        for risk in ["기본 키보드 매크로", "시작하기 전", "끝난 뒤", "실패", "다른 앱", "보장할 수 없습니다", "진단만", "실행하지 않습니다", "잠가도",
+                     "저장하고", "누르지 마세요"] {
             #expect(D200Notice.connectMessage.contains(risk), "\(risk)")
         }
         #expect(D200Notice.registerMessage.contains("연결하지 않습니다"))
+        #expect(D200Notice.registerTitle.contains("헬퍼") && D200Notice.removeTitle.contains("헬퍼"))
+        #expect(D200Controller.End.serviceMissing.text.contains("헬퍼"))
     }
 
     @Test func fiveStartupChoicesAreIndependent() {

@@ -19,6 +19,7 @@ private final class Desk {
     var waiting: [CheckedContinuation<D200Access, Never>] = []
     private(set) var guardChecks = 0
     private(set) var requests = 0
+    var restarts = true
 
     private func askGuard() async -> D200Access {
         guardChecks += 1
@@ -39,7 +40,8 @@ private final class Desk {
             announce: { self.announced.append($0) },
             monitoring: D200Monitoring(appStatus: { self.app },
                                        guardStatus: { await self.askGuard() },
-                                       request: { self.requests += 1 })))
+                                       request: { self.requests += 1 }),
+            restart: { self.log.append("restart"); return self.restarts }))
     }
 
     func click(_ button: NSButton) throws {
@@ -71,10 +73,35 @@ struct D200PermissionNoticeTests {
 
     @Test func noButtonAnswersToAKey() {
         let desk = Desk(), view = desk.notice().view
-        let buttons = [view.settingsButton, view.guardButton, view.closeButton, view.requestButton]
-        #expect(buttons.map(\.title) == ["설정 열기", "Guard 위치 보기", "닫기", "ColaDeck 권한 요청…"])
+        let buttons = [view.settingsButton, view.guardButton, view.closeButton, view.requestButton, view.restartButton]
+        #expect(buttons.map(\.title) == ["설정 열기", "헬퍼 위치 보기", "닫기", "ColaDeck 권한 요청…", "ColaDeck 재시작"])
         #expect(buttons.allSatisfy { $0.keyEquivalent.isEmpty })
+        #expect(view.restartButton.bezelColor == .systemBlue)
         #expect(view.acceptsFirstResponder)
+        #expect(view.fittingSize.width <= 440)
+    }
+
+    @Test func restartsOnlyAfterAClickAndExplainsAFailure() async throws {
+        let desk = Desk(), notice = desk.notice()
+        notice.restart()
+        notice.present()
+        desk.app = .granted
+        desk.guardAccess = .granted
+        notice.appBecameActive()
+        await notice.guardCheck?.value
+        #expect(desk.log == ["show"])
+
+        try desk.click(notice.view.restartButton)
+        #expect(desk.log == ["show", "restart"])
+        #expect(notice.view.problem.isEmpty)
+        desk.restarts = false
+        try desk.click(notice.view.restartButton)
+        #expect(notice.view.problem == D200PermissionNotice.restartFailure)
+        #expect(desk.announced.last == D200PermissionNotice.restartFailure)
+
+        notice.close()
+        try desk.click(notice.view.restartButton)
+        #expect(desk.log == ["show", "restart", "restart", "close"])
     }
 
     @Test func failuresAreExplainedTogetherAndClearedNextTime() throws {
@@ -98,14 +125,16 @@ struct D200PermissionNoticeTests {
         #expect(notice.view.problem.isEmpty)
     }
 
-    @Test func doesNotClaimToKnowWhoNeedsAccess() {
-        #expect(D200PermissionNotice.message.contains("확인할 수 없습니다"))
-        #expect(!D200PermissionNotice.message.contains("Guard"))
-        #expect(!D200PermissionNotice.message.contains("ColaDeck"))
-        #expect(D200PermissionNotice.message.contains("직접 다시 연결"))
-        #expect(D200PermissionNotice.requestScope.contains("모든 키보드 입력"))
-        #expect(D200PermissionNotice.requestScope.contains("실제 키보드 독점은 연결할 때 실패할 수 있습니다"))
-        #expect(D200PermissionNotice.requestScope.contains("아직 검증 중"))
+    @Test func namesTheStepsTheScopeAndTheLimits() {
+        #expect(D200PermissionNotice.steps == ["1. 설정 열기 (입력 모니터링)",
+                                               "2. ColaDeck과 헬퍼(ColaDeck Guard) 추가·허용",
+                                               "3. 권한을 바꿨다면 ColaDeck 재시작"])
+        for text in ["다른 앱", "이 Mac의 모든 키보드 입력", "각각 확인", "독점은 실패할 수 있습니다"] {
+            #expect(D200PermissionNotice.requestScope.contains(text), "\(text)")
+        }
+        for text in ["정상 종료", "약 20초", "D200을 직접 연결"] {
+            #expect(D200PermissionNotice.restartNote.contains(text), "\(text)")
+        }
     }
 
     @Test func showsBothStatusesApartWithoutRequesting() async {

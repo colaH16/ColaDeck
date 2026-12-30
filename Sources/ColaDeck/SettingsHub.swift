@@ -163,7 +163,7 @@ extension SettingsSection {
         guard self == .deck, grid == .d200 else { return facts }
         return [SettingsFact(title: "D200 연결과 해제", effect: .immediate, storage: .none,
                              note: "지금 연결만 바꿉니다. ColaDeck을 열 때 D200에 자동으로 연결하지 않습니다."),
-                SettingsFact(title: "D200 도우미 등록", effect: .onConfirm, storage: .system,
+                SettingsFact(title: "D200 헬퍼 등록", effect: .onConfirm, storage: .system,
                              note: "macOS의 로그인 항목입니다. 시스템 설정의 승인이 필요할 수 있습니다.")]
     }
 }
