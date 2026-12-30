@@ -548,6 +548,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     private func start(_ coordinator: BackupCoordinator, for model: EditorModel, session: EditorSession) {
+        coordinator.home = home
         coordinator.available = { [weak self, weak model] in
             guard let self, let model else { return false }
             return !isTerminating && !stopping && multiRunner.key == nil && pressed.isEmpty

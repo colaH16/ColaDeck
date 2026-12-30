@@ -396,3 +396,22 @@ extension HALiveTests {
         #expect(socket.calls.isEmpty)
     }
 }
+
+extension HALiveTests {
+    @Test func backupMappingRequiresReadyConnectionAndExpiresOnReconnect() throws {
+        let rig = try Rig()
+        let first = try rig.open()
+        #expect(rig.home.restoreDestination == nil)
+        rig.handshake(first, [entity("fan.desk", "off")])
+        let a = try #require(rig.home.restoreDestination)
+        #expect(a.address == "https://home.invalid")
+        #expect(a.id == rig.credentials.id)
+        rig.home.disconnect()
+        #expect(rig.home.restoreDestination == nil)
+        let second = try rig.open()
+        rig.handshake(second, [entity("fan.desk", "off")])
+        let b = try #require(rig.home.restoreDestination)
+        #expect(b.id == a.id && b.generation != a.generation)
+        #expect(first.calls.isEmpty && second.calls.isEmpty)
+    }
+}

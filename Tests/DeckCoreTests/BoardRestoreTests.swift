@@ -35,6 +35,8 @@ final class BoardRestoreTests: XCTestCase {
         var current = Board(first: [])
         try current.renamePage(current.normalStart, to: "DESK")
         let old = try current.createFolder(name: "Folder")
+        // AC-058 exercises a subset. AC-082 covers all-page imports, including unused definitions.
+        _ = try backup.addPage()
         current.timing.recognition = 42
         let preview = try BoardRestore.plan(current: current, backup: backup, pages: [second, first], trusted: true)
         let board = preview.board

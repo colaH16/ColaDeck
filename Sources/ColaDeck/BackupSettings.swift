@@ -165,6 +165,7 @@ struct BackupSettings<Facts: View>: View {
 
     private var folder: some View {
         Section("추가 백업 위치") {
+            Text("개인 백업은 다른 사람에게 전달하지 마세요. 암호화해도 저장 폴더에 Mac 이름과 모델이 표시됩니다.").font(.caption)
             Text(folderName).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
             HStack {
                 Button("폴더 선택…") {

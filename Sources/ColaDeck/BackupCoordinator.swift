@@ -47,6 +47,7 @@ final class BackupCoordinator: ObservableObject {
     let archive: BackupArchive
     let grid: DeckGrid
     weak var peer: BackupCoordinator?
+    weak var home: HomeAssistant?
     let defaults: UserDefaults
     let session: () -> ConsoleSession
     var available: () -> Bool = { true }

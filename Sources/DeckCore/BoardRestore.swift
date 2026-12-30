@@ -11,9 +11,17 @@ public struct BoardRestore: Sendable {
     public let executionChanges: [String]
 
     /// nil replaces the board, an empty set leaves it alone, other sets append in backup order.
+    ///
+    /// `trusted` means a receipt on this Mac, and is the only way to restore lock grants.
+    /// `allowPersonalActions` means that the user proved or claimed ownership of the backup. It restores
+    /// every definition, but never a lock grant, whatever the `allow` flags say.
+    /// `homeMapping` replaces Home Assistant servers in the imported content only. A key it changes loses
+    /// all of its lock grants, even in a trusted backup. It has no effect unless definitions are restored.
     public static func plan(current: Board, backup: Board, pages: Set<UUID>?, trusted: Bool,
                             allowDisplay: Bool = false, allowDynamic: Bool = false,
-                            allowExecution: Bool = false) throws -> BoardRestore {
+                            allowExecution: Bool = false, allowPersonalActions: Bool = false,
+                            homeMapping: [UUID: UUID] = [:]) throws -> BoardRestore {
+        let keepsActions = trusted || allowPersonalActions
         let current = try current.validated(), source = try backup.validated()
         if let pages, pages.isEmpty {
             return BoardRestore(board: current, summary: "현재 배치를 유지합니다.", warnings: [],
@@ -23,7 +31,9 @@ public struct BoardRestore: Sendable {
         // validate it for the target. A nonselected page must not block import.
         let appending = pages != nil
         let crossModel = current.grid != source.grid
-        let backup = try appending ? source : source.forGrid(current.grid)
+        let original = try appending ? source : source.forGrid(current.grid)
+        // Map before comparing locks: a new server can turn a dead link into an entrance.
+        let (backup, remapped) = try original.remappingHome(keepsActions ? homeMapping : [:])
         let roots = backup.pages.filter { pages?.contains($0) ?? true }
         guard pages == nil || roots.count == pages?.count else { throw BoardError.unknownPage }
         var warnings: [String] = []
@@ -33,9 +43,30 @@ public struct BoardRestore: Sendable {
                 warnings.append("백업의 롱클릭 인식·취소 설정이 현재와 달라 누르는 시간이 달라질 수 있습니다.")
             }
         }
-        if !trusted { warnings.append("출처를 확인할 수 없어 잠금 권한을 끕니다. 외부 대상은 다시 지정해야 합니다.") }
+        if !keepsActions {
+            warnings.append("내 백업으로 확인되지 않아 잠금 권한을 끕니다. "
+                + "Home Assistant·Discord·OBS·앱·파일·웹 주소·단축키·사용량·배터리 연결은 제외하므로 다시 지정해야 합니다.")
+        } else if !trusted {
+            warnings.append("키의 동작과 상태 표시는 복원하지만 잠금 권한은 모두 끕니다. 필요한 키에서 다시 켜세요.")
+        }
 
-        let graph = RestoreGraph(backup, pages: pages)
+        let graph = RestoreGraph(backup, pages: pages, keepsUnused: keepsActions)
+        if trusted, remapped.contains(where: { graph.panels[$0] != nil }) {
+            warnings.append("Home Assistant 서버를 바꾼 키의 잠금 권한을 껐습니다. 필요한 키에서 다시 켜세요.")
+        }
+        let unusedLists = backup.multis.filter {
+            !graph.lists.contains($0.id) && backup.multiReferences(to: $0.id).isEmpty
+        }
+        if !unusedLists.isEmpty {
+            warnings.append("키에 연결되지 않은 다중 동작 제외 · " + unusedLists.map { "‘\($0.name)’" }.joined(separator: ", "))
+        }
+        let unusedFolders = backup.folderIDs.filter {
+            graph.panels[$0] == nil && backup.references(to: $0).isEmpty && backup.multis(opening: $0).isEmpty
+        }
+        if !unusedFolders.isEmpty {
+            warnings.append("키에 연결되지 않은 폴더 제외 · "
+                + unusedFolders.map { "‘\(backup.pageLabel($0))’" }.joined(separator: ", "))
+        }
         var lists: [MultiAction] = []
         var listIDs: [UUID: UUID] = [:]
         for list in backup.multis where graph.lists.contains(list.id) {
@@ -43,14 +74,32 @@ public struct BoardRestore: Sendable {
                 warnings.append("다중 동작 ‘\(list.name)’ 전체 제외 · 목적지 ‘\(backup.pageLabel(target))’ 미선택")
                 continue
             }
-            if !trusted && list.steps.contains(where: { $0.command.requiresTrust }) {
-                warnings.append("다중 동작 ‘\(list.name)’ 전체 제외 · 대상 재지정 필요")
-                continue
+            if !keepsActions {
+                var targets: [String] = []
+                for case let label? in list.steps.map(\.command.restoreLabel) where !targets.contains(label) {
+                    targets.append(label)
+                }
+                if !targets.isEmpty {
+                    warnings.append("다중 동작 ‘\(list.name)’ 전체 제외 · 다시 지정 필요 (\(targets.joined(separator: ", ")))")
+                    continue
+                }
             }
             let copy = appending ? try list.restoredCopy(graph.panels) : list
             lists.append(copy)
             listIDs[list.id] = copy.id
         }
+        if keepsActions && !trusted {
+            // Nothing tells whether this Mac knows a server that the user did not map, not even its ID.
+            let sources = Board.homeSources(panels: original.restorePanels.filter { graph.panels[$0.id] != nil },
+                                            lists: original.multis.filter { listIDs[$0.id] != nil })
+            let entities = sources.filter { homeMapping[$0.key] == nil }.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+            if !entities.isEmpty {
+                let more = entities.count > 3 ? " 외 \(entities.count - 3)개" : ""
+                warnings.append("Home Assistant 서버를 지정하지 않은 연결이 있습니다 · "
+                    + entities.sorted().prefix(3).joined(separator: ", ") + more + " · 원래 서버로 유지합니다.")
+            }
+        }
+        let listNames = Dictionary(uniqueKeysWithValues: backup.multis.map { ($0.id, $0.name) })
 
         var names: [UUID: String] = [:]
         var used = Set(current.pages.compactMap(current.pageName).map(Board.comparable))
@@ -86,11 +135,14 @@ public struct BoardRestore: Sendable {
                 if !trusted || index < current.grid.keyCount {
                     locks.filter(&entry, panel: panel.id, index: index, place: place)
                 }
-                let lost = try entry.relink(panels: graph.panels, lists: listIDs, trusted: trusted)
-                if !lost.isEmpty { warnings.append("\(place) · 다시 지정 필요 (\(lost.joined(separator: ", ")))") }
+                let lost = try entry.relink(panels: graph.panels, lists: listIDs, trusted: keepsActions, listNames: listNames)
+                if !lost.isEmpty {
+                    let title = entry.tile.firstCaption.map { " ‘\($0)’" } ?? ""
+                    warnings.append("\(place)\(title) · 다시 지정 필요 (\(lost.joined(separator: ", ")))")
+                }
                 slots[index] = entry
             }
-            panels.append(Board.Panel(id: copy, slots: slots, name: panel.name, source: trusted ? panel.source : nil))
+            panels.append(Board.Panel(id: copy, slots: slots, name: panel.name, source: keepsActions ? panel.source : nil))
         }
 
         let order = roots.compactMap { graph.panels[$0] }
@@ -99,7 +151,8 @@ public struct BoardRestore: Sendable {
             lists: lists, appending: appending)
         // Hiding an intermediate page can make a relative navigation key skip
         // straight to a page outside both compared routes. Never activate it.
-        if !appending, !board.reachableLockedPages.isSubset(of: backup.reachableLockedPages) {
+        // Mapping servers hides keys too, so compare with the routes from before it.
+        if !appending, !board.reachableLockedPages.isSubset(of: original.reachableLockedPages) {
             try board.setLockedStart(nil)
             warnings.append("잠금 페이지 순서가 바뀌어 예상하지 못한 페이지가 열릴 수 있어 잠금 시작을 껐습니다.")
         }
@@ -142,9 +195,15 @@ private struct RestoreGraph {
     var panels: [UUID: UUID] = [:]
     var lists = Set<UUID>()
 
-    init(_ backup: Board, pages: Set<UUID>?) {
+    /// With `keepsUnused`, selecting every page also copies the folders and lists that no key uses.
+    init(_ backup: Board, pages: Set<UUID>?, keepsUnused: Bool) {
         guard let pages else {
             for panel in backup.restorePanels { panels[panel.id] = panel.id }
+            lists = Set(backup.multis.map(\.id))
+            return
+        }
+        if keepsUnused, pages.isSuperset(of: backup.pages) {
+            for panel in backup.restorePanels { panels[panel.id] = UUID() }
             lists = Set(backup.multis.map(\.id))
             return
         }
@@ -164,11 +223,156 @@ private struct RestoreGraph {
     }
 }
 
-private extension MultiCommand {
-    var requiresTrust: Bool {
+extension Board {
+    /// The entities used on each Home Assistant server: by actions, presets, displayed values, preset
+    /// folders and multi-action steps, including those that no key leads to. For choosing a `homeMapping`.
+    public var restoreHomeSources: [UUID: Set<String>] {
+        Self.homeSources(panels: restorePanels, lists: multis)
+    }
+
+    fileprivate static func homeSources(panels: [Panel], lists: [MultiAction]) -> [UUID: Set<String>] {
+        var result: [UUID: Set<String>] = [:]
+        func add(_ server: UUID, _ entity: String) { result[server, default: []].insert(entity) }
+        func add(_ binding: HABinding) {
+            add(binding.serverID, binding.entityID)
+            for case let preset? in binding.presets { add(binding.serverID, preset.entityID) }
+        }
+        for panel in panels {
+            if let source = panel.source { add(source) }
+            for case let entry? in panel.slots {
+                if let display = entry.display { add(display.serverID, display.entityID) }
+                for case let action? in [entry.action, entry.longAction] {
+                    switch action {
+                    case .ha(let binding): add(binding)
+                    case .preset(let preset):
+                        add(preset.serverID, preset.climateID)
+                        add(preset.serverID, preset.item.entityID)
+                    case .discord, .obs, .folder, .previousPage, .nextPage, .local, .quota, .multi: break
+                    }
+                }
+            }
+        }
+        for list in lists {
+            for case .ha(let server, let entity, _) in list.steps.map(\.command) { add(server, entity) }
+        }
+        return result
+    }
+
+    /// Replaces each server once, so servers can also be exchanged. Returns the panels with changed keys,
+    /// which lost all their lock grants. Mapping a server to itself changes nothing.
+    fileprivate func remappingHome(_ mapping: [UUID: UUID]) throws -> (board: Board, changed: Set<UUID>) {
+        let mapping = mapping.filter { $0.key != $0.value }
+        guard !mapping.isEmpty else { return (self, []) }
+        var changed: Set<UUID> = []
+        let panels = restorePanels.map { panel -> Panel in
+            var panel = panel
+            if let server = panel.source?.serverID, let target = mapping[server] { panel.source?.serverID = target }
+            for index in panel.slots.indices {
+                guard var entry = panel.slots[index], entry.remapHome(mapping) else { continue }
+                panel.slots[index] = entry
+                changed.insert(panel.id)
+            }
+            return panel
+        }
+        let lists = multis.map { list -> MultiAction in
+            var list = list
+            for index in list.steps.indices {
+                guard case .ha(let server, let entity, let power) = list.steps[index].command,
+                      let target = mapping[server] else { continue }
+                list.steps[index].command = .ha(target, entity, power)
+            }
+            return list
+        }
+        var names: [UUID: String] = [:]
+        for id in pages { names[id] = pageName(id) }
+        let board = try restoring(panels, pages: pages, names: names, locked: Set(lockedPages),
+                                  start: activeLockedStart, lists: lists, appending: false)
+        return (board, changed)
+    }
+}
+
+private extension Entry {
+    /// Returns whether anything changed.
+    mutating func remapHome(_ mapping: [UUID: UUID]) -> Bool {
+        func remap(_ action: KeyAction?) -> KeyAction? {
+            switch action {
+            case .ha(var binding)?:
+                binding.serverID = mapping[binding.serverID] ?? binding.serverID
+                return .ha(binding)
+            case .preset(var preset)?:
+                preset.serverID = mapping[preset.serverID] ?? preset.serverID
+                return .preset(preset)
+            default: return action
+            }
+        }
+        let original = self
+        action = remap(original.action)
+        longAction = remap(original.longAction)
+        if let server = original.display?.serverID, let target = mapping[server] { display?.serverID = target }
+        guard self != original else { return false }
+        revokeLockGrants()
+        return true
+    }
+}
+
+// MARK: - Labels for what is left out
+
+private extension LocalAction {
+    var restoreLabel: String {
+        func name(_ path: String) -> String { (path as NSString).lastPathComponent }
+        func app(_ path: String) -> String { (name(path) as NSString).deletingPathExtension }
         switch self {
-        case .delay, .page, .folder: false
-        case .local, .shortcut, .ha, .discord, .obs: true
+        case .app(let path): return "앱 ‘\(app(path))’"
+        case .openApp(let target): return "앱 ‘\(app(target.path))’"
+        case .quit(let target): return "앱 종료 ‘\(app(target.path))’"
+        case .file(let path): return "파일 ‘\(name(path))’"
+        case .folder(let path): return "Mac 폴더 ‘\(name(path))’"
+        case .url(let text): return "웹 주소 ‘\(URL(string: text)?.host() ?? text)’"
+        case .media: return "미디어 키"
+        case .shortcut: return "단축키"
+        }
+    }
+}
+
+private extension MultiCommand {
+    /// Nil for commands that stay inside the board, which any backup may restore.
+    var restoreLabel: String? {
+        switch self {
+        case .delay, .page, .folder: nil
+        case .local(let action, _): action.restoreLabel
+        case .shortcut: "단축키"
+        case .ha(_, let entity, _): "Home Assistant \(entity)"
+        case .discord: "Discord"
+        case .obs: "OBS"
+        }
+    }
+}
+
+private extension KeyAction {
+    func restoreLabel(_ lists: [UUID: String]) -> String {
+        switch self {
+        case .ha(let binding): "Home Assistant \(binding.entityID)"
+        case .preset(let preset): "Home Assistant 프리셋 \(preset.item.entityID)"
+        case .discord: "Discord"
+        case .obs: "OBS"
+        case .local(let action): action.restoreLabel
+        case .quota: "사용량 갱신"
+        case .multi(let id): lists[id].map { "다중 동작 ‘\($0)’" } ?? "다중 동작"
+        case .folder: "폴더"
+        case .previousPage: "이전 페이지"
+        case .nextPage: "다음 페이지"
+        }
+    }
+}
+
+private extension ServiceDisplay {
+    var restoreLabel: String {
+        switch self {
+        case .fixed: "고정 표시"
+        case .microphone, .deafen: "Discord 상태 표시"
+        case .recording, .replay: "OBS 상태 표시"
+        case .claudeMax, .claudePro: "Claude 사용량 표시"
+        case .codex: "Codex 사용량 표시"
         }
     }
 }
@@ -201,7 +405,9 @@ extension MultiAction {
 }
 
 extension Entry {
-    mutating func relink(panels: [UUID: UUID], lists: [UUID: UUID], trusted: Bool) throws -> [String] {
+    /// Without `trusted`, drops everything that reaches beyond the board. Returns labels of what was dropped.
+    mutating func relink(panels: [UUID: UUID], lists: [UUID: UUID], trusted: Bool,
+                         listNames: [UUID: String] = [:]) throws -> [String] {
         func remap(_ action: KeyAction?) throws -> KeyAction? {
             switch action {
             case .folder(let id)?:
@@ -218,9 +424,9 @@ extension Entry {
             self.child = target
         }
         let tap = try remap(action), hold = try remap(longAction)
-        if tap == nil, action != nil { lost.append("짧게") }
-        if hold == nil, longAction != nil {
-            lost.append("길게")
+        if tap == nil, let action { lost.append("짧게 · \(action.restoreLabel(listNames))") }
+        if hold == nil, let longAction {
+            lost.append("길게 · \(longAction.restoreLabel(listNames))")
             if obs != nil { suppressDefaultLong = true }
         }
         action = tap
@@ -238,19 +444,20 @@ extension Entry {
             importIssue = .unsupported
             lost.append("가져온 초안의 동작 재지정")
         }
-        if !trusted, battery != nil {
+        if !trusted, let rule = battery {
             battery = nil
-            lost.append("배터리")
+            lost.append(rule.target.map { "\($0.kind.title) 배터리" } ?? "배터리")
         }
-        if !trusted, appBackground != nil {
+        if !trusted, let background = appBackground {
             appBackground = nil
-            lost.append("앱 배경")
+            lost.append("앱 배경 · \(LocalAction.openApp(background.target).restoreLabel)")
         }
         if !trusted, display != nil || (serviceDisplay != nil && serviceDisplay != .fixed) {
+            let label = display.map { "Home Assistant 값 표시 \($0.entityID)" } ?? serviceDisplay?.restoreLabel
             display = nil
             serviceDisplay = .fixed
             serviceLocked = nil
-            lost.append("동적 정보")
+            if let label { lost.append(label) }
         }
         return lost
     }

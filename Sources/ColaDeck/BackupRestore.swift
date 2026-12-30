@@ -1,6 +1,23 @@
 import DeckCore
 import Foundation
 
+struct RestoreDestination: Equatable, Sendable {
+    let id: UUID
+    let generation: UInt64
+    let address: String
+}
+
+struct RestoreHomeChoice: Equatable, Sendable {
+    var destination: RestoreDestination?
+    var sources = Set<UUID>()
+
+    func mapping(for board: Board) throws -> [UUID: UUID] {
+        guard !sources.isEmpty else { return [:] }
+        guard let destination, sources.isSubset(of: Set(board.restoreHomeSources.keys)) else { throw BackupProblem.changed }
+        return Dictionary(uniqueKeysWithValues: sources.map { ($0, destination.id) })
+    }
+}
+
 struct RestoreOptions: Equatable {
     enum Scope: String, CaseIterable {
         case none = "설정만"
@@ -10,6 +27,13 @@ struct RestoreOptions: Equatable {
     var scope = Scope.selected
     var pages = Set<UUID>()
     var groups = Set<BackupGeneral.Group>()
+    var claimPersonal = false
+    var home = RestoreHomeChoice()
+
+    static func defaults(for board: Board, target: DeckGrid) -> Self {
+        Self(pages: Set(board.pages), groups: Set(BackupGeneral.Group.compatible(from: board.grid, to: target)))
+    }
+
     var display = false
     var dynamic = false
     var execution = false
@@ -31,25 +55,43 @@ struct RestorePreview {
     let plan: BoardRestore?
     let repair: BoardRepair?
 
+    var personal = false
+    var mappedDestination: RestoreDestination?
     var targets: [String] = []
 
     func targetWarnings() -> [String] {
-        guard file.trusted, before.board != after.board else { return [] }
+        guard file.trusted || personal, before.board != after.board else { return [] }
         return BackupTargetCheck.warnings(in: after.board)
     }
 
     var summary: String { repair?.summary ?? plan?.summary ?? "" }
+    var confirmationDetails: String {
+        var lines = BackupGeneral.Group.compatible(from: file.payload.board.grid, to: before.board.grid)
+            .filter { before.settings.label($0) != after.settings.label($0) }
+            .map { "\($0.rawValue) · \(before.settings.label($0)) → \(after.settings.label($0))" }
+        if before.settings.label(.startup) != after.settings.label(.startup) {
+            lines.append("시작 시 서비스 연결은 다음 앱 실행 때 이 Mac의 저장된 로그인을 사용합니다.")
+        }
+        if let mappedDestination { lines.append("HA 연결 · " + mappedDestination.address) }
+        return lines.isEmpty ? "" : "\n" + lines.joined(separator: "\n")
+    }
+
     var different: Bool { repair?.board != nil || before != after }
 
     static func normal(url: URL, file: BackupRead, before: BackupPayload, choice: RestoreOptions) throws -> Self {
         try file.payload.validate()
+        let personal = file.passwordAuthenticated || choice.claimPersonal
+        let mapping = (personal || file.trusted) && choice.scope != .none && choice.selection?.isEmpty != true
+            ? try choice.home.mapping(for: file.payload.board) : [:]
         let result = try BoardRestore.plan(current: before.board, backup: file.payload.board,
             pages: choice.selection, trusted: file.trusted, allowDisplay: choice.display,
-            allowDynamic: choice.dynamic, allowExecution: choice.execution)
+            allowDynamic: choice.dynamic, allowExecution: choice.execution,
+            allowPersonalActions: personal, homeMapping: mapping)
         let supported = BackupGeneral.Group.compatible(from: file.payload.board.grid, to: before.board.grid)
         let settings = before.settings.replacing(choice.groups.intersection(supported), from: file.payload.settings)
         return Self(url: url, file: file, before: before,
-                    after: BackupPayload(board: result.board, settings: settings), plan: result, repair: nil)
+                    after: BackupPayload(board: result.board, settings: settings), plan: result, repair: nil,
+                    personal: personal, mappedDestination: mapping.isEmpty ? nil : choice.home.destination)
     }
 
     static func damaged(url: URL, file: BackupRead, before: BackupPayload, store: BoardStore,
@@ -69,11 +111,13 @@ extension BackupCoordinator {
         catch BackupArchiveError.password {
             guard let value = try await password(supplied) else { throw BackupProblem.password }
             read = try await archive.read(url, password: value)
+            guard read.passwordAuthenticated else { throw BackupProblem.changed }
         }
         guard let peer, read.payload.board.grid != grid,
               await peer.archive.recognizes(id: read.id, digest: read.digest, source: read.payload.board.grid)
         else { return read }
-        return BackupRead(payload: read.payload, id: read.id, trusted: true, digest: read.digest, date: read.date)
+        return BackupRead(payload: read.payload, id: read.id, trusted: true, digest: read.digest, date: read.date,
+                          passwordAuthenticated: read.passwordAuthenticated)
     }
 
     func apply(_ preview: RestorePreview, to model: EditorModel, password: String) async throws {
@@ -84,6 +128,7 @@ extension BackupCoordinator {
             guard epoch == lockEpoch else { throw BackupProblem.locked }
             guard !Task.isCancelled, session() == .unlocked else { throw BackupProblem.locked }
             guard available() else { throw BackupProblem.busy }
+            if let target = preview.mappedDestination, home?.restoreDestination != target { throw BackupProblem.changed }
             guard model.grid == grid, preview.before.board.grid == grid, preview.after.board.grid == grid,
                   model.canAcceptBackup, model.layout == preview.before.board,
                   (model.diagnostic != nil) == (preview.repair != nil) else { throw BackupProblem.changed }

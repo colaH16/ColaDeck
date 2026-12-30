@@ -26,6 +26,9 @@ struct BackupRead: Equatable, Sendable {
     let trusted: Bool
     let digest: Data
     let date: Date
+    /// The password opened this exact encrypted file. Independent of `trusted`,
+    /// which means a receipt in the local catalog.
+    var passwordAuthenticated: Bool = false
 }
 
 struct BackupStatus: Equatable, Sendable {
@@ -63,6 +66,9 @@ actor BackupArchive {
         var local: Receipt?
         var destination: String?
         let encrypted: Bool
+        /// Sanitized when queued, so retries and pruning survive a renamed Mac.
+        /// Absent in older records, whose folder is named by UUID only.
+        let computer: String?
         var exported: Receipt?
         var alternateID: UUID?
         var exportName: String { (alternateID ?? id).uuidString + ".coladeckbackup" }
@@ -73,6 +79,12 @@ actor BackupArchive {
         func entry(in root: URL) -> BackupEntry {
             BackupEntry(id: id, date: date, kind: kind, url: root.appending(path: name))
         }
+    }
+
+    private struct ExpiredExport: Sendable {
+        let computer: String?
+        let name: String
+        let receipt: Receipt
     }
 
     private struct Delivery: Codable {
@@ -106,6 +118,7 @@ actor BackupArchive {
     private let vault: any BackupVault
     private let now: @Sendable () -> Date
     private let beforeExport: @Sendable () -> Void
+    private let computerName: @Sendable () -> String?
     private var inFlight = Set<UUID>()
     private var destinations = Set<String>()
     private var retentionRevision = UUID()
@@ -115,8 +128,10 @@ actor BackupArchive {
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
     init(root: URL, grid: DeckGrid = .mk2, vault: (any BackupVault)? = nil, now: @escaping @Sendable () -> Date = { Date() },
+         computerName: @escaping @Sendable () -> String? = { BackupOrigin.computerName() },
          beforeExport: @escaping @Sendable () -> Void = {}) {
         self.beforeExport = beforeExport
+        self.computerName = computerName
         self.root = root
         self.grid = grid
         self.vault = vault ?? BackupKeychain(grid: grid)
@@ -144,20 +159,20 @@ actor BackupArchive {
         }
     }
 
-    private static func decode(_ url: URL, password: String?) throws -> (BackupDocument, Data) {
+    private static func decode(_ url: URL, password: String?) throws -> (BackupDocument, Data, Bool) {
         let directory = try BackupDirectory(url.deletingLastPathComponent())
         guard let data = try directory.bytes(url.lastPathComponent) else { throw BackupArchiveError.invalid }
-        let document = try BackupDocument.decode(BackupDocument.open(data, password: password))
-        return (document, Receipt(data).digest)
+        let opened = try BackupDocument.unlock(data, password: password)
+        return (try BackupDocument.decode(opened.data), Receipt(data).digest, opened.authenticated)
     }
 
-    func read(_ url: URL, password: String?) async throws -> BackupRead {
-        // External file providers may never complete. Bound the preview and final
-        // read without waiting for a stuck file descriptor on cancellation.
-        let input = AsyncThrowingStream<(BackupDocument, Data), Error> { continuation in
+    // External file providers may never complete. Bound the preview and final
+    // read without waiting for a stuck file descriptor on cancellation.
+    static func boundedRead<T: Sendable>(_ read: @escaping @Sendable () throws -> T) async throws -> T {
+        let input = AsyncThrowingStream<T, Error> { continuation in
             DispatchQueue.global(qos: .utility).async {
                 do {
-                    continuation.yield(try Self.decode(url, password: password))
+                    continuation.yield(try read())
                     continuation.finish()
                 } catch { continuation.finish(throwing: error) }
             }
@@ -166,9 +181,15 @@ actor BackupArchive {
             }
         }
         var iterator = input.makeAsyncIterator()
-        guard let (document, digest) = try await iterator.next() else { throw CancellationError() }
+        guard let value = try await iterator.next() else { throw CancellationError() }
+        return value
+    }
+
+    func read(_ url: URL, password: String?) async throws -> BackupRead {
+        let (document, digest, authenticated) = try await Self.boundedRead { try Self.decode(url, password: password) }
         let trusted = recognizes(id: document.id, digest: digest, source: document.payload.board.grid)
-        return BackupRead(payload: document.payload, id: document.id, trusted: trusted, digest: digest, date: document.date)
+        return BackupRead(payload: document.payload, id: document.id, trusted: trusted, digest: digest, date: document.date,
+                          passwordAuthenticated: authenticated)
     }
 
     /// Cross-model trust needs an exact receipt from the source catalog.
@@ -205,9 +226,10 @@ actor BackupArchive {
         var index = try catalog(local)
         let document = BackupDocument(id: UUID(), date: now(), kind: kind, payload: payload)
         let data = try document.encode()
+        let destination = kind == .protection ? nil : policy.folder?.path(percentEncoded: false)
         let record = Record(id: document.id, date: document.date, kind: kind, local: Receipt(data),
-                            destination: kind == .protection ? nil : policy.folder?.path(percentEncoded: false),
-                            encrypted: policy.encrypted)
+                            destination: destination, encrypted: policy.encrypted,
+                            computer: destination == nil ? nil : BackupOrigin.sanitized(computerName()))
         try local.write(data, name: record.name)
         index.records.insert(record, at: 0)
         if let folder = record.destination {
@@ -252,13 +274,15 @@ actor BackupArchive {
             destinations.remove(folder)
         }
         let device = snapshot.device
-        let batch = try await Self.providerIO { [root, beforeExport] in
+        let batch = try await Self.providerIO { [root, grid, beforeExport] in
             let local = try BackupDirectory(root)
-            let target = try BackupDirectory(url).device(device)
+            let parent = try BackupDirectory(url)
             var batch = Batch()
             for item in pending {
                 do {
                     beforeExport()
+                    let name = try BackupOrigin.folder(computer: item.computer, grid: grid, device: device)
+                    let target = try parent.child(name, create: true)
                     batch.completed[item.id] = try Self.export(item, local: local, target: target,
                         encrypted: policy.encrypted || item.encrypted, password: password)
                 } catch {
@@ -272,8 +296,13 @@ actor BackupArchive {
                                     revision: revision, newest: snapshot.records.first?.id)
             if !expired.isEmpty {
                 // Cleanup is best effort. Delivery was already verified and committed.
-                try? await Self.providerIO {
-                    Self.prune(expired, in: try BackupDirectory(url).device(device))
+                try? await Self.providerIO { [grid] in
+                    let parent = try BackupDirectory(url)
+                    for item in expired {
+                        guard let name = try? BackupOrigin.folder(computer: item.computer, grid: grid, device: device),
+                              let target = try? parent.child(name, create: false) else { continue }
+                        Self.prune([(item.name, item.receipt)], in: target)
+                    }
                 }
             }
         }
@@ -283,7 +312,7 @@ actor BackupArchive {
     /// Rebase the delivery receipts onto the latest local catalog under a short lock.
     /// Never carry that lock (or a mutable catalog) across a suspension.
     private func merge(_ batch: Batch, device: UUID, folder: String, policy: BackupPolicy,
-                       revision: UUID, newest: UUID?) throws -> [(String, Receipt)] {
+                       revision: UUID, newest: UUID?) throws -> [ExpiredExport] {
         let local = try BackupDirectory(root)
         try local.lock()
         var index = try catalog(local)
@@ -313,11 +342,11 @@ actor BackupArchive {
         var keep = retained(copies.filter { $0.exported != nil },
                             count: policy.folderCount, days: policy.folderDays, today: date)
         keep.insert(verified)
-        var expired: [(String, Receipt)] = []
+        var expired: [ExpiredExport] = []
         for i in index.records.indices {
             let item = index.records[i]
             guard item.destination == folder, let receipt = item.exported, !keep.contains(item.id) else { continue }
-            expired.append((item.exportName, receipt))
+            expired.append(ExpiredExport(computer: item.computer, name: item.exportName, receipt: receipt))
             index.records[i].destination = nil
             index.records[i].exported = nil
         }

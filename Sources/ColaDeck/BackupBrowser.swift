@@ -14,6 +14,7 @@ struct BackupBrowser: View {
     @State private var password = ""
     @State private var requestPassword = false
     @State private var choice = RestoreOptions()
+    @State private var homeSources: [UUID: Set<String>] = [:]
     @State private var source: BoardRepair.Source?
     @State private var full = false
     @State private var acceptImpact = false
@@ -74,7 +75,10 @@ struct BackupBrowser: View {
         .frame(width: 745, height: 554)
         .interactiveDismissDisabled(applying)
         .onChange(of: choice) { old, new in
-            if old.selection != new.selection {
+            if old.claimPersonal != new.claimPersonal || old.selection != new.selection {
+                choice.home = RestoreHomeChoice()
+            }
+            if old.home != new.home || old.selection != new.selection {
                 choice.display = false
                 choice.dynamic = false
                 choice.execution = false
@@ -105,7 +109,7 @@ struct BackupBrowser: View {
             else if let preview {
                 Text(route + "\n" + preview.summary + (repairing
                      ? "\n손상 원본을 보관하고 확인한 범위만 복구합니다."
-                     : "\n먼저 현재 배치를 보호 사본으로 보관합니다."))
+                     : "\n먼저 현재 배치를 보호 사본으로 보관합니다." + preview.confirmationDetails))
             }
         }
     }
@@ -158,9 +162,15 @@ struct BackupBrowser: View {
                          : "각 페이지와 폴더의 보관함 키가 15번으로 돌아갑니다. 잠금 권한을 확인하세요.")
                 }
                 LabeledContent("백업 시각", value: file.date.formatted(date: .abbreviated, time: .standard))
-                if !file.trusted {
-                    Label("이 Mac에서 만든 사본으로 확인되지 않았습니다. 잠금 권한과 외부 동작을 다시 지정하세요.",
-                          systemImage: "lock.shield").foregroundStyle(.orange)
+                if file.passwordAuthenticated && !repairing {
+                    Label("암호로 연 내 백업 · 키 동작과 표시 포함", systemImage: "lock.open")
+                    Text("직접 만든 파일만 복원하세요. 암호를 아는 사람도 이 파일을 만들 수 있습니다.").font(.caption)
+                } else if !file.trusted && !repairing {
+                    Toggle("내 백업으로 복원 · 키 동작과 표시 포함", isOn: $choice.claimPersonal)
+                    Text("암호가 없고 내 백업 기록과 일치하지 않습니다. 직접 만든 파일일 때만 켜세요. 끄면 앱·웹·단축키, HA·Discord·OBS, 배터리와 동적 표시 등이 제외됩니다.")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if !file.trusted {
+                    Text("복구용 원본 기록을 확인할 수 없어 잠금 권한과 키 동작을 제한합니다.").foregroundStyle(.orange)
                 }
                 Text("로그인 정보, macOS 권한과 키체인은 복원하지 않습니다.").font(.caption)
             }
@@ -192,7 +202,7 @@ struct BackupBrowser: View {
                     }
                     ForEach(Array(preview.targets.enumerated()), id: \.offset) { Text($0.element).foregroundStyle(.orange) }
                 }
-                if let plan = preview.plan, file.trusted {
+                if let plan = preview.plan, file.trusted, choice.home.sources.isEmpty {
                     grants("잠금 중 키 표시", plan.displayChanges, $choice.display)
                     grants("잠금 중 동적 정보", plan.dynamicChanges, $choice.dynamic)
                     grants("잠금 중 동작 실행", plan.executionChanges, $choice.execution)
@@ -215,9 +225,21 @@ struct BackupBrowser: View {
                 }
             }
         }
+        if choice.scope != .none && choice.selection?.isEmpty != true &&
+            (file.trusted || file.passwordAuthenticated || choice.claimPersonal) {
+            if let home = coordinator.home {
+                RestoreHomePicker(home: home, sources: homeSources, choice: $choice.home)
+            }
+            Section("키 동작과 표시") {
+                Text("Discord·OBS는 이 Mac의 연결을 사용합니다. 배터리 기기나 앱 위치가 다르면 기존 설정을 확인해 대상을 다시 지정하세요.")
+                if !file.trusted || !choice.home.sources.isEmpty {
+                    Text("새 잠금 권한은 복원하지 않습니다.").font(.caption)
+                }
+            }
+        }
         Section("일반 설정 · 선택한 항목만 적용") {
             let groups = BackupGeneral.Group.compatible(from: board.grid, to: coordinator.grid)
-            Text("서비스 연결과 누름 표시는 이 Mac의 공용 설정입니다.").font(.caption)
+            Text("체크한 설정은 현재 값을 바꿉니다. 서비스 연결과 누름 표시는 두 모델에 공통이며 시작 설정은 다음 실행 때 적용됩니다.").font(.caption)
             if !groups.contains(.usb) {
                 Text("밝기와 USB 설정은 MK.2 백업을 MK.2에 복원할 때만 적용됩니다.").font(.caption)
             }
@@ -225,8 +247,14 @@ struct BackupBrowser: View {
                 Toggle(isOn: membership(group, in: $choice.groups)) {
                     VStack(alignment: .leading) {
                         Text(group.rawValue)
-                        Text(BackupGeneral(coordinator.defaults).label(group) + " → " + file.payload.settings.label(group))
+                        let current = BackupGeneral(coordinator.defaults, grid: coordinator.grid).label(group)
+                        let saved = file.payload.settings.label(group)
+                        Text(verbatim: "현재 \(current) → 백업 \(saved)")
                             .font(.caption).foregroundStyle(.secondary)
+                        if current != saved {
+                            Text(choice.groups.contains(group) ? "백업 값을 적용합니다." : "현재 값을 유지합니다.")
+                                .font(.caption)
+                        }
                     }
                 }
             }
@@ -310,6 +338,10 @@ struct BackupBrowser: View {
         do {
             let loaded = try await coordinator.read(url, password: password)
             guard coordinator.session() == .unlocked else { return }
+            if !repairing {
+                choice = .defaults(for: loaded.payload.board, target: coordinator.grid)
+                homeSources = loaded.payload.board.restoreHomeSources
+            }
             file = loaded
             invalidate()
         } catch BackupArchiveError.password { requestPassword = true; warning = "백업 암호를 확인하세요." }

@@ -1,5 +1,71 @@
 import CryptoKit
+import DeckCore
 import Foundation
+import SystemConfiguration
+
+/// Names export folders for people browsing in Finder. A name is a label only:
+/// trust and pruning rights still come from receipts in the private catalog.
+enum BackupOrigin {
+    /// Measured in the larger of the composed and decomposed forms. Some volumes
+    /// decompose Hangul, tripling its size, and the whole component must fit 255 bytes.
+    static let limit = 180
+    private static let fallback = "Mac"
+
+    static func computerName() -> String? { SCDynamicStoreCopyComputerName(nil, nil) as String? }
+
+    /// Idempotent, so a stored value is valid exactly when this leaves it unchanged.
+    static func sanitized(_ name: String?) -> String {
+        let source = String((name ?? "").unicodeScalars.prefix(1024)).precomposedStringWithCanonicalMapping
+        var clean = String.UnicodeScalarView()
+        for scalar in source.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator, .spaceSeparator:
+                if clean.last != " " { clean.append(" ") }
+            case .format, .privateUse, .surrogate, .unassigned:
+                continue
+            default:
+                if scalar.properties.isDefaultIgnorableCodePoint { continue }
+                clean.append("/\\:*?\"<>|".unicodeScalars.contains(scalar) ? "-" : scalar)
+            }
+        }
+        var result = "", size = 0
+        for character in trimmed(String(clean).precomposedStringWithCanonicalMapping) {
+            let text = String(character)
+            size += max(text.utf8.count, text.decomposedStringWithCanonicalMapping.utf8.count)
+            guard size <= limit else { break }
+            result.append(character)
+        }
+        result = trimmed(result)
+        return result.isEmpty ? fallback : result
+    }
+
+    /// `nil` is a record written before computer names were stored.
+    static func folder(computer: String?, grid: DeckGrid, device: UUID) throws -> String {
+        guard let computer else { return "ColaDeck-" + device.uuidString }
+        // Compare bytes. String equality would accept a differently normalized value.
+        guard computer.utf8.count <= limit, sanitized(computer).utf8.elementsEqual(computer.utf8) else {
+            throw BackupArchiveError.storage
+        }
+        let model = switch grid {
+        case .mk2: "MK.2"
+        case .d200: "D200"
+        }
+        return "\(computer) - \(model) - \(device.uuidString)"
+    }
+
+    static func isComponent(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && name.utf8.count <= 255
+            && !name.utf8.contains { $0 < 0x20 || $0 == 0x7F || $0 == UInt8(ascii: "/") }
+    }
+
+    private static func trimmed(_ text: String) -> String {
+        func edge(_ scalar: Unicode.Scalar) -> Bool { scalar == " " || scalar == "." || scalar == "-" }
+        var part = text.unicodeScalars[...]
+        while let first = part.first, edge(first) { part.removeFirst() }
+        while let last = part.last, edge(last) { part.removeLast() }
+        return String(part)
+    }
+}
 
 /// Pin the directory while accessing its children. Only generated names are used
 /// for writes. Neither a link nor a pre-existing foreign file can redirect an export.
@@ -19,8 +85,11 @@ final class BackupDirectory {
         guard descriptor >= 0 else { throw BackupArchiveError.storage }
     }
 
-    private init(child: String, parent: Int32) throws {
-        guard mkdirat(parent, child, 0o700) == 0 || errno == EEXIST else { throw BackupArchiveError.storage }
+    private init(child: String, parent: Int32, create: Bool) throws {
+        guard BackupOrigin.isComponent(child) else { throw BackupArchiveError.storage }
+        if create {
+            guard mkdirat(parent, child, 0o700) == 0 || errno == EEXIST else { throw BackupArchiveError.storage }
+        }
         descriptor = openat(parent, child, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw BackupArchiveError.storage }
     }
@@ -28,7 +97,12 @@ final class BackupDirectory {
     deinit { close(descriptor) }
 
     func device(_ id: UUID) throws -> BackupDirectory {
-        try BackupDirectory(child: "ColaDeck-" + id.uuidString, parent: descriptor)
+        try child("ColaDeck-" + id.uuidString, create: true)
+    }
+
+    /// Cleanup passes `create: false`, so a folder the user removed stays removed.
+    func child(_ name: String, create: Bool) throws -> BackupDirectory {
+        try BackupDirectory(child: name, parent: descriptor, create: create)
     }
 
     func lock() throws {
@@ -36,6 +110,7 @@ final class BackupDirectory {
     }
 
     func bytes(_ name: String) throws -> Data? {
+        guard BackupOrigin.isComponent(name) else { throw BackupArchiveError.invalid }
         let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else {
             if errno == ENOENT { return nil }
@@ -52,7 +127,7 @@ final class BackupDirectory {
     }
 
     func write(_ data: Data, name: String, replace: Bool = false) throws {
-        guard data.count <= BackupDocument.limit else { throw BackupArchiveError.invalid }
+        guard BackupOrigin.isComponent(name), data.count <= BackupDocument.limit else { throw BackupArchiveError.invalid }
         let temp = ".\(UUID().uuidString).tmp"
         let file = openat(descriptor, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw BackupArchiveError.storage }

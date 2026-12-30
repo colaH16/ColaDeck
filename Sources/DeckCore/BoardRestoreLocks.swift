@@ -139,6 +139,25 @@ struct RestoreLocks {
     }
 }
 
+extension Entry {
+    /// Ends every permission for the lock screen. `Board` derives the visibility of navigation keys.
+    mutating func revokeLockGrants() {
+        if kind == .regular { visible = false }
+        homeStatusLocked = false
+        longHomeStatusLocked = false
+        serviceLocked = nil
+        display?.showLocked = false
+        appBackground?.showLocked = false
+        battery?.showLocked = false
+        if let safe = action?.withoutLockedExecution { action = safe }
+        if let safe = longAction?.withoutLockedExecution { longAction = safe }
+        if case .preset(var preset)? = action {
+            preset.item.visible = visible
+            action = .preset(preset)
+        }
+    }
+}
+
 private extension KeyAction {
     var navigation: KeyAction? {
         switch self {

@@ -40,6 +40,16 @@ final class HomeAssistant: ObservableObject {
     var onDisplayChange: (() -> Void)?
     var usingLocalHTTP: Bool { credentials?.isLocalHTTP == true }
     private var credentials: HACredentials?
+    /// Display only the origin of the active connection. Never fetch a saved login for backup or sharing.
+    var restoreDestination: RestoreDestination? {
+        guard ready, let credentials, serverID == credentials.id,
+              var url = URLComponents(url: credentials.endpoint, resolvingAgainstBaseURL: false) else { return nil }
+        url.scheme = credentials.isLocalHTTP ? "http" : "https"
+        url.path = ""
+        guard let address = url.string,
+              HACredentials.profileSecurityURL(address: address, allowLocalHTTP: true) != nil else { return nil }
+        return RestoreDestination(id: credentials.id, generation: generation, address: address)
+    }
     private let vault: any HACredentialStore
     private let makeSocket: (URL) -> any HASocket
     private let console: () -> ConsoleSession

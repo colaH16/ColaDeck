@@ -65,14 +65,20 @@ struct BackupDocument: Codable, Equatable {
     }
 
     static func open(_ data: Data, password: String?) throws -> Data {
-        guard data.starts(with: protected) else { return data }
+        try unlock(data, password: password).data
+    }
+
+    /// `authenticated` is true only when the password opened an encrypted envelope.
+    /// A password supplied for a plain file proves nothing.
+    static func unlock(_ data: Data, password: String?) throws -> (data: Data, authenticated: Bool) {
+        guard data.starts(with: protected) else { return (data, false) }
         let contents = data.dropFirst(protected.count)
         let salt = contents.prefix(saltSize)
         guard salt.count == saltSize,
               let box = try? AES.GCM.SealedBox(combined: contents.dropFirst(saltSize)),
               let result = try? AES.GCM.open(box, using: key(password, salt: salt), authenticating: protected)
         else { throw BackupArchiveError.password }
-        return result
+        return (result, true)
     }
 
     // PBKDF2-HMAC-SHA256. Work factor and algorithm are fixed by the file version,

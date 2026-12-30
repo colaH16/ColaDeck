@@ -375,3 +375,55 @@ struct BackupRestoreFlowTests {
         #expect(try f.store.load() == original)
     }
 }
+
+extension BackupRestoreFlowTests {
+    @Test func passwordOpensOwnActionsAndAppliesStartupByDefault() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let folder = f.root.appending(path: "copies")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let writer = BackupArchive(root: f.root.appending(path: "other"), vault: NoVault(),
+                                   computerName: { "Source" })
+        let policy = BackupPolicy(folder: folder, encrypted: true)
+        var board = Board(first: [])
+        var key = Entry(tile: Tile(title: "녹화", symbol: "star", colorIndex: 1))
+        key.action = .obs(.record)
+        key.longAction = .discord(DiscordBinding(.mute))
+        try board.set(key, at: 0, on: board.pages[0])
+        _ = try board.addPage()
+        var settings = f.payload.settings
+        settings.obs = true
+        settings.home = true
+        settings.discord = true
+        let entry = try await writer.save(BackupPayload(board: board, settings: settings),
+                                          kind: .manual, policy: policy)
+        try await writer.flush(policy: policy, password: "fixture")
+        let origin = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
+        let url = origin.appending(path: entry.url.lastPathComponent)
+        let file = try await f.coordinator.read(url, password: "fixture")
+        #expect(!file.trusted && file.passwordAuthenticated)
+        var choice = RestoreOptions.defaults(for: file.payload.board, target: .mk2)
+        #expect(choice.groups == Set(BackupGeneral.Group.allCases))
+        #expect(choice.selection == Set(board.pages))
+        #expect(RestoreOptions.defaults(for: board, target: .d200).groups == [.feedback, .startup])
+        let before = f.payload
+        let plan = try RestorePreview.normal(url: url, file: file, before: before, choice: choice)
+        #expect(plan.confirmationDetails.contains("다음 앱 실행"))
+        #expect(!f.payload.settings.obs)
+        let plain = try await f.coordinator.read(entry.url, password: "fixture")
+        let safe = try RestorePreview.normal(url: entry.url, file: plain, before: before, choice: choice)
+        #expect(safe.after.board.slots(safe.after.board.pages[1])[0]?.action == nil)
+        choice.claimPersonal = true
+        choice.groups.remove(.startup)
+        let known = try RestorePreview.normal(url: entry.url, file: plain, before: before, choice: choice)
+        #expect(known.after.board.slots(known.after.board.pages[1])[0]?.action == key.action)
+        #expect(!known.after.settings.obs)
+        try await f.coordinator.apply(plan, to: f.model, password: "fixture")
+        #expect(f.payload.settings == settings)
+        #expect(f.model.layout.pages.count == 3)
+        #expect(f.model.layout.pages.first == before.board.pages.first)
+        let restored = f.model.layout.slots(f.model.layout.pages[1])[0]
+        #expect(restored?.action == key.action && restored?.longAction == key.longAction)
+        #expect(try await f.entries(.protection).count == 1)
+    }
+}
