@@ -176,9 +176,10 @@ struct EditorStatus: Equatable, Sendable {
 }
 
 enum DeckSpec {
-    static let columns = 5
-    static let rows = 3
-    static let slotCount = 15
+    static let grid = DeckGrid.mk2
+    static let columns = grid.columns
+    static let rows = grid.rows
+    static let slotCount = grid.keyCount
     static let colorCount = 6
     static let maxTitleLength = 16
     static let maxSymbolLength = 64
@@ -670,20 +671,7 @@ final class EditorModel: ObservableObject {
     }
 
     func moveSelection(_ direction: MoveCommandDirection) {
-        let column = selection % DeckSpec.columns
-        let row = selection / DeckSpec.columns
-        switch direction {
-        case .left:
-            if column > 0 { select(selection - 1) }
-        case .right:
-            if column < DeckSpec.columns - 1 { select(selection + 1) }
-        case .up:
-            if row > 0 { select(selection - DeckSpec.columns) }
-        case .down:
-            if row < DeckSpec.rows - 1 { select(selection + DeckSpec.columns) }
-        @unknown default:
-            break
-        }
+        if let next = DeckSpec.neighbor(of: selection, toward: direction) { select(next) }
     }
 
     private func selectProfile(_ newProfile: Profile) {

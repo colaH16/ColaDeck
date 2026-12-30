@@ -1,4 +1,4 @@
-import Foundation
+import DeckCore
 
 /// A transient decoration. Never contributes to the set of actionable keys.
 struct NeighborFeedback: Equatable, Sendable {
@@ -7,15 +7,11 @@ struct NeighborFeedback: Equatable, Sendable {
     let key: Int
     let phase: Phase
 
-    /// Up to eight surrounding keys, clipped at the 5x3 edges. While locked, only
-    /// visible keys take part, and a hidden origin decorates nothing.
-    func positions(session: ConsoleSession, visible: Set<Int>) -> [Int] {
-        guard session != .unknown, (0..<15).contains(key) else { return [] }
-        let locked = session != .unlocked
-        if locked && !visible.contains(key) { return [] }
-        return (0..<15).filter {
-            $0 != key && abs($0 / 5 - key / 5) <= 1 && abs($0 % 5 - key % 5) <= 1
-                && (!locked || visible.contains($0))
-        }
+    /// While locked, only visible keys take part, and a hidden origin decorates nothing.
+    func positions(session: ConsoleSession, visible: Set<Int>, grid: DeckGrid = .mk2) -> [Int] {
+        guard session != .unknown else { return [] }
+        if session == .unlocked { return grid.neighbors(of: key) }
+        guard visible.contains(key) else { return [] }
+        return grid.neighbors(of: key).filter(visible.contains)
     }
 }

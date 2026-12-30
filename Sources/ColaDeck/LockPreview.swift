@@ -444,8 +444,7 @@ private struct LockPreviewDeck: View {
         VStack(spacing: Self.gap) {
             ForEach(0..<DeckSpec.rows, id: \.self) { row in
                 HStack(spacing: Self.gap) {
-                    ForEach(0..<DeckSpec.columns, id: \.self) { column in
-                        let index = row * DeckSpec.columns + column
+                    ForEach(DeckSpec.grid.keys(inRow: row), id: \.self) { index in
                         slot(index, face: faces[index], image: images[index])
                     }
                 }

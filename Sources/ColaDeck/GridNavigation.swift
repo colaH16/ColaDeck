@@ -180,7 +180,9 @@ struct GridSlotStatus: Equatable {
         if hasDraft { parts.append("저장 안 된 변경 있음") }
         if isUnfinished { parts.append("고르던 동작 있음") }
         if let lockText { parts.append(lockText) }
-        parts.append("\(index / DeckSpec.columns + 1)행 \(index % DeckSpec.columns + 1)열")
+        if let position = DeckSpec.grid.position(of: index) {
+            parts.append("\(position.row + 1)행 \(position.column + 1)열")
+        }
         return parts.joined(separator: ", ")
     }
 

@@ -667,8 +667,8 @@ private struct DeckPreview: View {
         return VStack(spacing: metrics.gap) {
             ForEach(0..<DeckSpec.rows, id: \.self) { row in
                 HStack(spacing: metrics.gap) {
-                    ForEach(0..<DeckSpec.columns, id: \.self) { column in
-                        slot(row * DeckSpec.columns + column, size: metrics.key, lockedSlots: lockedSlots)
+                    ForEach(DeckSpec.grid.keys(inRow: row), id: \.self) { index in
+                        slot(index, size: metrics.key, lockedSlots: lockedSlots)
                     }
                 }
             }

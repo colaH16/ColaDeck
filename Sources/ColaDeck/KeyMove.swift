@@ -9,14 +9,15 @@ enum KeyMove: Equatable {
 extension DeckSpec {
     /// The slot next to `index`, or nil at the edge.
     static func neighbor(of index: Int, toward direction: MoveCommandDirection) -> Int? {
-        let column = index % columns, row = index / columns
+        let step: DeckGrid.Direction
         switch direction {
-        case .left: return column > 0 ? index - 1 : nil
-        case .right: return column < columns - 1 ? index + 1 : nil
-        case .up: return row > 0 ? index - columns : nil
-        case .down: return row < rows - 1 ? index + columns : nil
+        case .left: step = .left
+        case .right: step = .right
+        case .up: step = .up
+        case .down: step = .down
         @unknown default: return nil
         }
+        return grid.neighbor(of: index, toward: step)
     }
 }
 
