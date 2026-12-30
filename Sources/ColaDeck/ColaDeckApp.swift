@@ -2,7 +2,17 @@ import AppKit
 import DeckCore
 import SwiftUI
 
+/// AC-089. The `coladeck` command is a link to this same executable. It must be recognized before
+/// SwiftUI creates the app and its delegate, which would start USB, services and the menu bar.
 @main
+enum ColaDeckMain {
+    @MainActor
+    static func main() {
+        if let command = BackupCommand(arguments: CommandLine.arguments) { command.start() }
+        ColaDeckApp.main()
+    }
+}
+
 struct ColaDeckApp: App {
     @NSApplicationDelegateAdaptor(DeckController.self) private var device
     @Environment(\.openWindow) private var openWindow
