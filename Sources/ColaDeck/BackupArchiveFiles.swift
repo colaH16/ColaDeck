@@ -109,7 +109,7 @@ final class BackupDirectory {
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw BackupArchiveError.storage }
     }
 
-    func bytes(_ name: String) throws -> Data? {
+    func bytes(_ name: String, limit: Int = BackupDocument.limit) throws -> Data? {
         guard BackupOrigin.isComponent(name) else { throw BackupArchiveError.invalid }
         let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else {
@@ -119,7 +119,6 @@ final class BackupDirectory {
         let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        let limit = BackupDocument.limit
         guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit,
               let data = try handle.read(upToCount: limit + 1), data.count == info.st_size
         else { throw BackupArchiveError.invalid }

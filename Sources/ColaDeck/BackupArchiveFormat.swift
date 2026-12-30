@@ -29,23 +29,44 @@ struct BackupDocument: Codable, Equatable {
     private static let protected = Data("ColaDeck1E".utf8)
     private static let saltSize = 16
 
-    func encode() throws -> Data {
-        try payload.validate()
+    /// The JSON of version 1, with every icon inline.
+    func body() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
-        let body = try encoder.encode(self)
-        let data = Self.plain + Data(SHA256.hash(data: body)) + body
+        return try encoder.encode(self)
+    }
+
+    /// Always self-contained. Without icons this is version 1 as before. Otherwise each distinct
+    /// icon is stored once, and everything is compressed; see `BackupIconFormat`.
+    func encode() throws -> Data {
+        try payload.validate()
+        let body = try body()
+        let (stripped, icons) = try BackupIconFormat.split(body)
+        let data: Data
+        if icons.isEmpty {
+            data = Self.plain + Data(SHA256.hash(data: body)) + body
+        } else {
+            data = try BackupIconFormat.encodePortable(stripped, icons: icons)
+        }
         guard data.count <= Self.limit - 64, try Self.decode(data) == self else {
             throw BackupArchiveError.invalid
         }
         return data
     }
 
+    /// Reads self-contained files only. A local snapshot with shared icons is unsupported here, so
+    /// neither an imported nor an encrypted file can make the archive look up its blobs.
     static func decode(_ data: Data) throws -> Self {
+        if data.starts(with: BackupIconFormat.portable) { return try parse(BackupIconFormat.portableBody(data)) }
         guard data.starts(with: plain) else { throw BackupArchiveError.unsupported }
         let body = data.dropFirst(plain.count + SHA256.byteCount)
-        guard data.dropFirst(plain.count).prefix(SHA256.byteCount).elementsEqual(SHA256.hash(data: body)),
-              let result = try? JSONDecoder().decode(Self.self, from: body),
+        guard data.dropFirst(plain.count).prefix(SHA256.byteCount).elementsEqual(SHA256.hash(data: body))
+        else { throw BackupArchiveError.invalid }
+        return try parse(body)
+    }
+
+    static func parse(_ body: Data) throws -> Self {
+        guard let result = try? JSONDecoder().decode(Self.self, from: body),
               (0...253402300799).contains(result.date.timeIntervalSince1970)
         else { throw BackupArchiveError.invalid }
         try result.payload.validate()

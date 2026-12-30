@@ -117,10 +117,18 @@ extension BackupCoordinator {
         guard session() == .unlocked else { throw BackupProblem.locked }
         // Local copies don't need the keychain; ask only after detecting an encrypted envelope.
         let read: BackupRead
-        do { read = try await archive.read(url, password: nil) }
+        // A local automatic snapshot can reference artwork in its source catalog.
+        // Choose the archive by our own two roots, never by a path from the document.
+        let source: BackupArchive
+        if let peer, url.deletingLastPathComponent().standardizedFileURL.path == peer.archive.root.standardizedFileURL.path {
+            source = peer.archive
+        } else {
+            source = archive
+        }
+        do { read = try await source.read(url, password: nil) }
         catch BackupArchiveError.password {
             guard let value = try await password(supplied) else { throw BackupProblem.password }
-            read = try await archive.read(url, password: value)
+            read = try await source.read(url, password: value)
             guard read.passwordAuthenticated else { throw BackupProblem.changed }
         }
         guard let peer, read.payload.board.grid != grid,
