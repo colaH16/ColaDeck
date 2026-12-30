@@ -323,7 +323,8 @@ final class MultiBoardTests: XCTestCase {
         XCTAssertEqual(loaded.slots(page, locked: true), original.slots(page, locked: true))
         XCTAssertEqual(try root()["version"] as? Int, 6)
         let untrusted = try BoardRestore.plan(current: original, backup: loaded, pages: nil, trusted: false)
-        XCTAssertTrue(untrusted.board.multis.isEmpty)
+        XCTAssertEqual(untrusted.board.multis, original.multis, "Only the list of the retained key stays")
+        XCTAssertEqual(untrusted.board.slots(page)[0], original.slots(page)[0])
         XCTAssertNil(untrusted.board.slots(page)[1]?.action)
     }
 

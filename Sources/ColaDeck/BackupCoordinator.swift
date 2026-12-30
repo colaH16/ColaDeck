@@ -50,6 +50,7 @@ final class BackupCoordinator: ObservableObject {
     weak var home: HomeAssistant?
     let defaults: UserDefaults
     let session: () -> ConsoleSession
+    let issues: RestoreIssueTracker
     var available: () -> Bool = { true }
     var didRestore: (BackupGeneral, BackupGeneral) -> Void = { _,_ in }
     @Published private(set) var options: BackupOptions
@@ -103,6 +104,7 @@ final class BackupCoordinator: ObservableObject {
         self.grid = grid
         self.defaults = defaults
         self.session = session
+        issues = RestoreIssueTracker(defaults: defaults, grid: grid)
         let saved = BackupOptions.read(defaults, grid: grid)
         options = saved
         localFailure = defaults.string(forKey: grid.backupKey(Self.localErrorKey))
@@ -119,6 +121,7 @@ final class BackupCoordinator: ObservableObject {
         }
         self.model = model
         resumeSettings(for: model)
+        issues.follow(model)
         model.onStored = { [weak self] in self?.capture($0) }
         model.onRecovered = { [weak self, weak model] in
             guard let self, let model else { return }

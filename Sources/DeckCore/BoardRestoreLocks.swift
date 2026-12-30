@@ -139,7 +139,52 @@ struct RestoreLocks {
     }
 }
 
+extension Board {
+    /// Guard the normal route to previously dormant keys as well as the lock-screen route.
+    func opensNewRoute(since previous: Board, to keys: [UUID: [Int: Entry]]) -> Bool {
+        guard !keys.isEmpty else { return false }
+        return [false, true].contains { locked in
+            let protected = Set(keys.compactMap { id, entries in
+                !locked || entries.values.contains(where: { $0.hasLockGrant }) ? id : nil
+            })
+            guard !protected.isEmpty else { return false }
+            return addsRoute(since: previous, to: protected, locked: locked)
+        }
+    }
+
+    private func addsRoute(since previous: Board, to protected: Set<UUID>, locked: Bool) -> Bool {
+        let known = previous.restoreRoutes(locked: locked)
+        var changed = Set<UUID>()
+        var children: [UUID: [UUID]] = [:]
+        for (folder, links) in restoreRoutes(locked: locked) {
+            if !links.isSubset(of: known[folder] ?? []) { changed.insert(folder) }
+            for link in links { children[link.page, default: []].append(folder) }
+        }
+        var queue = Array(changed)
+        while let id = queue.popLast() {
+            for child in children[id] ?? [] where changed.insert(child).inserted { queue.append(child) }
+        }
+        return !changed.isDisjoint(with: protected)
+    }
+}
+
 extension Entry {
+    /// For comparing definitions. The visibility of navigation keys is derived, so it does not count.
+    var withoutLockGrants: Entry {
+        var entry = self
+        entry.revokeLockGrants()
+        entry.visible = false
+        return entry
+    }
+
+    var hasLockGrant: Bool {
+        var entry = self
+        if entry.serviceLocked == false { entry.serviceLocked = nil } // Same as absent.
+        var revoked = entry
+        revoked.revokeLockGrants()
+        return revoked != entry
+    }
+
     /// Ends every permission for the lock screen. `Board` derives the visibility of navigation keys.
     mutating func revokeLockGrants() {
         if kind == .regular { visible = false }

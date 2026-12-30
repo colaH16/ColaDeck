@@ -63,8 +63,8 @@ extension BackupCoordinator {
         }
         try check()
         await finishWrites()
-        let next = try await Task.detached(priority: .userInitiated) {
-            try preview.append(to: before, home: mapping).board
+        let plan = try await Task.detached(priority: .userInitiated) {
+            try preview.append(to: before, home: mapping)
         }.value
         try check()
         let payload = BackupPayload(board: before, settings: BackupGeneral(defaults, grid: grid))
@@ -74,8 +74,13 @@ extension BackupCoordinator {
         guard current == preview.bytes else { throw BackupProblem.changed }
         try check()
         installing = true
-        do { defer { installing = false }; try model.restoreBoard(next, replacing: before) }
+        do { defer { installing = false }; try model.restoreBoard(plan.board, replacing: before) }
+        // The paths of a shared file are never looked up.
+        let keys = RestoreKeyResult.list(plan.issues, in: plan.board)
+        issues.follow(model)
+        issues.record(targets: [], keys: keys)
         message = "공유 파일의 페이지를 추가했습니다."
+            + (keys.isEmpty ? "" : " " + RestoreOutcome.summary(targets: [], keys: keys))
         endRestore()
         capture(model.layout, force: true)
     }

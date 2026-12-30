@@ -1,16 +1,39 @@
 import Foundation
 
+/// A key whose backup definition could not be restored completely.
+public struct RestoreIssue: Sendable, Equatable {
+    /// The page or folder in the planned board.
+    public let panel: UUID
+    /// Zero-based.
+    public let index: Int
+    /// Whether the current key stays as it is. Otherwise what is safe of the backup's key is restored.
+    public let retained: Bool
+    /// What the backup's key lost.
+    public let fields: [String]
+}
+
+/// A full replacement would lose or expose current keys. Adding the backup's pages instead is safe.
+public enum RestoreConflict: Error {
+    case unsafeReplacement
+}
+
 /// A preview and the exact board to install after confirmation. Planning never runs an action.
 /// AC-058. The caller establishes trust independently of any identifiers in the backup.
 public struct BoardRestore: Sendable {
     public let board: Board
     public let summary: String
-    public let warnings: [String]
+    public var warnings: [String] { generalWarnings + keyWarnings }
+    public let generalWarnings: [String]
+    public private(set) var keyWarnings: [String] = []
     public let displayChanges: [String]
     public let dynamicChanges: [String]
     public let executionChanges: [String]
+    public private(set) var issues: [RestoreIssue] = []
 
     /// nil replaces the board, an empty set leaves it alone, other sets append in backup order.
+    ///
+    /// When replacing, a key that would lose part of its definition leaves the whole current key in the same
+    /// slot of the same panel. Throws `RestoreConflict` if that is ambiguous or cannot be done safely.
     ///
     /// `trusted` means a receipt on this Mac, and is the only way to restore lock grants.
     /// `allowPersonalActions` means that the user proved or claimed ownership of the backup. It restores
@@ -24,7 +47,7 @@ public struct BoardRestore: Sendable {
         let keepsActions = trusted || allowPersonalActions
         let current = try current.validated(), source = try backup.validated()
         if let pages, pages.isEmpty {
-            return BoardRestore(board: current, summary: "현재 배치를 유지합니다.", warnings: [],
+            return BoardRestore(board: current, summary: "현재 배치를 유지합니다.", generalWarnings: [],
                                 displayChanges: [], dynamicChanges: [], executionChanges: [])
         }
         // AC-071. Build the selected graph from the stored 15 slots, then
@@ -69,6 +92,7 @@ public struct BoardRestore: Sendable {
         }
         var lists: [MultiAction] = []
         var listIDs: [UUID: UUID] = [:]
+        var excluded: [UUID: String] = [:]
         for list in backup.multis where graph.lists.contains(list.id) {
             if let target = list.destination, graph.panels[target] == nil {
                 warnings.append("다중 동작 ‘\(list.name)’ 전체 제외 · 목적지 ‘\(backup.pageLabel(target))’ 미선택")
@@ -80,7 +104,9 @@ public struct BoardRestore: Sendable {
                     targets.append(label)
                 }
                 if !targets.isEmpty {
-                    warnings.append("다중 동작 ‘\(list.name)’ 전체 제외 · 다시 지정 필요 (\(targets.joined(separator: ", ")))")
+                    let warning = "다중 동작 ‘\(list.name)’ 전체 제외 · 다시 지정 필요 (\(targets.joined(separator: ", ")))"
+                    warnings.append(warning)
+                    excluded[list.id] = warning
                     continue
                 }
             }
@@ -123,13 +149,37 @@ public struct BoardRestore: Sendable {
         var locks = RestoreLocks(current: current, backup: backup, copying: appending, trusted: trusted,
                                  crossModel: crossModel, display: allowDisplay, dynamic: allowDynamic, execution: allowExecution)
         var panels: [Board.Panel] = []
+        var issues: [RestoreIssue] = []
+        var keyWarnings: [String] = []
+        let existing: [UUID: Board.Panel] = appending ? [:] : Dictionary(uniqueKeysWithValues: current.restorePanels.map { ($0.id, $0) })
+        var retained: [UUID: [Int: Entry]] = [:]
+        var incomplete: [Entry] = []
         for panel in backup.restorePanels {
             guard let copy = graph.panels[panel.id] else { continue }
             let label = names[copy] ?? backup.pageLabel(panel.id)
             var slots = panel.slots
             for (index, slot) in slots.enumerated() {
-                guard var entry = slot else { continue }
+                guard let original = slot else { continue }
+                var entry = original
                 let place = "\(label) · \(index + 1)번"
+                if let key = existing[panel.id]?.slots[index] {
+                    var probe = original
+                    let lost = try probe.relink(panels: graph.panels, lists: listIDs, trusted: keepsActions, listNames: listNames)
+                    if !lost.isEmpty {
+                        // A page is not the folder with its ID, and a folder needs exactly one back key.
+                        guard current.pages.contains(panel.id) == backup.pages.contains(panel.id),
+                              (key.kind == .back) == (original.kind == .back) else {
+                            throw RestoreConflict.unsafeReplacement
+                        }
+                        slots[index] = key
+                        incomplete.append(original.withoutLockGrants)
+                        retained[panel.id, default: [:]][index] = key
+                        issues.append(RestoreIssue(panel: copy, index: index, retained: true, fields: lost))
+                        let title = key.tile.firstCaption.map { " ‘\($0)’" } ?? ""
+                        keyWarnings.append("\(place)\(title) · 현재 키 유지 · 백업 키 제외 (\(lost.joined(separator: ", ")))")
+                        continue
+                    }
+                }
                 // Trusted storage is dormant. Restoring it to a live slot
                 // (including a shared folder) must recheck all lock grants.
                 if !trusted || index < current.grid.keyCount {
@@ -138,17 +188,58 @@ public struct BoardRestore: Sendable {
                 let lost = try entry.relink(panels: graph.panels, lists: listIDs, trusted: keepsActions, listNames: listNames)
                 if !lost.isEmpty {
                     let title = entry.tile.firstCaption.map { " ‘\($0)’" } ?? ""
-                    warnings.append("\(place)\(title) · 다시 지정 필요 (\(lost.joined(separator: ", ")))")
+                    keyWarnings.append("\(place)\(title) · 다시 지정 필요 (\(lost.joined(separator: ", ")))")
+                    issues.append(RestoreIssue(panel: copy, index: index, retained: false, fields: lost))
+                    if !appending { incomplete.append(original.withoutLockGrants) }
                 }
                 slots[index] = entry
             }
-            panels.append(Board.Panel(id: copy, slots: slots, name: panel.name, source: keepsActions ? panel.source : nil))
+            // Retained presets need the climate that they were made for.
+            let climate = keepsActions ? panel.source : retained[panel.id].flatMap { _ in existing[panel.id]?.source }
+            panels.append(Board.Panel(id: copy, slots: slots, name: panel.name, source: climate))
+        }
+
+        var needed = Set<UUID>()
+        for key in retained.values.flatMap(\.values) {
+            for case let .multi(id)? in [key.action, key.longAction] { needed.insert(id) }
+        }
+        for list in current.multis where needed.contains(list.id) {
+            if listIDs[list.id] != nil {
+                // Keys from the backup run the list with this ID, so it must not turn into another one.
+                guard lists.contains(list) else { throw RestoreConflict.unsafeReplacement }
+                continue
+            }
+            lists.append(list)
+            if let warning = excluded[list.id], let index = warnings.firstIndex(of: warning) { warnings.remove(at: index) }
+            warnings.append("다중 동작 ‘\(list.name)’ · 유지하는 키에 필요하여 현재 내용을 유지합니다.")
+        }
+        if !retained.isEmpty {
+            warnings.append("유지하는 키는 현재의 동작과 권한을 그대로 둡니다. 잠금 페이지는 모두 꺼지므로 필요하면 다시 켜세요.")
         }
 
         let order = roots.compactMap { graph.panels[$0] }
-        var board = try (appending ? current : backup).restoring(
-            panels, pages: order, names: names, locked: locks.lockedPages, start: locks.start,
-            lists: lists, appending: appending)
+        var board: Board
+        do {
+            board = try (appending ? current : backup).restoring(
+                panels, pages: order, names: names, locked: locks.lockedPages, start: locks.start,
+                lists: lists, appending: appending)
+        } catch {
+            // Such as a retained key that opens a folder missing from the backup, or closes a cycle.
+            if retained.isEmpty { throw error }
+            throw RestoreConflict.unsafeReplacement
+        }
+        if !retained.isEmpty {
+            guard !board.opensNewRoute(since: current, to: retained) else { throw RestoreConflict.unsafeReplacement }
+            try board.checkRetainedReferences(retained, against: current, original: existing)
+        }
+        // The same key elsewhere was probably moved. It must not vanish while only its remains are restored.
+        if !incomplete.isEmpty {
+            for panel in existing.values {
+                for (index, slot) in panel.slots.enumerated() where retained[panel.id]?[index] == nil {
+                    if let key = slot, incomplete.contains(key.withoutLockGrants) { throw RestoreConflict.unsafeReplacement }
+                }
+            }
+        }
         // Hiding an intermediate page can make a relative navigation key skip
         // straight to a page outside both compared routes. Never activate it.
         // Mapping servers hides keys too, so compare with the routes from before it.
@@ -156,14 +247,14 @@ public struct BoardRestore: Sendable {
             try board.setLockedStart(nil)
             warnings.append("잠금 페이지 순서가 바뀌어 예상하지 못한 페이지가 열릴 수 있어 잠금 시작을 껐습니다.")
         }
-        let summary: String
+        var summary: String
         if appending {
             let titles = order.map(board.pageLabel).joined(separator: ", ")
             summary = "페이지 \(order.count)개 추가 (\(titles)) · 폴더 \(panels.count - order.count)개와 다중 동작 \(lists.count)개 독립 복사 · 기존 항목 삭제 없음"
         } else {
             let removed = Set(current.pages).subtracting(order).count
             let removedFolders = Set(current.folderIDs).subtracting(board.folderIDs).count
-            let removedLists = Set(current.multis.map(\.id)).subtracting(listIDs.keys).count
+            let removedLists = Set(current.multis.map(\.id)).subtracting(lists.map(\.id)).count
             let oldPanels = Dictionary(uniqueKeysWithValues: current.restorePanels.map { ($0.id, $0.slots) })
             let newPanels = Dictionary(uniqueKeysWithValues: board.restorePanels.map { ($0.id, $0.slots) })
             var deleted = 0, updated = 0, added = 0
@@ -183,9 +274,14 @@ public struct BoardRestore: Sendable {
             잠금 페이지 \(current.lockedPages.count) → \(board.lockedPages.count)개 · 잠금 중 도달 \(current.reachableLockedPages.count) → \(board.reachableLockedPages.count)개
             시작 페이지 \(board.pageLabel(board.normalStart)) · 잠금 시작 \(board.activeLockedStart.map(board.pageLabel) ?? "없음")
             """
+            if !issues.isEmpty {
+                let kept = issues.filter(\.retained).count
+                summary += "\n현재 키 유지 \(kept)개 · 다시 지정 필요 \(issues.count - kept)개"
+            }
         }
-        return BoardRestore(board: board, summary: summary, warnings: warnings, displayChanges: locks.displayChanges,
-                            dynamicChanges: locks.dynamicChanges, executionChanges: locks.executionChanges)
+        return BoardRestore(board: board, summary: summary, generalWarnings: warnings, keyWarnings: keyWarnings, displayChanges: locks.displayChanges,
+                            dynamicChanges: locks.dynamicChanges, executionChanges: locks.executionChanges,
+                            issues: issues)
     }
 }
 
@@ -224,6 +320,38 @@ private struct RestoreGraph {
 }
 
 extension Board {
+    /// A matching ID alone cannot guarantee that a retained key still opens the same contents.
+    /// Follow both gestures and multi destinations once, including shared or cyclic page routes.
+    fileprivate func checkRetainedReferences(_ retained: [UUID: [Int: Entry]], against current: Board,
+                                              original: [UUID: Panel]) throws {
+        let restored = Dictionary(uniqueKeysWithValues: restorePanels.map { ($0.id, $0) })
+        var pending = retained.values.flatMap { $0.values }
+        var seenPanels = Set<UUID>()
+        var seenLists = Set<UUID>()
+        while let entry = pending.popLast() {
+            if entry.kind == .next || entry.kind == .previous {
+                guard current.pages == pages else { throw RestoreConflict.unsafeReplacement }
+            }
+            var destinations = entry.child.map { [$0] } ?? []
+            for action in [entry.action, entry.longAction] {
+                switch action {
+                case .previousPage, .nextPage:
+                    // Shared folders can resolve the same relative key from multiple roots.
+                    guard current.pages == pages else { throw RestoreConflict.unsafeReplacement }
+                case .folder(let id): destinations.append(id)
+                case .multi(let id) where seenLists.insert(id).inserted:
+                    guard let list = current.multi(id), multi(id) == list else { throw RestoreConflict.unsafeReplacement }
+                    if let destination = list.destination { destinations.append(destination) }
+                default: break
+                }
+            }
+            for id in destinations where seenPanels.insert(id).inserted {
+                guard let prior = original[id], restored[id] == prior else { throw RestoreConflict.unsafeReplacement }
+                pending.append(contentsOf: prior.slots.compactMap { $0 })
+            }
+        }
+    }
+
     /// The entities used on each Home Assistant server: by actions, presets, displayed values, preset
     /// folders and multi-action steps, including those that no key leads to. For choosing a `homeMapping`.
     public var restoreHomeSources: [UUID: Set<String>] {

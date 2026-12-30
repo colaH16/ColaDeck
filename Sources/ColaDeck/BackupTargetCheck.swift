@@ -6,7 +6,7 @@ import Foundation
 enum BackupTargetCheck {
     // Never occupy an interactive key press's probe. A stalled volume cannot queue
     // more work for the same path on every preview or confirmation.
-    private static let probe = PathProbe()
+    static let probe = PathProbe()
 
     static func warnings(in board: Board) -> [String] {
         warnings(in: board, inspect: available)

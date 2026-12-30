@@ -57,12 +57,21 @@ struct RestorePreview {
 
     var personal = false
     var mappedDestination: RestoreDestination?
-    var targets: [String] = []
+    /// Only the added pages, folders and multi-actions can have new issues.
+    var appending = false
+    /// The local targets that could not be verified when the user compared. Checked again before applying.
+    var targets: [RestoreTargetResult] = []
 
-    func targetWarnings() -> [String] {
+    /// Never looks up paths from a file that the user has not vouched for.
+    func checkTargets() -> [RestoreTargetResult] {
         guard file.trusted || personal, before.board != after.board else { return [] }
-        return BackupTargetCheck.warnings(in: after.board)
+        return BackupTargetCheck.results(in: after.board, addedTo: appending ? before.board : nil)
     }
+
+    var keyResults: [RestoreKeyResult] { RestoreKeyResult.list(plan?.issues ?? [], in: after.board) }
+    var outcomeSummary: String { RestoreOutcome.summary(targets: targets, keys: keyResults) }
+
+    var planWarnings: [String] { plan?.generalWarnings ?? [] }
 
     var summary: String { repair?.summary ?? plan?.summary ?? "" }
     var confirmationDetails: String {
@@ -91,7 +100,8 @@ struct RestorePreview {
         let settings = before.settings.replacing(choice.groups.intersection(supported), from: file.payload.settings)
         return Self(url: url, file: file, before: before,
                     after: BackupPayload(board: result.board, settings: settings), plan: result, repair: nil,
-                    personal: personal, mappedDestination: mapping.isEmpty ? nil : choice.home.destination)
+                    personal: personal, mappedDestination: mapping.isEmpty ? nil : choice.home.destination,
+                    appending: choice.scope == .selected)
     }
 
     static func damaged(url: URL, file: BackupRead, before: BackupPayload, store: BoardStore,
@@ -147,8 +157,8 @@ extension BackupCoordinator {
             }
             catch { throw BackupProblem.protection }
         }
-        let warnings = await Task.detached(priority: .userInitiated) { preview.targetWarnings() }.value
-        guard warnings == preview.targets else { throw BackupProblem.changed }
+        let targets = await Task.detached(priority: .userInitiated) { preview.checkTargets() }.value
+        guard targets == preview.targets else { throw BackupProblem.changed }
         guard preview.repair != nil || BackupPreferenceRepair.damagedGroups(in: defaults, grid: grid).isEmpty else {
             throw BackupProblem.settings
         }
@@ -171,7 +181,10 @@ extension BackupCoordinator {
             }
             didRestore(preview.before.settings, preview.after.settings)
         }
-        message = preview.repair == nil ? "선택한 항목을 복원했습니다." : "손상된 원본을 보관하고 복구한 배치를 확인했습니다."
+        issues.follow(model)
+        issues.record(targets: preview.targets, keys: preview.keyResults)
+        message = (preview.repair == nil ? "선택한 항목을 복원했습니다." : "손상된 원본을 보관하고 복구한 배치를 확인했습니다.")
+            + (preview.outcomeSummary.isEmpty ? "" : " " + preview.outcomeSummary)
         endRestore()
         capture(model.layout, force: true)
     }

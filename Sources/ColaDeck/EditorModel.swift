@@ -2602,6 +2602,32 @@ extension EditorModel {
         }
     }
 
+    /// Selects a key that a restore left to check, on any page or in any folder. Runs and saves nothing,
+    /// and refuses rather than dropping an unfinished choice.
+    @discardableResult
+    func openRestoredKey(_ slot: EditorSlot) -> Bool {
+        guard !isProtected else {
+            status = protectedStatus
+            return false
+        }
+        guard layout.contains(slot.page), layout.slots(slot.page).indices.contains(slot.index) else {
+            return reject("그사이 키가 바뀌었습니다. 목록에서 다시 고르세요.")
+        }
+        guard incompleteSlot == nil || incompleteSlot == slot else {
+            return reject("고르던 동작을 먼저 정하거나 취소하세요.")
+        }
+        switch navigationInput() {
+        case .composing, .recording: return reject("진행 중인 입력을 마친 뒤 다시 시도하세요.")
+        case .text: guard finishTextInput() else { return reject("진행 중인 입력을 마친 뒤 다시 시도하세요.") }
+        case .idle: break
+        }
+        if preview { selectProfile(.normal) }
+        reveal(slot)
+        guard page == slot.page, selection == slot.index else { return reject("키를 열 수 없습니다.") }
+        status = EditorStatus(kind: .info, text: "\(location(slot)): 복원한 동작과 표시를 확인하세요.")
+        return true
+    }
+
     func repairBoard(_ plan: BoardRepair, check: () throws -> Void) throws {
         guard canAcceptBackup, diagnostic != nil else { throw BackupProblem.changed }
         let restored = try store.applyRepair(plan, check: check)

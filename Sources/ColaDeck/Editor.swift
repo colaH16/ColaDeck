@@ -213,10 +213,12 @@ struct Editor: View {
     @ViewBuilder private var board: some View {
         PageControls(model: model, home: device.home)
         Divider()
-        EditBar(model: model, session: session)
+        EditBar(model: model, session: session,
+                issues: (model.grid == .mk2 ? device.backups : device.d200Backups).issues)
         Divider()
         HStack(spacing: 0) {
-            DeckPreview(sources: sources, model: model, link: $grid)
+            DeckPreview(sources: sources, model: model,
+                        issues: (model.grid == .mk2 ? device.backups : device.d200Backups).issues, link: $grid)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             InspectorView(home: device.home, sources: sources, model: model, modeSwitch: $session.modeSwitch,
@@ -489,6 +491,7 @@ private struct DeckPreview: View {
     /// Observed only by the keys that show something live.
     let sources: PreviewSources
     @ObservedObject var model: EditorModel
+    @ObservedObject var issues: RestoreIssueTracker
     @Binding var link: GridLink
     @State private var dropTarget: Int?
     /// Aimed with the keyboard. May be outdated; see `activeMove`.
@@ -762,6 +765,13 @@ private struct DeckPreview: View {
             SlotLinks(model: model, index: index)
             clipActions(at: index)
             KeyMoveActions(model: model, source: index) { voiceFocus = model.selection }
+        }
+        .overlay(alignment: .topLeading) {
+            if !model.preview && !model.isProtected && issues.slots.contains(EditorSlot(page: model.page, index: index)) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange).padding(4).background(.black.opacity(0.8), in: Circle())
+                    .padding(6).allowsHitTesting(false).accessibilityLabel("복원 확인 필요")
+            }
         }
         .accessibilityFocused($voiceFocus, equals: index)
         .contextMenu {

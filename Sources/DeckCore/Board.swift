@@ -831,14 +831,21 @@ public struct Board: Codable, Equatable, Sendable {
     var restorePanels: [Panel] { panels }
 
     /// A graph of possible entrances, without enumerating every path through shared folders.
-    var restoreEntrances: [UUID: Set<FolderReference>] {
+    var restoreEntrances: [UUID: Set<FolderReference>] { restoreRoutes(locked: true) }
+
+    func restoreRoutes(locked: Bool) -> [UUID: Set<FolderReference>] {
+        let destinations = Dictionary(uniqueKeysWithValues: multis.compactMap { list in
+            list.folder.map { (list.id, $0) }
+        })
         let targets = Dictionary(uniqueKeysWithValues: panels.map { ($0.id, $0) })
         var result: [UUID: Set<FolderReference>] = [:]
         for panel in panels {
             for (index, entry) in panel.slots.prefix(grid.keyCount).enumerated() {
                 for hold in [false, true] {
-                    guard let id = entry?.link(longPress: hold), let target = targets[id],
-                          Self.opensWhileLocked(entry, target, longPress: hold, grid: grid) else { continue }
+                    let direct = entry?.link(longPress: hold)
+                    let viaList = locked ? nil : entry?.multi(longPress: hold).flatMap { destinations[$0] }
+                    guard let id = direct ?? viaList, let target = targets[id],
+                          !locked || Self.opensWhileLocked(entry, target, longPress: hold, grid: grid) else { continue }
                     result[id, default: []].insert(FolderReference(page: panel.id, index: index, isLong: hold))
                 }
             }

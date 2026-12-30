@@ -7,6 +7,7 @@ import SwiftUI
 struct EditBar: View {
     @ObservedObject var model: EditorModel
     @ObservedObject var session: EditorSession
+    let issues: RestoreIssueTracker
 
     var body: some View {
         let count = model.unsavedLocations.count
@@ -16,6 +17,7 @@ struct EditBar: View {
             button("다시 실행", symbol: "arrow.uturn.forward", keys: "⇧⌘Z", target: session.redoTarget(in: model),
                    command: .redo)
             Spacer(minLength: 8)
+            RestoreIssueBadge(tracker: issues, model: model)
             Button { session.startReview() } label: {
                 Label(count == 0 ? "저장 안 된 입력 없음" : "저장 안 됨 \(count)곳",
                       systemImage: count == 0 ? "checkmark.circle" : "pencil.circle.fill")

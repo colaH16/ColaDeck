@@ -113,7 +113,7 @@ final class BoardRestoreTests: XCTestCase {
         try backup.set(entry, at: 0, on: page)
         try backup.set(key(.local(.url("https://example.com"))), at: 1, on: page)
         try backup.setPageLocked(page, enabled: true)
-        let plan = try BoardRestore.plan(current: backup, backup: backup, pages: nil, trusted: false,
+        let plan = try BoardRestore.plan(current: Board(first: []), backup: backup, pages: nil, trusted: false,
                                          allowDisplay: true, allowDynamic: true, allowExecution: true)
         XCTAssertNil(plan.board.activeLockedStart)
         XCTAssertTrue(plan.board.multis.isEmpty)

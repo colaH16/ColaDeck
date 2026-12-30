@@ -158,7 +158,14 @@ struct BatteryLockTests {
             let foreign = try BoardRestore.plan(current: current, backup: backup, pages: pages,
                                                  trusted: false, allowDisplay: true, allowDynamic: true)
             let destination = try #require(foreign.board.pages.last)
-            #expect(foreign.board.slots(destination)[0]?.battery?.showLocked != true)
+            if pages == nil {
+                // The current battery rule stays intact. No grant is taken from the incoming device.
+                #expect(foreign.board.slots(destination)[0] == entry)
+                #expect(foreign.issues.first?.retained == true)
+                #expect(foreign.board.activeLockedStart == nil && foreign.board.lockedPages.isEmpty)
+            } else {
+                #expect(foreign.board.slots(destination)[0]?.battery == nil)
+            }
         }
     }
 }

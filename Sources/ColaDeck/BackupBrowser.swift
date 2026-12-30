@@ -20,6 +20,8 @@ struct BackupBrowser: View {
     @State private var acceptImpact = false
     @State private var preview: RestorePreview?
     @State private var warning: String?
+    /// The backup cannot replace this layout safely, but its pages can still be added.
+    @State private var conflict = false
     @State private var busy = false
     @State private var applying = false
     @State private var confirming = false
@@ -62,7 +64,9 @@ struct BackupBrowser: View {
                 if busy { ProgressView().controlSize(.small) }
                 if let warning {
                     Text(warning).foregroundStyle(.orange).font(.callout)
-                    if file != nil, let url {
+                    if conflict {
+                        Button("페이지 추가로 바꾸기") { choice.scope = .selected }.disabled(busy)
+                    } else if file != nil, let url {
                         Button("다시 비교") { Task { await load(url, retry: true) } }.disabled(busy)
                     }
                 }
@@ -107,7 +111,8 @@ struct BackupBrowser: View {
         } message: {
             if let chosenSetting { Text(route + "\n" + chosenSetting.summary + "\n손상된 설정 원본을 별도로 보관합니다.") }
             else if let preview {
-                Text(route + "\n" + preview.summary + (repairing
+                let lines = [route, preview.summary, preview.outcomeSummary].filter { !$0.isEmpty }
+                Text(lines.joined(separator: "\n") + (repairing
                      ? "\n손상 원본을 보관하고 확인한 범위만 복구합니다."
                      : "\n먼저 현재 배치를 보호 사본으로 보관합니다." + preview.confirmationDetails))
             }
@@ -197,10 +202,8 @@ struct BackupBrowser: View {
                         }
                         if let source = repair.source { sourceInfo(source, file.payload.board) }
                     }
-                    if let plan = preview.plan {
-                        ForEach(Array(plan.warnings.enumerated()), id: \.offset) { Text($0.element).foregroundStyle(.orange) }
-                    }
-                    ForEach(Array(preview.targets.enumerated()), id: \.offset) { Text($0.element).foregroundStyle(.orange) }
+                    ForEach(Array(preview.planWarnings.enumerated()), id: \.offset) { Text($0.element).foregroundStyle(.orange) }
+                    RestoreOutcomeRows(preview: preview)
                 }
                 if let plan = preview.plan, file.trusted, choice.home.sources.isEmpty {
                     grants("잠금 중 키 표시", plan.displayChanges, $choice.display)
@@ -318,7 +321,7 @@ struct BackupBrowser: View {
         if panel.runModal() == .OK, let url = panel.url { Task { await load(url) } }
     }
 
-    private func invalidate() { preview = nil; acceptImpact = false; revision = UUID() }
+    private func invalidate() { preview = nil; acceptImpact = false; conflict = false; revision = UUID() }
 
     private func load(_ url: URL, retry: Bool = false) async {
         guard !busy else { return }
@@ -370,7 +373,7 @@ struct BackupBrowser: View {
                 var item = try repair
                     ? RestorePreview.damaged(url: url, file: file, before: before, store: store, source: selected, full: replace)
                     : RestorePreview.normal(url: url, file: file, before: before, choice: options)
-                item.targets = item.targetWarnings()
+                item.targets = item.checkTargets()
                 return item
             }.value
             guard revision == id, !Task.isCancelled else { return }
@@ -378,7 +381,8 @@ struct BackupBrowser: View {
             inspected = id
         } catch {
             guard revision == id else { return }
-            warning = "이 범위로는 복원할 수 없습니다. 백업과 참조 대상을 확인하세요."
+            conflict = error is RestoreConflict && !repair && options.scope == .full
+            warning = RestoreOutcome.comparisonFailure(error)
         }
     }
 
