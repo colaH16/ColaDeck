@@ -14,12 +14,16 @@ public struct BoardRestore: Sendable {
     public static func plan(current: Board, backup: Board, pages: Set<UUID>?, trusted: Bool,
                             allowDisplay: Bool = false, allowDynamic: Bool = false,
                             allowExecution: Bool = false) throws -> BoardRestore {
-        let current = try current.validated(), backup = try backup.validated()
+        let current = try current.validated(), source = try backup.validated()
         if let pages, pages.isEmpty {
             return BoardRestore(board: current, summary: "현재 배치를 유지합니다.", warnings: [],
                                 displayChanges: [], dynamicChanges: [], executionChanges: [])
         }
+        // AC-071. Build the selected graph from the stored 15 slots, then
+        // validate it for the target. A nonselected page must not block import.
         let appending = pages != nil
+        let crossModel = current.grid != source.grid
+        let backup = try appending ? source : source.forGrid(current.grid)
         let roots = backup.pages.filter { pages?.contains($0) ?? true }
         guard pages == nil || roots.count == pages?.count else { throw BoardError.unknownPage }
         var warnings: [String] = []
@@ -68,7 +72,7 @@ public struct BoardRestore: Sendable {
         }
 
         var locks = RestoreLocks(current: current, backup: backup, copying: appending, trusted: trusted,
-                                 display: allowDisplay, dynamic: allowDynamic, execution: allowExecution)
+                                 crossModel: crossModel, display: allowDisplay, dynamic: allowDynamic, execution: allowExecution)
         var panels: [Board.Panel] = []
         for panel in backup.restorePanels {
             guard let copy = graph.panels[panel.id] else { continue }
@@ -77,7 +81,11 @@ public struct BoardRestore: Sendable {
             for (index, slot) in slots.enumerated() {
                 guard var entry = slot else { continue }
                 let place = "\(label) · \(index + 1)번"
-                locks.filter(&entry, panel: panel.id, index: index, place: place)
+                // Trusted storage is dormant. Restoring it to a live slot
+                // (including a shared folder) must recheck all lock grants.
+                if !trusted || index < current.grid.keyCount {
+                    locks.filter(&entry, panel: panel.id, index: index, place: place)
+                }
                 let lost = try entry.relink(panels: graph.panels, lists: listIDs, trusted: trusted)
                 if !lost.isEmpty { warnings.append("\(place) · 다시 지정 필요 (\(lost.joined(separator: ", ")))") }
                 slots[index] = entry
@@ -165,7 +173,7 @@ private extension MultiCommand {
     }
 }
 
-private extension MultiAction {
+extension MultiAction {
     func restoredCopy(_ panels: [UUID: UUID]) throws -> MultiAction {
         var ids: [UUID: UUID] = [:]
         let steps = try steps.map { source -> MultiStep in
@@ -192,7 +200,7 @@ private extension MultiAction {
     }
 }
 
-private extension Entry {
+extension Entry {
     mutating func relink(panels: [UUID: UUID], lists: [UUID: UUID], trusted: Bool) throws -> [String] {
         func remap(_ action: KeyAction?) throws -> KeyAction? {
             switch action {

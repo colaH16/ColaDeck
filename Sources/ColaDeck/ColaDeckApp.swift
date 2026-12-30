@@ -5,7 +5,6 @@ import SwiftUI
 @main
 struct ColaDeckApp: App {
     @NSApplicationDelegateAdaptor(DeckController.self) private var device
-    private var editor: EditorModel { device.editor }
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -13,9 +12,8 @@ struct ColaDeckApp: App {
         let _ = device.menuBar.onOpenEditor { [openWindow] in openWindow(id: "editor") }
 
         Window("ColaDeck", id: "editor") {
-            Editor(model: editor, device: device, session: device.editorSession)
+            EditorWindow(workspace: device.workspace, device: device)
                 .frame(minWidth: 960, minHeight: 640)
-                .environment(\.multiTester, device.multiTest)
                 .background(EditorWindowAnchor(menuBar: device.menuBar).frame(width: 0, height: 0))
         }
         .defaultSize(width: 1040, height: 690)

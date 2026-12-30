@@ -24,8 +24,8 @@ struct BackupOptions: Codable, Equatable {
                      folderDays: externalDays, encrypted: encrypted)
     }
 
-    static func read(_ defaults: UserDefaults) -> Self {
-        guard let data = defaults.data(forKey: key),
+    static func read(_ defaults: UserDefaults, grid: DeckGrid = .mk2) -> Self {
+        guard let data = defaults.data(forKey: grid.backupKey(key)),
               let saved = try? JSONDecoder().decode(Self.self, from: data), saved.valid else { return Self() }
         return saved
     }
@@ -45,6 +45,8 @@ struct BackupWarningClock {
 @MainActor
 final class BackupCoordinator: ObservableObject {
     let archive: BackupArchive
+    let grid: DeckGrid
+    weak var peer: BackupCoordinator?
     let defaults: UserDefaults
     let session: () -> ConsoleSession
     var available: () -> Bool = { true }
@@ -56,22 +58,22 @@ final class BackupCoordinator: ObservableObject {
     private static let folderErrorKey = "ColaDeck.backup.folderFailures"
     private static let pendingManual = "ColaDeck.backup.pendingManual"
     private var retryManual: Bool {
-        get { defaults.bool(forKey: Self.pendingManual) }
-        set { defaults.set(newValue, forKey: Self.pendingManual) }
+        get { defaults.bool(forKey: grid.backupKey(Self.pendingManual)) }
+        set { defaults.set(newValue, forKey: grid.backupKey(Self.pendingManual)) }
     }
     private static let manualError = "수동 백업을 저장하지 못했습니다."
     @Published private(set) var localFailure: String? {
         didSet {
-            if localFailure != oldValue { defaults.set(localFailure, forKey: Self.localErrorKey) }
+            if localFailure != oldValue { defaults.set(localFailure, forKey: grid.backupKey(Self.localErrorKey)) }
         }
     }
     @Published private(set) var exportFailure: String?
     @Published private(set) var exporting = Set<URL>()
     private func reportExport(_ failure: String?, for folder: URL) {
         if folder == options.folder { exportFailure = failure }
-        var failures = defaults.dictionary(forKey: Self.folderErrorKey) as? [String: String] ?? [:]
+        var failures = defaults.dictionary(forKey: grid.backupKey(Self.folderErrorKey)) as? [String: String] ?? [:]
         failures[folder.path(percentEncoded: false)] = failure
-        defaults.set(failures, forKey: Self.folderErrorKey)
+        defaults.set(failures, forKey: grid.backupKey(Self.folderErrorKey))
     }
     @Published private(set) var working = false
     @Published private(set) var restoring = false
@@ -94,26 +96,33 @@ final class BackupCoordinator: ObservableObject {
     var writing: Bool { writes > 0 }
     var failed: Bool { localFailure != nil || exportFailure != nil }
 
-    init(archive: BackupArchive, defaults: UserDefaults = .standard,
+    init(archive: BackupArchive, grid: DeckGrid = .mk2, defaults: UserDefaults = .standard,
          session: @escaping () -> ConsoleSession = ConsoleSession.current) {
         self.archive = archive
+        self.grid = grid
         self.defaults = defaults
         self.session = session
-        let saved = BackupOptions.read(defaults)
+        let saved = BackupOptions.read(defaults, grid: grid)
         options = saved
-        localFailure = defaults.string(forKey: Self.localErrorKey)
+        localFailure = defaults.string(forKey: grid.backupKey(Self.localErrorKey))
         if let folder = saved.folder {
-            exportFailure = defaults.dictionary(forKey: Self.folderErrorKey)?[folder.path(percentEncoded: false)] as? String
+            exportFailure = defaults.dictionary(forKey: grid.backupKey(Self.folderErrorKey))?[folder.path(percentEncoded: false)] as? String
         }
     }
 
     func start(_ model: EditorModel) {
-        self.model = model
-        if !model.isProtected {
-            do { try BackupTransaction.resume(defaults, board: model.layout) }
-            catch { localFailure = BackupProblem.settings.localizedDescription; paused = true }
+        guard model.grid == grid, archive.grid == grid else {
+            localFailure = BackupProblem.changed.localizedDescription
+            paused = true
+            return
         }
+        self.model = model
+        resumeSettings(for: model)
         model.onStored = { [weak self] in self?.capture($0) }
+        model.onRecovered = { [weak self, weak model] in
+            guard let self, let model else { return }
+            settleSettings(for: model)
+        }
         changes = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
             .receive(on: DispatchQueue.main).sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.preferencesChanged() }
@@ -128,19 +137,36 @@ final class BackupCoordinator: ObservableObject {
         }
     }
 
+    /// Finishes an interrupted restore. A protected board postpones this until it is usable again;
+    /// settings changed in the meantime are kept.
+    func resumeSettings(for model: EditorModel) {
+        guard !model.isProtected else { return BackupTransaction.postpone(defaults, grid: grid) }
+        do { try BackupTransaction.resume(defaults, board: model.layout) }
+        catch { localFailure = BackupProblem.settings.localizedDescription; paused = true }
+    }
+
+    /// Like `resumeSettings`, but after launch, when changed preferences are already in use.
+    /// Settling again changes nothing, so each change is reported once.
+    func settleSettings(for model: EditorModel) {
+        let before = BackupGeneral(defaults, grid: grid)
+        resumeSettings(for: model)
+        let after = BackupGeneral(defaults, grid: grid)
+        if after != before { didRestore(before, after) }
+    }
+
     func preferencesChanged() {
         guard let model, !model.isProtected, options.automatic, last != nil,
-              last?.settings != BackupGeneral(defaults) else { return }
+              last?.settings != BackupGeneral(defaults, grid: grid) else { return }
         capture(model.layout)
     }
 
     func capture(_ board: Board, initial: Bool = false, force: Bool = false) {
-        guard options.automatic, !paused, !installing else { return }
-        guard BackupPreferenceRepair.damagedGroups(in: defaults).isEmpty else {
+        guard board.grid == grid, archive.grid == grid, options.automatic, !paused, !installing else { return }
+        guard BackupPreferenceRepair.damagedGroups(in: defaults, grid: grid).isEmpty else {
             localFailure = "손상된 설정이 있습니다. 백업에서 복구할 항목을 확인하세요."
             return
         }
-        let payload = BackupPayload(board: board, settings: BackupGeneral(defaults))
+        let payload = BackupPayload(board: board, settings: BackupGeneral(defaults, grid: grid))
         guard force || payload != last else { return }
         last = payload
         let prior = tail, policy = options.policy
@@ -227,11 +253,12 @@ final class BackupCoordinator: ObservableObject {
         if !failed || !unlocked { overlay?.hide() }
         guard clock.shouldShow(failed: failed, unlocked: unlocked, now: ProcessInfo.processInfo.systemUptime) else { return }
         if overlay == nil { overlay = BackupOverlay() }
-        overlay?.show(local: localFailure != nil)
+        overlay?.show(local: localFailure != nil, grid: grid)
     }
 
     func password(_ supplied: String = "") async throws -> String? {
         guard session() == .unlocked else { throw BackupProblem.locked }
+        guard archive.grid == grid else { throw BackupProblem.changed }
         if !supplied.isEmpty { return supplied }
         if let secret { return secret }
         guard options.remember else { return nil }
@@ -241,7 +268,7 @@ final class BackupCoordinator: ObservableObject {
     }
 
     func configure(_ new: BackupOptions, password: String) async throws {
-        guard new.valid, !defaults.objectIsForced(forKey: BackupOptions.key) else { throw BackupProblem.settings }
+        guard archive.grid == grid, new.valid, !defaults.objectIsForced(forKey: grid.backupKey(BackupOptions.key)) else { throw BackupProblem.settings }
         guard session() == .unlocked, !working, !restoring else { throw BackupProblem.busy }
         working = true
         defer { working = false }
@@ -263,13 +290,13 @@ final class BackupCoordinator: ObservableObject {
         if !password.isEmpty { secret = password }
         else if new.folder != previous.folder || previous.remember != new.remember { secret = nil }
         if !new.encrypted || new.remember { secret = nil }
-        defaults.set(try JSONEncoder().encode(new), forKey: BackupOptions.key)
-        guard BackupOptions.read(defaults) == new else { throw BackupProblem.settings }
+        defaults.set(try JSONEncoder().encode(new), forKey: grid.backupKey(BackupOptions.key))
+        guard BackupOptions.read(defaults, grid: grid) == new else { throw BackupProblem.settings }
         options = new
         if previous.folder != new.folder {
             status = nil
             exportFailure = new.folder.flatMap {
-                defaults.dictionary(forKey: Self.folderErrorKey)?[$0.path(percentEncoded: false)] as? String
+                defaults.dictionary(forKey: grid.backupKey(Self.folderErrorKey))?[$0.path(percentEncoded: false)] as? String
             }
             lastAttempt = nil
         }
@@ -285,13 +312,13 @@ final class BackupCoordinator: ObservableObject {
     }
 
     func manual(_ model: EditorModel) async throws {
-        guard !working, !restoring, !model.isProtected, !paused, session() == .unlocked else { throw BackupProblem.busy }
+        guard model.grid == grid, !working, !restoring, !model.isProtected, !paused, session() == .unlocked else { throw BackupProblem.busy }
         working = true
         defer { working = false }
-        guard BackupPreferenceRepair.damagedGroups(in: defaults).isEmpty else { throw BackupProblem.settings }
-        let saved = BackupPayload(board: model.layout, settings: BackupGeneral(defaults))
+        guard BackupPreferenceRepair.damagedGroups(in: defaults, grid: grid).isEmpty else { throw BackupProblem.settings }
+        let saved = BackupPayload(board: model.layout, settings: BackupGeneral(defaults, grid: grid))
         await finishWrites()
-        guard saved.board == model.layout, saved.settings == BackupGeneral(defaults),
+        guard saved.board == model.layout, saved.settings == BackupGeneral(defaults, grid: grid),
               !model.isProtected, session() == .unlocked else { throw BackupProblem.changed }
         do {
             writes += 1
@@ -357,8 +384,8 @@ final class BackupCoordinator: ObservableObject {
     }
 
     func beginRestore() throws {
-        guard !paused else { throw BackupProblem.settings }
-        guard !restoring, !working else { throw BackupProblem.busy }
+        guard archive.grid == grid, !paused else { throw BackupProblem.settings }
+        guard !restoring, !working, peer?.restoring != true else { throw BackupProblem.busy }
         restoring = true
     }
 

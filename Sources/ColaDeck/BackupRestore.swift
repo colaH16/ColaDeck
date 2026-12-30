@@ -46,7 +46,8 @@ struct RestorePreview {
         let result = try BoardRestore.plan(current: before.board, backup: file.payload.board,
             pages: choice.selection, trusted: file.trusted, allowDisplay: choice.display,
             allowDynamic: choice.dynamic, allowExecution: choice.execution)
-        let settings = before.settings.replacing(choice.groups, from: file.payload.settings)
+        let supported = BackupGeneral.Group.compatible(from: file.payload.board.grid, to: before.board.grid)
+        let settings = before.settings.replacing(choice.groups.intersection(supported), from: file.payload.settings)
         return Self(url: url, file: file, before: before,
                     after: BackupPayload(board: result.board, settings: settings), plan: result, repair: nil)
     }
@@ -63,11 +64,16 @@ extension BackupCoordinator {
     func read(_ url: URL, password supplied: String) async throws -> BackupRead {
         guard session() == .unlocked else { throw BackupProblem.locked }
         // Local copies don't need the keychain; ask only after detecting an encrypted envelope.
-        do { return try await archive.read(url, password: nil) }
+        let read: BackupRead
+        do { read = try await archive.read(url, password: nil) }
         catch BackupArchiveError.password {
             guard let value = try await password(supplied) else { throw BackupProblem.password }
-            return try await archive.read(url, password: value)
+            read = try await archive.read(url, password: value)
         }
+        guard let peer, read.payload.board.grid != grid,
+              await peer.archive.recognizes(id: read.id, digest: read.digest, source: read.payload.board.grid)
+        else { return read }
+        return BackupRead(payload: read.payload, id: read.id, trusted: true, digest: read.digest, date: read.date)
     }
 
     func apply(_ preview: RestorePreview, to model: EditorModel, password: String) async throws {
@@ -78,7 +84,8 @@ extension BackupCoordinator {
             guard epoch == lockEpoch else { throw BackupProblem.locked }
             guard !Task.isCancelled, session() == .unlocked else { throw BackupProblem.locked }
             guard available() else { throw BackupProblem.busy }
-            guard model.canAcceptBackup, model.layout == preview.before.board,
+            guard model.grid == grid, preview.before.board.grid == grid, preview.after.board.grid == grid,
+                  model.canAcceptBackup, model.layout == preview.before.board,
                   (model.diagnostic != nil) == (preview.repair != nil) else { throw BackupProblem.changed }
         }
         try check()
@@ -86,8 +93,8 @@ extension BackupCoordinator {
         await finishWrites()
         try check()
         if preview.repair == nil {
-            guard BackupPreferenceRepair.damagedGroups(in: defaults).isEmpty else { throw BackupProblem.settings }
-            guard BackupGeneral(defaults) == preview.before.settings,
+            guard BackupPreferenceRepair.damagedGroups(in: defaults, grid: grid).isEmpty else { throw BackupProblem.settings }
+            guard BackupGeneral(defaults, grid: grid) == preview.before.settings,
                   try model.store.load() == preview.before.board else { throw BackupProblem.changed }
             do {
                 try await archive.save(preview.before, kind: .protection, policy: options.policy,
@@ -97,19 +104,23 @@ extension BackupCoordinator {
         }
         let warnings = await Task.detached(priority: .userInitiated) { preview.targetWarnings() }.value
         guard warnings == preview.targets else { throw BackupProblem.changed }
-        guard preview.repair != nil || BackupPreferenceRepair.damagedGroups(in: defaults).isEmpty else {
+        guard preview.repair != nil || BackupPreferenceRepair.damagedGroups(in: defaults, grid: grid).isEmpty else {
             throw BackupProblem.settings
         }
         guard try await read(preview.url, password: password) == preview.file,
-              BackupGeneral(defaults) == preview.before.settings else { throw BackupProblem.changed }
+              BackupGeneral(defaults, grid: grid) == preview.before.settings else { throw BackupProblem.changed }
         try check()
         if let repair = preview.repair {
             guard repair.board != nil else { throw BackupProblem.source }
             try model.repairBoard(repair, check: check)
+            // Settle a pending journal now. At the next launch it could undo newer settings.
+            // A started coordinator already did so through `onRecovered`; then this is a no-op.
+            settleSettings(for: model)
         } else {
             installing = true
             defer { installing = false }
-            try BackupTransaction.commit(defaults: defaults, before: preview.before, after: preview.after) {
+            try BackupTransaction.commit(defaults: defaults, before: preview.before, after: preview.after,
+                                         source: preview.file.payload.board.grid) {
                 try check()
                 try model.restoreBoard(preview.after.board, replacing: preview.before.board)
             }
@@ -127,12 +138,14 @@ extension BackupCoordinator {
         let epoch = lockEpoch
         func check() throws {
             guard !Task.isCancelled, session() == .unlocked, epoch == lockEpoch else { throw BackupProblem.locked }
-            guard available(), !model.isProtected, model.canAcceptBackup else { throw BackupProblem.busy }
+            guard model.grid == grid, available(), !model.isProtected, model.canAcceptBackup else { throw BackupProblem.busy }
         }
         try check()
         await finishWrites()
         guard try await read(url, password: password) == file,
-              try BackupPreferenceRepair.plans(defaults: defaults, from: file.payload.settings).contains(plan)
+              !DeckGrid.allCases.contains(where: { BackupTransaction.pending(defaults, grid: $0) }),
+              try BackupPreferenceRepair.plans(defaults: defaults, from: file.payload.settings,
+                                               sourceGrid: file.payload.board.grid, target: grid).contains(plan)
         else { throw BackupProblem.changed }
         try plan.apply(defaults: defaults, folder: archive.root.appending(path: "DamagedSettings"), check: check)
         didRestore(plan.before, plan.after)

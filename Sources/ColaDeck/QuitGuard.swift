@@ -14,6 +14,7 @@ struct QuitGuard {
         let block: String?
         /// Keys whose input is set aside while the board cannot be read. Their places are not shown.
         var preserved = 0
+        var device: String?
     }
 
     let ask: @MainActor (Question) -> Choice
@@ -31,11 +32,37 @@ struct QuitGuard {
         return allowsQuit(model)
     }
 
+    /// Ask separately so a damaged board never prevents saving the other. A discard answer
+    /// only permits termination. If a later question is cancelled, no input was thrown away.
+    func allowsQuit(_ workspace: EditorWorkspace, settings: OpenSettings, reveal: () -> Void) -> Bool {
+        guard !settings.askBeforeQuit() else {
+            reveal()
+            return false
+        }
+        // The last typed characters belong to the input that is asked about. A character still being
+        // composed is not part of it yet, and would be lost without a question.
+        switch workspace.current.navigationInput() {
+        case .composing:
+            report("글자 조합을 마친 뒤 다시 종료하세요.")
+            return false
+        case .text:
+            // The model may look clean while the field still holds text that it has not received.
+            guard workspace.current.finishTextInput() else {
+                report("입력 중인 글자를 반영하지 못했습니다. 편집 창에서 입력을 마친 뒤 다시 종료하세요.")
+                return false
+            }
+        case .recording, .idle: break
+        }
+        let other = workspace.selected == .mk2 ? workspace.d200 : workspace.mk2
+        return allowsQuit(workspace.current, label: workspace.selected.editorName)
+            && allowsQuit(other, label: other.grid.editorName)
+    }
+
     /// False keeps the app running with all input that was not saved.
-    func allowsQuit(_ model: EditorModel) -> Bool {
+    func allowsQuit(_ model: EditorModel, label: String? = nil) -> Bool {
         guard model.needsReview else { return true }
         let question = Question(locations: model.unsavedLocations, block: model.saveAllBlock,
-                                preserved: model.preservedInputCount)
+                                preserved: model.preservedInputCount, device: label)
         switch ask(question) {
         case .cancel: return false
         case .discard: return true
@@ -130,16 +157,16 @@ extension QuitGuard {
     private static func showQuestion(_ question: Question) -> Choice {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = title(question)
+        alert.messageText = (question.device.map { $0 + " · " } ?? "") + title(question)
         alert.informativeText = details(question)
         var choices: [Choice] = []
         if question.block == nil {
-            alert.addButton(withTitle: "모두 저장 후 종료")
+            alert.addButton(withTitle: question.device == nil ? "모두 저장 후 종료" : "이 배치 모두 저장")
             choices.append(.saveAll)
         }
         alert.addButton(withTitle: "취소").keyEquivalent = escape
         choices.append(.cancel)
-        let discard = alert.addButton(withTitle: "저장하지 않고 종료")
+        let discard = alert.addButton(withTitle: question.device == nil ? "저장하지 않고 종료" : "이 배치 저장 안 함")
         discard.hasDestructiveAction = true
         discard.keyEquivalent = ""
         choices.append(.discard)

@@ -1,4 +1,5 @@
 import CryptoKit
+import DeckCore
 import Foundation
 
 enum BackupKind: String, Codable, Sendable { case automatic, manual, protection }
@@ -90,6 +91,7 @@ actor BackupArchive {
 
     private struct Catalog: Codable {
         var version = 1
+        var model: DeckGrid?
         var device = UUID()
         var records: [Record] = [] // newest first, including saves in the same clock tick
         var deliveries: [String: Delivery] = [:]
@@ -100,6 +102,7 @@ actor BackupArchive {
     }
 
     nonisolated let root: URL
+    nonisolated let grid: DeckGrid
     private let vault: any BackupVault
     private let now: @Sendable () -> Date
     private let beforeExport: @Sendable () -> Void
@@ -111,11 +114,12 @@ actor BackupArchive {
     private let queue = DispatchSerialQueue(label: "com.github.colaH16.ColaDeck.backups")
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    init(root: URL, vault: any BackupVault = BackupKeychain(), now: @escaping @Sendable () -> Date = { Date() },
+    init(root: URL, grid: DeckGrid = .mk2, vault: (any BackupVault)? = nil, now: @escaping @Sendable () -> Date = { Date() },
          beforeExport: @escaping @Sendable () -> Void = {}) {
         self.beforeExport = beforeExport
         self.root = root
-        self.vault = vault
+        self.grid = grid
+        self.vault = vault ?? BackupKeychain(grid: grid)
         self.now = now
     }
 
@@ -124,9 +128,9 @@ actor BackupArchive {
     func deletePassword() throws { try vault.delete() }
 
     private func catalog(_ directory: BackupDirectory) throws -> Catalog {
-        guard let data = try directory.bytes("catalog.json") else { return Catalog() }
+        guard let data = try directory.bytes("catalog.json") else { return Catalog(model: grid == .mk2 ? nil : grid) }
         let catalog = try JSONDecoder().decode(Catalog.self, from: data)
-        guard catalog.version == 1 else { throw BackupArchiveError.unsupported }
+        guard catalog.version == 1, (catalog.model ?? .mk2) == grid else { throw BackupArchiveError.unsupported }
         return catalog
     }
 
@@ -163,11 +167,17 @@ actor BackupArchive {
         }
         var iterator = input.makeAsyncIterator()
         guard let (document, digest) = try await iterator.next() else { throw CancellationError() }
-        let index = try? catalog(BackupDirectory(root))
-        let trusted = index?.records.contains {
-            $0.id == document.id && ($0.local?.digest == digest || $0.exported?.digest == digest)
-        } == true
+        let trusted = recognizes(id: document.id, digest: digest, source: document.payload.board.grid)
         return BackupRead(payload: document.payload, id: document.id, trusted: trusted, digest: digest, date: document.date)
+    }
+
+    /// Cross-model trust needs an exact receipt from the source catalog.
+    /// The decoded model alone is not evidence of origin.
+    func recognizes(id: UUID, digest: Data, source: DeckGrid) -> Bool {
+        guard grid == source, let index = try? catalog(BackupDirectory(root)) else { return false }
+        return index.records.contains {
+            $0.id == id && ($0.local?.digest == digest || $0.exported?.digest == digest)
+        }
     }
 
     func status(policy: BackupPolicy) throws -> BackupStatus {
@@ -189,6 +199,7 @@ actor BackupArchive {
 
     @discardableResult
     func save(_ payload: BackupPayload, kind: BackupKind, policy: BackupPolicy, protecting: UUID? = nil) throws -> BackupEntry {
+        guard payload.board.grid == grid else { throw BackupProblem.changed }
         let local = try BackupDirectory(root, create: true)
         try local.lock()
         var index = try catalog(local)

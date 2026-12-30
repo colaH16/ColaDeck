@@ -1,3 +1,4 @@
+import DeckCore
 import Foundation
 import LocalAuthentication
 import Security
@@ -10,13 +11,16 @@ protocol BackupVault: Sendable {
 
 /// One non-synchronizing login keychain item, independent of OBS and service logins.
 struct BackupKeychain: BackupVault {
+    var grid: DeckGrid = .mk2
+    var account: String { grid == .mk2 ? "local" : "local.d200" }
+
     private var query: [CFString: Any] {
         let context = LAContext()
         context.interactionNotAllowed = true
         return [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: "com.github.colaH16.ColaDeck.backup",
-            kSecAttrAccount: "local",
+            kSecAttrAccount: account,
             kSecUseDataProtectionKeychain: false,
             kSecUseAuthenticationContext: context
         ]
@@ -39,7 +43,7 @@ struct BackupKeychain: BackupVault {
         var request = query
         var status = SecItemUpdate(request as CFDictionary, changes as CFDictionary)
         if status == errSecItemNotFound {
-            request[kSecAttrLabel] = "ColaDeck 백업"
+            request[kSecAttrLabel] = "ColaDeck \(grid.backupName) 백업"
             request[kSecValueData] = Data(password.utf8)
             status = SecItemAdd(request as CFDictionary, nil)
         }

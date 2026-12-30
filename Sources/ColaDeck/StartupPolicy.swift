@@ -18,10 +18,15 @@ struct StartupPolicy {
 
     init(defaults: UserDefaults, session: ConsoleSession, elgatoRunning: Bool) {
         let unlocked = session == .unlocked
-        restoreHA = unlocked && defaults.bool(forKey: Self.haKey)
-        restoreDiscord = unlocked && defaults.bool(forKey: Self.discordKey)
-        restoreOBS = defaults.bool(forKey: Self.obsKey)
-        if !defaults.bool(forKey: Self.usbKey) {
+        // An interrupted restore may have written these choices without its board. Trust none of them until
+        // it is settled, even if its journal is unreadable. Both models share the services, but only a restore
+        // to MK.2 can change the USB choice.
+        let mk2Pending = BackupTransaction.pending(defaults, grid: .mk2)
+        let servicesSettled = !mk2Pending && !BackupTransaction.pending(defaults, grid: .d200)
+        restoreHA = servicesSettled && unlocked && defaults.bool(forKey: Self.haKey)
+        restoreDiscord = servicesSettled && unlocked && defaults.bool(forKey: Self.discordKey)
+        restoreOBS = servicesSettled && defaults.bool(forKey: Self.obsKey)
+        if mk2Pending || !defaults.bool(forKey: Self.usbKey) {
             usb = .skip
         } else if elgatoRunning {
             usb = .occupied

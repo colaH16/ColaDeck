@@ -83,8 +83,11 @@ public struct BoardRepair: Equatable, Sendable {
             "확인되지 않은 실행 대상과 잠금 권한은 비활성화합니다."
         }
 
+        /// AC-071. A stored D200 key can be chosen for a live slot. Filter all fifteen
+        /// positions as active MK.2 keys, so none of them carries a dormant lock grant.
         func safeBackup() throws -> Board {
-            try BoardRestore.plan(current: Board(first: []), backup: backup, pages: nil, trusted: trusted).board
+            try BoardRestore.plan(current: Board(first: []), backup: backup.forGrid(.mk2), pages: nil, trusted: trusted)
+                .board.forGrid(backup.grid)
         }
 
         /// Decode with the same strict field, reference, permission and cycle checks as a normal load.

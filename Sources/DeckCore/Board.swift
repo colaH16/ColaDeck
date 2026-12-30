@@ -121,8 +121,8 @@ public struct Board: Codable, Equatable, Sendable {
         var links: [UUID] { slots.flatMap { $0?.links ?? [] } }
 
         /// Relies on the derived visibility of folder keys. Navigation alone does not count.
-        var hasVisibleKey: Bool {
-            slots.contains { $0?.visible == true && ($0?.kind == .regular || $0?.kind == .folder) }
+        func hasVisibleKey(in grid: DeckGrid) -> Bool {
+            slots.prefix(grid.keyCount).contains { $0?.visible == true && ($0?.kind == .regular || $0?.kind == .folder) }
         }
     }
 
@@ -150,6 +150,7 @@ public struct Board: Codable, Equatable, Sendable {
         /// The folder at the end of each multi-action. Empty while locked, when none of them runs.
         let listFolders: [UUID: UUID]
         let locked: Bool
+        let grid: DeckGrid
         /// Has a value for exactly the visited panels.
         private(set) var steps: [UUID: Set<Int>] = [:]
 
@@ -159,6 +160,7 @@ public struct Board: Codable, Equatable, Sendable {
                 board.multis.compactMap { list in list.folder.map { (list.id, $0) } },
                 uniquingKeysWith: { first, _ in first }
             )
+            grid = board.grid
             self.locked = locked
         }
 
@@ -167,14 +169,14 @@ public struct Board: Codable, Equatable, Sendable {
             if let finished = steps[id] { return finished }
             steps[id] = [] // Ends cycles in unchecked boards.
             var found: Set<Int> = []
-            for case let entry? in panels[id]?.slots ?? [] where !locked || entry.visible {
+            for case let entry? in (panels[id]?.slots ?? []).prefix(grid.keyCount) where !locked || entry.visible {
                 for longPress in [false, true] {
                     if let step = entry.pageStep(longPress: longPress) { found.insert(step) }
                     if let list = entry.multi(longPress: longPress), let folder = listFolders[list] {
                         found.formUnion(visit(folder))
                     }
                     guard let link = entry.link(longPress: longPress), let target = panels[link],
-                          !locked || Board.opensWhileLocked(entry, target, longPress: longPress)
+                          !locked || Board.opensWhileLocked(entry, target, longPress: longPress, grid: grid)
                     else { continue }
                     found.formUnion(visit(link))
                 }
@@ -226,6 +228,19 @@ public struct Board: Codable, Equatable, Sendable {
     private static let blankSlots = [Entry?](repeating: nil, count: slotCount)
     private static let firstPageID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
+    /// AC-070. Only D200 needs a marker. Unmarked boards, including v1–v6, are MK.2.
+    private var storedGrid: DeckGrid?
+    public var grid: DeckGrid { storedGrid ?? .mk2 }
+
+    /// Adapt the runtime view while keeping all fifteen storage positions on every panel.
+    /// An inaccessible Back key must be moved by the user on the source model first.
+    public func forGrid(_ grid: DeckGrid) throws -> Board {
+        var board = try validated()
+        guard grid != board.grid else { return board }
+        board.storedGrid = grid == .mk2 ? nil : grid
+        return try board.validated()
+    }
+
     /// Root pages in navigation order.
     public private(set) var pages: [UUID]
     public private(set) var normalStart: UUID
@@ -260,13 +275,15 @@ public struct Board: Codable, Equatable, Sendable {
         case pages, normalStart, lockedStart, pageSettings, usesCommonTiming
         case storedTiming = "timing"
         case panels
+        case storedGrid = "grid"
         case storedMultis = "multis"
     }
 
     /// Creates a single root page of hidden regular keys, ignoring tiles past the last slot.
     /// The page is off for the lock screen, and there is no active locked start.
     /// Invalid tiles are kept rather than lost, and are reported by `validated()`.
-    public init(first: [Tile?]) {
+    public init(first: [Tile?], grid: DeckGrid = .mk2) {
+        storedGrid = grid == .mk2 ? nil : grid
         var slots = Self.blankSlots
         for (index, tile) in first.prefix(Self.slotCount).enumerated() {
             slots[index] = tile.map { Entry(tile: (try? $0.validated()) ?? $0) }
@@ -312,7 +329,7 @@ public struct Board: Codable, Equatable, Sendable {
     /// Counts page keys, and folder keys by what is inside. Zero for anything but a root page.
     public func lockableKeyCount(_ id: UUID) -> Int {
         guard pages.contains(id) else { return 0 }
-        return panel(id)?.slots.filter { $0?.visible == true }.count ?? 0
+        return panel(id)?.slots.prefix(grid.keyCount).filter { $0?.visible == true }.count ?? 0
     }
 
     /// Whether a key on this page, or in a folder it leads to, moves to another page.
@@ -326,7 +343,7 @@ public struct Board: Codable, Equatable, Sendable {
         guard !locked else { return false }
         let leaving = Set(multis.filter { $0.folder == nil && $0.destination != nil && $0.destination != id }.map(\.id))
         return panels.contains { panel in
-            walk.steps[panel.id] != nil && panel.slots.contains { entry in
+            walk.steps[panel.id] != nil && panel.slots.prefix(grid.keyCount).contains { entry in
                 entry?.multis.contains(where: leaving.contains) == true
             }
         }
@@ -366,10 +383,12 @@ public struct Board: Codable, Equatable, Sendable {
     /// The first panel that opens this folder. Shared folders can have others.
     /// Keys that open it directly come before multi-actions.
     public func parent(of id: UUID) -> UUID? {
-        if let panel = panels.first(where: { $0.links.contains(id) }) { return panel.id }
+        if let panel = panels.first(where: {
+            $0.slots.prefix(grid.keyCount).contains { $0?.links.contains(id) == true }
+        }) { return panel.id }
         let lists = Set(multis(opening: id).map(\.id))
         return panels.first { panel in
-            panel.slots.contains { entry in entry?.multis.contains(where: lists.contains) == true }
+            panel.slots.prefix(grid.keyCount).contains { entry in entry?.multis.contains(where: lists.contains) == true }
         }?.id
     }
 
@@ -390,16 +409,24 @@ public struct Board: Codable, Equatable, Sendable {
     /// The folder or page that a multi-action ends in, or nil if it has none or no key on `page` runs it.
     /// Kept apart from `destination`, since only a finished run may go there, and never while locked.
     public func multiDestination(from page: UUID, action id: UUID) -> UUID? {
-        guard panel(page)?.slots.contains(where: { $0?.multis.contains(id) == true }) == true else { return nil }
+        guard panel(page)?.slots.prefix(grid.keyCount).contains(where: { $0?.multis.contains(id) == true }) == true else { return nil }
         return multi(id)?.destination
     }
 
-    /// Always returns 15 slots; unknown panels, and panels no locked route leads to, are blank.
+    /// Runtime view. Retained storage never produces a physical key.
+    public func activeSlots(_ id: UUID, locked: Bool = false) -> [Entry?] {
+        let entries = slots(id, locked: locked)
+        return grid == .mk2 ? entries : Array(entries.prefix(grid.keyCount))
+    }
+
+    /// Editor/storage view. Always 15 slots, with retained keys masked while locked.
     public func slots(_ id: UUID, locked: Bool = false) -> [Entry?] {
         guard let panel = panel(id), panel.slots.count == Self.slotCount else { return Self.blankSlots }
         guard locked else { return panel.slots }
         guard lockedGraph.panels.contains(id) else { return Self.blankSlots }
-        return panel.slots.map { entry in entry?.visible == true ? entry : nil }
+        return panel.slots.enumerated().map { index, entry in
+            index < grid.keyCount && entry?.visible == true ? entry : nil
+        }
     }
 
     /// Where a key leads. `path` holds the panels the user came through, from the root page to
@@ -409,7 +436,7 @@ public struct Board: Codable, Equatable, Sendable {
         from id: UUID, index: Int, locked: Bool, longPress: Bool = false, path: [UUID] = []
     ) -> UUID? {
         guard !locked || path.isEmpty || isRouteOpenWhileLocked(path + [id]) else { return nil }
-        let slots = slots(id, locked: locked)
+        let slots = activeSlots(id, locked: locked)
         guard slots.indices.contains(index), let entry = slots[index] else { return nil }
         if let target = entry.link(longPress: longPress) {
             return canEnter(from: id, index: index, longPress: longPress, locked: locked) ? target : nil
@@ -433,10 +460,10 @@ public struct Board: Codable, Equatable, Sendable {
     /// Whether this key opens a folder right now. Always false for keys that do not open one.
     /// While locked, a preset folder opens only from a key that may control its climate.
     public func canEnter(from id: UUID, index: Int, longPress: Bool, locked: Bool) -> Bool {
-        let slots = slots(id, locked: locked)
+        let slots = activeSlots(id, locked: locked)
         guard slots.indices.contains(index), let entry = slots[index],
               let target = entry.link(longPress: longPress).flatMap(panel) else { return false }
-        return !locked || Self.opensWhileLocked(entry, target, longPress: longPress)
+        return !locked || Self.opensWhileLocked(entry, target, longPress: longPress, grid: grid)
     }
 
     /// The accounts whose usage is shown by keys on any page or in a folder reachable from one.
@@ -454,7 +481,7 @@ public struct Board: Codable, Equatable, Sendable {
         }
         var accounts: Set<QuotaTarget> = []
         for panel in panels where reached.contains(panel.id) {
-            for case let entry? in panel.slots {
+            for case let entry? in panel.slots.prefix(grid.keyCount) {
                 let isShown = !locked || (entry.visible && entry.serviceDisplay != nil && entry.serviceLocked == true)
                 if isShown, let account = entry.effectiveService?.quotaTarget { accounts.insert(account) }
             }
@@ -515,6 +542,7 @@ public struct Board: Codable, Equatable, Sendable {
     /// save, for pages that have visible keys again. Switches on nothing that was off in `earlier`.
     /// Only for edits that never change these settings themselves.
     public mutating func keepLockedPages(of earlier: Board) throws {
+        guard earlier.grid == grid else { throw BoardError.invalidStructure }
         let known = Set(lockedPages)
         let lost = earlier.lockedPages.filter { !known.contains($0) && lockableKeyCount($0) > 0 }
         guard !lost.isEmpty else { return }
@@ -589,7 +617,7 @@ public struct Board: Codable, Equatable, Sendable {
                 // `validated()` ends the permission of a key that was shown and is not anymore. The caller's
                 // value says nothing about that: a permission given to a hidden key is kept, but one that was
                 // given while the key was shown does not follow it to a folder that hides it.
-                let isShown = new?.child.flatMap { draft.panel($0) }.map { $0.source == nil && $0.hasVisibleKey } ?? false
+                let isShown = new?.child.flatMap { draft.panel($0) }.map { $0.source == nil && $0.hasVisibleKey(in: grid) } ?? false
                 let keepsDisplay = old?.kind == .folder && old?.visible == true && old?.display == entry.display
                 new?.visible = isShown || keepsDisplay
             }
@@ -629,6 +657,80 @@ public struct Board: Codable, Equatable, Sendable {
         draft.panels[to].slots[destination] = original
         if moving { draft.panels[from].slots[source] = replaced }
         self = try draft.validated()
+    }
+
+    /// AC-072. Copy only the dependencies of one saved key. A fixed page is outside
+    /// that graph, even if a destination page happens to have the same identifier.
+    public mutating func copyKey(from source: Board, panel: UUID, index: Int,
+                                 to destination: UUID, at slot: Int) throws {
+        guard source.grid != grid else { throw BoardError.invalidStructure }
+        let source = try source.validated()
+        let from = try source.position(of: panel, containing: [index])
+        guard let original = source.panels[from].slots[index] else { throw DeckError.emptySource(index) }
+        var draft = try validated()
+        let to = try draft.position(of: destination, containing: [slot])
+        guard original.kind != .back, draft.panels[to].slots[slot]?.kind != .back else {
+            throw BoardError.protectedBackKey
+        }
+
+        let folders = Dictionary(uniqueKeysWithValues: source.panels.map { ($0.id, $0) })
+        let lists = Dictionary(uniqueKeysWithValues: source.multis.map { ($0.id, $0) })
+        var folderIDs: [UUID: UUID] = [:]
+        var needed = Set<UUID>()
+        var queue = [original]
+        while let entry = queue.popLast() {
+            var targets = entry.links
+            for id in entry.multis where needed.insert(id).inserted {
+                guard let list = lists[id] else { throw BoardError.unknownMulti }
+                if let folder = list.folder { targets.append(folder) }
+                else if list.destination != nil { throw BoardError.unknownPage }
+            }
+            for target in targets where folderIDs[target] == nil {
+                guard let folder = folders[target], folder.name != nil else { throw BoardError.unknownPage }
+                folderIDs[target] = UUID()
+                queue += folder.slots.compactMap { $0 }
+            }
+        }
+
+        var listIDs: [UUID: UUID] = [:]
+        var copies: [MultiAction] = []
+        for list in source.multis where needed.contains(list.id) {
+            let copy = try list.restoredCopy(folderIDs)
+            listIDs[list.id] = copy.id
+            copies.append(copy)
+        }
+        func cloned(_ original: Entry) throws -> Entry {
+            var key = original
+            guard try key.relink(panels: folderIDs, lists: listIDs, trusted: true).isEmpty else {
+                throw BoardError.invalidStructure
+            }
+            // Cross-model copies never inherit the source's lock grants.
+            key.visible = false
+            key.homeStatusLocked = false
+            key.longHomeStatusLocked = false
+            key.serviceLocked = nil
+            key.display?.showLocked = false
+            key.appBackground?.showLocked = false
+            key.battery?.showLocked = false
+            if let safe = key.action?.withoutLockedExecution { key.action = safe }
+            if let safe = key.longAction?.withoutLockedExecution { key.longAction = safe }
+            if case .preset(var preset) = key.action {
+                preset.item.visible = false
+                key.action = .preset(preset)
+            }
+            return key
+        }
+        let added = try source.panels.compactMap { folder -> Panel? in
+            guard let id = folderIDs[folder.id] else { return nil }
+            return Panel(id: id, slots: try folder.slots.map { try $0.map(cloned) },
+                         name: folder.name, source: folder.source)
+        }
+        if !added.isEmpty { try draft.add(added) }
+        draft.multis += copies
+        draft.panels[to].slots[slot] = try cloned(original)
+        let result = try draft.validated()
+        guard BoardStore.fitsStorage(result) else { throw BoardStoreError.tooLarge }
+        self = result
     }
 
     // MARK: - Folder edits
@@ -733,10 +835,10 @@ public struct Board: Codable, Equatable, Sendable {
         let targets = Dictionary(uniqueKeysWithValues: panels.map { ($0.id, $0) })
         var result: [UUID: Set<FolderReference>] = [:]
         for panel in panels {
-            for (index, entry) in panel.slots.enumerated() {
+            for (index, entry) in panel.slots.prefix(grid.keyCount).enumerated() {
                 for hold in [false, true] {
                     guard let id = entry?.link(longPress: hold), let target = targets[id],
-                          Self.opensWhileLocked(entry, target, longPress: hold) else { continue }
+                          Self.opensWhileLocked(entry, target, longPress: hold, grid: grid) else { continue }
                     result[id, default: []].insert(FolderReference(page: panel.id, index: index, isLong: hold))
                 }
             }
@@ -817,7 +919,7 @@ public struct Board: Codable, Equatable, Sendable {
     /// Boards from before v6 must not have page settings yet, and all others must.
     private func checked(hasSettings: Bool, location: inout String?) throws -> Board {
         location = nil
-        guard timing.isValid else { throw BoardError.invalidStructure }
+        guard storedGrid != .mk2, hasSettings || storedGrid == nil, timing.isValid else { throw BoardError.invalidStructure }
         guard panels.count <= Self.maxStoredPanels else { throw BoardError.panelLimitExceeded }
         let roots = Set(pages)
         guard roots.count == pages.count, roots.contains(normalStart), roots.contains(lockedStart) else {
@@ -861,6 +963,7 @@ public struct Board: Codable, Equatable, Sendable {
             let isPage = roots.contains(id)
             location = "panels[\(source)]"
             guard panel.slots.count == Self.slotCount,
+                  !panel.slots.dropFirst(grid.keyCount).contains(where: { $0?.kind == .back }),
                   panel.slots.filter({ $0?.kind == .back }).count == (isPage ? 0 : 1),
                   (panel.name == nil) == isPage, !isPage || panel.source == nil
             else { throw BoardError.invalidStructure }
@@ -905,7 +1008,7 @@ public struct Board: Codable, Equatable, Sendable {
                         height = max(height, known + 1)
                         isVisible = visibleFolders.contains(target)
                     } else {
-                        isVisible = try visit(target).hasVisibleKey
+                        isVisible = try visit(target).hasVisibleKey(in: grid)
                         height = max(height, (heights[target] ?? 0) + 1)
                     }
                     // A folder key can never open a preset folder while locked.
@@ -930,7 +1033,7 @@ public struct Board: Codable, Equatable, Sendable {
                 throw BoardError.depthLimitExceeded
             }
             heights[id] = height
-            if panel.hasVisibleKey { visibleFolders.insert(id) }
+            if panel.hasVisibleKey(in: grid) { visibleFolders.insert(id) }
             ordered[position] = panel
             return panel
         }
@@ -938,7 +1041,7 @@ public struct Board: Codable, Equatable, Sendable {
         var lockable: Set<UUID> = []
         for page in pages {
             location = nil
-            if try visit(page).slots.contains(where: { $0?.visible == true }) { lockable.insert(page) }
+            if try visit(page).slots.prefix(grid.keyCount).contains(where: { $0?.visible == true }) { lockable.insert(page) }
         }
         for panel in panels where heights[panel.id] == nil {
             _ = try visit(panel.id)
@@ -1252,17 +1355,17 @@ public struct Board: Codable, Equatable, Sendable {
     }
 
     /// Whether this key opens `target` while locked, assuming the key itself can be reached.
-    private static func opensWhileLocked(_ entry: Entry?, _ target: Panel, longPress: Bool) -> Bool {
+    private static func opensWhileLocked(_ entry: Entry?, _ target: Panel, longPress: Bool, grid: DeckGrid) -> Bool {
         guard let entry, entry.visible, entry.link(longPress: longPress) == target.id,
-              target.hasVisibleKey else { return false }
+              target.hasVisibleKey(in: grid) else { return false }
         guard let climate = target.source else { return true }
         guard entry.kind == .regular, let binding = entry.ha else { return false }
         return binding.controlLocked && binding.serverID == climate.serverID && binding.entityID == climate.entityID
     }
 
-    private static func opensWhileLocked(_ panel: Panel, _ target: Panel) -> Bool {
-        panel.slots.contains {
-            opensWhileLocked($0, target, longPress: false) || opensWhileLocked($0, target, longPress: true)
+    private func opensWhileLocked(_ panel: Panel, _ target: Panel) -> Bool {
+        panel.slots.prefix(grid.keyCount).contains {
+            Self.opensWhileLocked($0, target, longPress: false, grid: grid) || Self.opensWhileLocked($0, target, longPress: true, grid: grid)
         }
     }
 
@@ -1288,11 +1391,11 @@ public struct Board: Codable, Equatable, Sendable {
         graph.roots = walk.roots(from: start, in: lockedPages)
         graph.panels = Set(walk.steps.keys)
         for panel in panels where graph.panels.contains(panel.id) {
-            for case let entry? in panel.slots {
+            for case let entry? in panel.slots.prefix(grid.keyCount) {
                 for longPress in [false, true] {
                     guard let link = entry.link(longPress: longPress), graph.parents[link] == nil,
                           let target = walk.panels[link],
-                          Self.opensWhileLocked(entry, target, longPress: longPress) else { continue }
+                          Self.opensWhileLocked(entry, target, longPress: longPress, grid: grid) else { continue }
                     graph.parents[link] = panel.id
                 }
             }
@@ -1304,7 +1407,7 @@ public struct Board: Codable, Equatable, Sendable {
         guard let root = route.first, lockedGraph.roots.contains(root) else { return false }
         return zip(route, route.dropFirst()).allSatisfy { source, target in
             guard let source = panel(source), let target = panel(target) else { return false }
-            return Self.opensWhileLocked(source, target)
+            return opensWhileLocked(source, target)
         }
     }
 

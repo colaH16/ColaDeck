@@ -18,8 +18,8 @@ struct RestoreLocks {
     private(set) var executionChanges: [String] = []
 
     init(current: Board, backup: Board, copying: Bool, trusted: Bool,
-         display: Bool, dynamic: Bool, execution: Bool) {
-        let compare = trusted && !copying
+         crossModel: Bool = false, display: Bool, dynamic: Bool, execution: Bool) {
+        let compare = trusted && !copying && !crossModel
         old = compare ? Dictionary(uniqueKeysWithValues: current.restorePanels.map { ($0.id, $0) }) : [:]
         entrances = backup.restoreEntrances
         allowDisplay = trusted && display
@@ -162,6 +162,9 @@ private extension KeyAction {
         }
     }
 
+}
+
+extension KeyAction {
     var withoutLockedExecution: KeyAction? {
         switch self {
         case .ha(var value) where value.controlLocked:

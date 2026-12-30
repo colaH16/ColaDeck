@@ -83,6 +83,8 @@ struct HAEditor: View {
     }
     /// A temporary Discord hold uses the whole press, so it cannot have a long action.
     private var isBlocked: Bool { longPress && model.draft.discord?.action.temporary == true }
+    /// A stored key is on no device. Its target can be edited, but its live state is not shown.
+    private var isStored: Bool { model.isStorage(model.selection) }
 
     var body: some View {
         let scope = self.scope
@@ -98,7 +100,8 @@ struct HAEditor: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .id(scope)
         .onChange(of: scope) { request = nil }
-        .onChange(of: assigned, initial: true) { _, item in if let item { remember(item) } }
+        // Only the name matters here, so a state change must not count as one.
+        .onChange(of: assigned.map { [$0.id, $0.name] }, initial: true) { if let assigned { remember(assigned) } }
         .sheet(item: $request) { sheet($0) }
     }
 
@@ -120,7 +123,7 @@ struct HAEditor: View {
         openButton(binding == nil ? "기기 선택" : current.map { name($0.entityID) } ?? "다시 선택 필요",
                    label: longPress ? "길게 누르기 기기" : "기기", Request(scope: scope, target: .device))
         if let ha = current {
-            stateRow(ha.entityID)
+            if !isStored { stateRow(ha.entityID) }
             if haDomain(ha.entityID) == "switch" { note(haSwitchWarning, .orange) }
             if ha.canTogglePower {
                 Toggle("잠금 중 제어 허용", isOn: Binding(
@@ -151,7 +154,7 @@ struct HAEditor: View {
         }
         if let preset {
             if belongs(preset) {
-                if preset.serverID == home.serverID { stateRow(preset.item.entityID) }
+                if !isStored && preset.serverID == home.serverID { stateRow(preset.item.entityID) }
                 Toggle("잠금 중 제어 허용", isOn: Binding(
                     get: { model.draft.visible && self.preset?.item.controlLocked == true },
                     set: { setPresetLocked(scope, $0) }
@@ -220,7 +223,13 @@ struct HAEditor: View {
 
     // MARK: - Names
 
-    private func name(_ id: String) -> String { home.entity(id)?.name ?? "찾을 수 없는 항목" }
+    private func name(_ id: String) -> String {
+        // Without a state row to say "offline", a stored key keeps its last known name.
+        if isStored, !home.ready, let server = home.serverID, let title = model.entityTitle(of: id, on: server) {
+            return title
+        }
+        return home.entity(id)?.name ?? "찾을 수 없는 항목"
+    }
     /// Entity IDs from another server must not be looked up in this one.
     private func presetName(_ preset: ClimatePreset) -> String {
         home.ready && preset.serverID == home.serverID ? name(preset.item.entityID) : preset.item.title

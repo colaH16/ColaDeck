@@ -1,3 +1,4 @@
+import DeckCore
 import SwiftUI
 
 /// Replaces the board while it cannot be loaded. Details stay hidden until the Mac is unlocked.
@@ -17,7 +18,9 @@ struct BoardFailureView: View {
             Label("배치를 열지 못해 보호 중입니다", systemImage: "lock.shield.fill")
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(.orange)
-            Text("모든 키 동작과 배치 저장을 중지했습니다. 이전 배치나 예시 배치로 대신 실행하지 않습니다.")
+            Text(model.grid == .mk2
+                 ? "모든 키 동작과 배치 저장을 중지했습니다. 이전 배치나 예시 배치로 대신 실행하지 않습니다."
+                 : "D200 배치 저장을 중지했습니다. MK.2 배치와 동작에는 영향이 없습니다.")
                 .fixedSize(horizontal: false, vertical: true)
             if unlocked {
                 if let device {
@@ -97,7 +100,8 @@ struct BoardFailureView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        Text("진단 내용은 자동으로 전송하거나 복사하지 않으며, 파일로 저장하지 않습니다. 배치를 불러온 뒤 MK.2를 직접 다시 연결하세요.")
+        Text("진단 내용은 자동으로 전송하거나 복사하지 않으며, 파일로 저장하지 않습니다."
+             + (model.grid == .mk2 ? " 배치를 불러온 뒤 MK.2를 직접 다시 연결하세요." : ""))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

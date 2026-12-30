@@ -120,7 +120,7 @@ struct Editor: View {
     var body: some View {
         VStack(spacing: 0) {
             EditorHeader(model: model, device: device)
-            if device.brightnessFailed {
+            if model.grid == .mk2, device.brightnessFailed {
                 BrightnessWarning()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18)
@@ -195,6 +195,7 @@ struct Editor: View {
     }
 
     private func resumeIfReady() {
+        guard device.workspace.current === model else { return }
         if model.resumeNavigation(refreshDevice: device.refreshEditorLocation) { grid.returnToGrid() }
     }
 
@@ -272,11 +273,13 @@ private struct EditorHeader: View {
     /// The inspector stays mounted behind every sheet, so searches and unfinished choices survive.
     @State private var settings: SettingsSheet?
     @State private var accessibilityFailed = false
+    /// Rebuilds the device picker, which could otherwise keep showing a choice that was refused.
+    @State private var refusedSwitches = 0
     @AppStorage(FirstUseGuide.hiddenKey) private var hidesFirstUse = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
-    private var needsAccessibility: Bool { AccessibilitySettings.isNeeded(for: device.status) }
+    private var needsAccessibility: Bool { model.grid == .mk2 && AccessibilitySettings.isNeeded(for: device.status) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -290,7 +293,7 @@ private struct EditorHeader: View {
                 .padding(.horizontal, 18)
                 .padding(.bottom, 10)
             }
-            if FirstUseGuide.offersBanner(isHidden: hidesFirstUse, isProtected: model.isProtected) {
+            if model.grid == .mk2, FirstUseGuide.offersBanner(isHidden: hidesFirstUse, isProtected: model.isProtected) {
                 FirstUseBanner(onOpen: { settings = .hub(.firstUse) }, onSkip: { hidesFirstUse = true })
                     .padding(.horizontal, 18)
                     .padding(.bottom, 10)
@@ -331,12 +334,32 @@ private struct EditorHeader: View {
             .font(.system(size: 16, weight: .semibold))
             .lineLimit(1)
             .fixedSize()
-            Divider().frame(height: 16)
-            if !needsAccessibility { statusText }
-            if let key = device.pressed.min() {
-                Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
+            Picker("편집 기기", selection: Binding(
+                get: { model.grid }, set: { grid in
+                    guard !device.workspace.select(grid) else { return }
+                    refusedSwitches += 1
+                    GridVoice.refuse("입력 중인 내용이나 열린 확인을 마친 뒤 기기를 바꾸세요.")
+                }
+            )) {
+                ForEach(DeckGrid.allCases, id: \.self) { grid in
+                    Text(grid.editorName).tag(grid)
+                }
             }
-            DeckUSBButton(model: model, device: device)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 126)
+            .id(refusedSwitches)
+            .accessibilityIdentifier("editor.device")
+            if model.grid == .mk2 {
+                if !needsAccessibility { statusText }
+                if let key = device.pressed.min() {
+                    Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
+                }
+                DeckUSBButton(model: model, device: device)
+            } else {
+                Label("편집 전용", systemImage: "pencil").foregroundStyle(.secondary)
+                    .help("D200에 연결하거나 동작을 실행하지 않습니다. MK.2는 저장된 배치로 계속 동작합니다.")
+            }
             Spacer()
             settingsMenu
             // Keep the inspector mounted so even a partially chosen action survives a preview.
@@ -392,7 +415,7 @@ private struct PageControls: View {
                 .disabled(model.menuPages.isEmpty)
                 .help(model.pageMenuTitle)
                 pageButton(forward: true)
-                linkToggle
+                if model.grid == .mk2 { linkToggle }
             }
             Button { managingPages = true } label: { Label("페이지 관리", systemImage: "rectangle.stack") }
                 .disabled(model.readOnly)
@@ -453,10 +476,10 @@ private struct DeckMetrics {
     let gap: CGFloat = 14
     let inset: CGFloat = 22
 
-    init(size: CGSize) {
-        let columns = CGFloat(DeckSpec.columns)
+    init(size: CGSize, storage: Bool) {
+        let columns = CGFloat(DeckSpec.columns + (storage ? 1 : 0))
         let rows = CGFloat(DeckSpec.rows)
-        let usableWidth: CGFloat = size.width - inset * 2 - gap * (columns - 1)
+        let usableWidth: CGFloat = size.width - inset * 2 - gap * (columns - 1) - (storage ? 24 : 0)
         let usableHeight: CGFloat = size.height - inset * 2 - gap * (rows - 1)
         let fitted: CGFloat = min(usableWidth / columns, usableHeight / rows)
         key = max(48, min(120, fitted.rounded(.down)))
@@ -477,7 +500,7 @@ private struct DeckPreview: View {
     var body: some View {
         VStack(spacing: 12) {
             GeometryReader { proxy in
-                panel(DeckMetrics(size: proxy.size))
+                panel(DeckMetrics(size: proxy.size, storage: model.showsStorage))
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
             Text(model.navigationPause.map { "이동 보류 · \($0.rawValue)" } ?? hint)
@@ -517,6 +540,9 @@ private struct DeckPreview: View {
         }
         if model.preview {
             return "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요. 길게 누르기는 오른쪽 클릭으로 엽니다."
+        }
+        if model.hasForeignClip, !model.readOnly {
+            return "다른 기기에서 복사한 키입니다. 붙여넣을 칸을 선택하고 ⌘V 또는 Ctrl+V를 누르세요."
         }
         if case .key(_, _, let cut) = model.clipboard, !model.readOnly {
             return cut ? "붙여넣을 칸을 선택하고 ⌘V 또는 Ctrl+V로 이동하세요. 키가 있으면 서로 교환합니다."
@@ -598,7 +624,7 @@ private struct DeckPreview: View {
             Button((cut ? (exchange ? "키 교환" : "키 이동") : "키 붙여넣기") + "  ⌘V / Ctrl+V") {
                 transfer(.paste, at: index)
             }
-            if !cut {
+            if !cut && !model.hasForeignClip {
                 Button((exchange ? "키 교환" : "이동하여 붙여넣기") + "  ⌥⌘V") { transfer(.move, at: index) }
             }
         }
@@ -613,7 +639,7 @@ private struct DeckPreview: View {
     /// Starts a move or changes its target. Only `activate` moves the key.
     private func aim(_ direction: MoveCommandDirection) {
         guard var next = activeMove else {
-            let target = DeckSpec.neighbor(of: model.selection, toward: direction)
+            let target = DeckSpec.neighbor(of: model.selection, toward: direction, grid: model.grid)
             guard let started = GridMove(model, toward: direction) else {
                 if let block = model.moveBlock(from: model.selection, to: target) { GridVoice.refuse(block) }
                 return
@@ -664,17 +690,29 @@ private struct DeckPreview: View {
 
     private func panel(_ metrics: DeckMetrics) -> some View {
         let lockedSlots = model.layout.slots(model.page, locked: true)
-        return VStack(spacing: metrics.gap) {
-            ForEach(0..<DeckSpec.rows, id: \.self) { row in
-                HStack(spacing: metrics.gap) {
-                    ForEach(DeckSpec.grid.keys(inRow: row), id: \.self) { index in
-                        slot(index, size: metrics.key, lockedSlots: lockedSlots)
+        return HStack(spacing: metrics.gap) {
+            VStack(spacing: metrics.gap) {
+                ForEach(0..<model.grid.rows, id: \.self) { row in
+                    HStack(spacing: metrics.gap) {
+                        ForEach(model.grid.keys(inRow: row), id: \.self) { index in
+                            slot(index, metrics: metrics, lockedSlots: lockedSlots)
+                        }
                     }
                 }
             }
+            .padding(metrics.inset)
+            .background(PanelBackground(isFocused: isGridFocused))
+            if model.showsStorage {
+                VStack(spacing: metrics.gap) {
+                    Text("보관함").font(.caption.bold())
+                    slot(model.grid.keyCount, metrics: metrics, lockedSlots: lockedSlots)
+                    Text("15번").font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 14))
+                .help("이 페이지나 폴더에 보관한 키입니다. 실제 키로 옮기기 전에는 표시하거나 실행하지 않습니다.")
+            }
         }
-        .padding(metrics.inset)
-        .background(PanelBackground(isFocused: isGridFocused))
         .focusable()
         .focusEffectDisabled()
         .focused($isGridFocused)
@@ -690,16 +728,17 @@ private struct DeckPreview: View {
         return .allowed(result)
     }
 
-    private func slot(_ index: Int, size: CGFloat, lockedSlots: [Entry?]) -> some View {
+    private func slot(_ index: Int, metrics: DeckMetrics, lockedSlots: [Entry?]) -> some View {
         let nonce = model.dragNonce
         let entry = model.slots[index]
         let slotDrop = drop(at: index)
         let status = GridSlotStatus(model, at: index, lockedSlots: lockedSlots)
-        return LiveKey(sources: sources, entry: entry, locked: model.preview) { key in
+        return LiveKey(sources: sources, entry: entry, locked: model.preview, stored: model.isStorage(index)) { key in
             SlotView(
                 index: index,
                 key: key,
-                size: size,
+                size: metrics.key,
+                width: model.grid.editorWidth(of: index, side: metrics.key, gap: metrics.gap),
                 isSelected: model.selection == index && !model.preview,
                 blank: model.preview && entry == nil,
                 drop: slotDrop,
@@ -734,7 +773,7 @@ private struct DeckPreview: View {
             }
         }
         .dropDestination(for: String.self) { items, _ in
-            model.acceptDrop(items, at: index)
+            nonce == model.dragNonce && model.acceptDrop(items, at: index)
         } isTargeted: { targeted in
             if targeted {
                 dropTarget = index
@@ -903,10 +942,14 @@ private struct LiveKey<Content: View>: View {
     let sources: PreviewSources
     let entry: Entry?
     let locked: Bool
+    let stored: Bool
     @ViewBuilder let content: (KeyPreview?) -> Content
 
     var body: some View {
-        if let rule = entry?.shownBattery(locked: locked) {
+        if stored {
+            // Never attach live observers to a retained key, even in the inspector.
+            content(entry.map { KeyPreview($0) })
+        } else if let rule = entry?.shownBattery(locked: locked) {
             LiveBattery(rule: rule) { battery in painted(battery) }
         } else {
             painted(nil)
@@ -1013,6 +1056,7 @@ private struct SlotView: View {
     let index: Int
     let key: KeyPreview?
     let size: CGFloat
+    let width: CGFloat
     let isSelected: Bool
     let blank: Bool
     /// What dropping the key that is dragged or aimed here would do. Nil without one.
@@ -1057,7 +1101,7 @@ private struct SlotView: View {
     private var draggableFace: some View {
         if blank {
             RoundedRectangle(cornerRadius: size * 0.2).fill(.black)
-                .frame(width: size, height: size)
+                .frame(width: width, height: size)
         } else if key != nil, canDrag {
             face
                 .contentShape(Rectangle())
@@ -1068,7 +1112,7 @@ private struct SlotView: View {
     }
 
     private var face: some View {
-        KeyFace(key: key, size: size)
+        KeyFace(key: key, size: size, width: width)
     }
 
     private var ring: some View {
@@ -1129,6 +1173,7 @@ private struct KeyFace: View {
 
     let key: KeyPreview?
     let size: CGFloat
+    var width: CGFloat? = nil
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.2, style: .continuous)
@@ -1150,7 +1195,7 @@ private struct KeyFace: View {
                     .foregroundStyle(Color.white.opacity(0.22))
             }
         }
-        .frame(width: size, height: size)
+        .frame(width: width ?? size, height: size)
     }
 
     private func filledBackground(_ shape: RoundedRectangle, rgb: Int?) -> some View {
@@ -1425,7 +1470,11 @@ private struct InspectorView: View {
     private var editingSections: some View {
         VStack(alignment: .leading, spacing: 14) {
             InspectorSummary(sources: sources, model: model)
-            lockSection.disabled(model.readOnly)
+            if model.isStorage(model.selection) {
+                ActionNote(text: "보관함에서는 잠금 중에도 표시하거나 실행하지 않습니다. 실제 키로 옮길 때 권한을 확인하세요.")
+            } else {
+                lockSection.disabled(model.readOnly)
+            }
             if !model.preview { tabBar }
             ZStack(alignment: .topLeading) {
                 InspectorPane(isActive: activeTab == .display) {
@@ -2129,7 +2178,9 @@ private struct InspectorSummary: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            LiveKey(sources: sources, entry: previewEntry, locked: model.preview) { KeyFace(key: $0, size: 58) }
+            LiveKey(sources: sources, entry: previewEntry, locked: model.preview, stored: model.isStorage(model.selection)) {
+                KeyFace(key: $0, size: 58)
+            }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(model.selection + 1)번 키")
@@ -2384,7 +2435,7 @@ private struct StatusBar: View {
             }
             Spacer(minLength: 12)
             if model.diagnostic == nil {
-                Text("\(model.occupiedCount)/\(DeckSpec.slotCount)칸 사용")
+                Text(model.occupancyText)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .fixedSize()

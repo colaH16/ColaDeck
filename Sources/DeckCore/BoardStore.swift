@@ -22,7 +22,7 @@ public enum BoardStoreError: LocalizedError, Equatable, Sendable {
 
 /// Stores a board as v6 JSON. Older files are input only, and only `load()` converts them:
 /// `board.json` v2 through v5 is replaced in place, and v1 `layout.json` is imported when there is
-/// no `board.json`. The v1 file itself is left untouched.
+/// no `board.json` on MK.2. D200 uses only its marked v6 file. The v1 file itself is left untouched.
 ///
 /// Edges worth knowing:
 /// - A `board.json` that exists but cannot be used is an error, never a reason to import v1.
@@ -60,22 +60,24 @@ public struct BoardStore: Sendable {
     /// Serializes writers in this process, across all store values.
     private static let lock = NSLock()
 
+    public let grid: DeckGrid
     private let url: URL
     private let legacyURL: URL
     /// Lets tests interfere at the last moment before the file is replaced.
     private let beforeCommit: @Sendable () throws -> Void
 
-    public init(url: URL) {
-        self.init(url: url, beforeCommit: {})
+    public init(url: URL, grid: DeckGrid = .mk2) {
+        self.init(url: url, grid: grid, beforeCommit: {})
     }
 
-    init(url: URL, beforeCommit: @escaping @Sendable () throws -> Void) {
+    init(url: URL, grid: DeckGrid = .mk2, beforeCommit: @escaping @Sendable () throws -> Void) {
+        self.grid = grid
         self.url = url
         self.legacyURL = url.deletingLastPathComponent().appending(path: "layout.json")
         self.beforeCommit = beforeCommit
     }
 
-    /// Returns the stored board, first converting an older file, or the sample if there is none.
+    /// Returns the stored board, first converting an older file, or the model’s initial board if absent.
     /// Every failure is a `BoardMigrationFailure`.
     public func load() throws -> Board {
         do {
@@ -83,7 +85,7 @@ public struct BoardStore: Sendable {
         } catch {
             throw BoardMigrationFailure(.invalidLocation, .read)
         }
-        guard let source = try readSource() else { return Self.fresh }
+        guard let source = try readSource() else { return fresh }
         guard source.stored.version < StoredBoard.currentVersion else { return source.stored.board }
         return try migrate(from: source.stored.version)
     }
@@ -93,15 +95,22 @@ public struct BoardStore: Sendable {
         try write(board, replacing: nil)
     }
 
-    /// Saves only if the stored board, or the sample if there is none, still equals `expected`.
+    /// Saves only if the stored board, or the model’s initial board if absent, still equals `expected`.
     public func save(_ board: Board, replacing expected: Board) throws {
         try write(board, replacing: expected)
     }
 
+    /// Recheck the clipboard source without converting a legacy file or writing anything.
+    public func isCurrent(_ board: Board) throws -> Bool {
+        try checkLocation()
+        guard let stored = try readSource()?.stored else { return board == fresh }
+        return stored.version == StoredBoard.currentVersion && stored.board == board
+    }
+
     // MARK: - Reading
 
-    private static var fresh: Board {
-        Board(first: Layout.sample.tiles(.normal))
+    private var fresh: Board {
+        Board(first: grid == .mk2 ? Layout.sample.tiles(.normal) : [], grid: grid)
     }
 
     private func checkLocation() throws {
@@ -121,9 +130,13 @@ public struct BoardStore: Sendable {
             guard data.count <= Self.legacySizeLimit || data.count <= Self.limit(for: data) else {
                 throw BoardMigrationFailure(.tooLarge, .read)
             }
-            return Source(url: url, stored: try StoredBoard(board: data))
+            let stored = try StoredBoard(board: data)
+            guard stored.board.grid == grid else {
+                throw BoardMigrationFailure(.conflict, .read, version: stored.version)
+            }
+            return Source(url: url, stored: stored)
         }
-        if let data = try read(legacyURL, limit: Self.legacySizeLimit) {
+        if grid == .mk2, let data = try read(legacyURL, limit: Self.legacySizeLimit) {
             return Source(url: legacyURL, stored: try StoredBoard(layout: data))
         }
         return nil
@@ -263,6 +276,7 @@ public struct BoardStore: Sendable {
 
     private func write(_ board: Board, replacing expected: Board?) throws {
         try checkLocation()
+        guard board.grid == grid else { throw BoardStoreError.conflict }
         let board = try board.validated()
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true
@@ -270,7 +284,7 @@ public struct BoardStore: Sendable {
         try exclusively { _ in
             let current = try readSource()?.stored
             if let current, current.version < StoredBoard.currentVersion { throw BoardStoreError.conflict }
-            if let expected, (current?.board ?? Self.fresh) != expected {
+            if let expected, (current?.board ?? fresh) != expected {
                 throw BoardStoreError.conflict
             }
             let staged = try writeStaged(board)
@@ -298,6 +312,7 @@ public struct BoardStore: Sendable {
 
     /// Writes a complete v6 file next to the board, then reads it back and validates it.
     private func writeStaged(_ board: Board) throws -> (url: URL, data: Data) {
+        guard board.grid == grid else { throw BoardStoreError.conflict }
         let data = try StoredBoard.encode(board)
         guard data.count <= Self.sizeLimit else { throw BoardStoreError.tooLarge }
         let staged = temporaryURL()
@@ -356,7 +371,7 @@ extension BoardStore {
         try checkLocation()
         let original = try damagedFile()
         return try BoardRepair.plan(
-            original: original, backup: backup.validated(), trusted: trusted, source: source, full: full
+            original: original, backup: backup.forGrid(grid), trusted: trusted, source: source, full: full
         )
     }
 
@@ -366,7 +381,7 @@ extension BoardStore {
         if let bytes = try Self.bytes(at: url) {
             file = url
             data = bytes
-        } else if let bytes = try Self.bytes(at: legacyURL, limit: Self.legacySizeLimit) {
+        } else if grid == .mk2, let bytes = try Self.bytes(at: legacyURL, limit: Self.legacySizeLimit) {
             file = legacyURL
             data = bytes
         } else {
@@ -379,6 +394,12 @@ extension BoardStore {
             guard let version = failure.sourceVersion, ["damaged", "invalidContent"].contains(failure.code),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (root["version"] as? Int) == version else { throw failure }
+            if file == url {
+                let marker = (root["board"] as? [String: Any])?["grid"]
+                guard grid == .mk2 ? marker == nil : (marker as? String) == grid.rawValue else {
+                    throw BoardStoreError.conflict
+                }
+            }
             return BoardRepair.Original(url: file, data: data, proof: BoardRepair.proof(at: file),
                                         version: version, location: failure.location)
         }

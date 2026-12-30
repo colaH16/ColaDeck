@@ -1,3 +1,4 @@
+import DeckCore
 import Foundation
 
 /// AC-059. One defaults key per confirmation. Even if the damaged value currently
@@ -22,13 +23,16 @@ struct BackupPreferenceRepair: Identifiable, Equatable, Sendable {
         return equal(lhs.original, rhs.original) && equal(lhs.replacement, rhs.replacement)
     }
 
-    static func damagedGroups(in defaults: UserDefaults) -> Set<BackupGeneral.Group> {
-        Set(changes(in: defaults, using: BackupGeneral(defaults)).map(\.group))
+    static func damagedGroups(in defaults: UserDefaults, grid: DeckGrid = .mk2) -> Set<BackupGeneral.Group> {
+        let supported = BackupGeneral.Group.compatible(from: grid, to: grid)
+        return Set(changes(in: defaults, using: BackupGeneral(defaults)).map(\.group)).intersection(supported)
     }
 
-    static func plans(defaults: UserDefaults, from source: BackupGeneral) throws -> [Self] {
+    static func plans(defaults: UserDefaults, from source: BackupGeneral,
+                      sourceGrid: DeckGrid = .mk2, target: DeckGrid = .mk2) throws -> [Self] {
         guard source.brightness.isValid else { throw BackupProblem.invalid }
-        return try changes(in: defaults, using: source).map { change in
+        let supported = BackupGeneral.Group.compatible(from: sourceGrid, to: target)
+        return try changes(in: defaults, using: source).filter { supported.contains($0.group) }.map { change in
             try Self(id: change.key, group: change.group, summary: change.summary,
                      before: change.before, after: change.after,
                      original: encode(change.key, change.original),
@@ -170,7 +174,7 @@ struct BackupPreferenceRepair: Identifiable, Equatable, Sendable {
             var after = before
             let enabled = source[keyPath: path]
             after[keyPath: path] = enabled
-            result.append(Change(key: key, group: key == USBRecovery.enabledKey ? .recovery : .startup,
+            result.append(Change(key: key, group: key == USBRecovery.enabledKey ? .recovery : key == StartupPolicy.usbKey ? .usb : .startup,
                                  summary: "\(name) 손상 · \(enabled ? "켬" : "끔")으로 복구",
                                  before: before, after: after, original: raw, replacement: enabled))
         }

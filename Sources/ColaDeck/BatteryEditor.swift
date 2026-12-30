@@ -113,14 +113,19 @@ struct BatteryEditor: View {
             }
         }
         .pickerStyle(.menu)
-        .onAppear { monitor.beginPicking() }
-        .onDisappear { monitor.endPicking() }
+        .background {
+            // Keep the retained target editable from the known catalog without starting a poll.
+            if !model.isStorage(model.selection) {
+                Color.clear.onAppear { monitor.beginPicking() }.onDisappear { monitor.endPicking() }
+            }
+        }
     }
 
     private func label(_ device: BatteryDevice, _ rule: BatteryRule) -> String {
         let duplicate = monitor.devices.contains { $0.name == device.name && $0.target != device.target }
         let suffix = duplicate ? " (\(device.target.id.prefix(6)))" : ""
         let name = (device.name.isEmpty ? device.target.kind.title : device.name) + suffix
+        if model.isStorage(model.selection) { return name }
         if model.preview && (hidden || !rule.showLocked || device.target != rule.target) { return name }
         guard let percent = device.percent, BatteryLevel(percent) != nil else { return name + " · 미확인" }
         return "\(name) · \(percent)%"

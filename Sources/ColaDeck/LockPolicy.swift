@@ -310,8 +310,8 @@ enum LockPolicy {
     /// live value, which would then return unasked.
     private static func settleFolderKeys(in board: inout Board, since before: Board) throws {
         for page in board.pages + board.folderIDs {
-            let old = before.slots(page)
-            for (index, slot) in board.slots(page).enumerated() {
+            let old = before.activeSlots(page)
+            for (index, slot) in board.activeSlots(page).enumerated() {
                 guard let entry = slot, entry.kind == .folder, old[index]?.visible != entry.visible else { continue }
                 let settled = withoutGrants(entry)
                 if settled != entry { try board.set(settled, at: index, on: page) }
@@ -332,7 +332,7 @@ enum LockPolicy {
     }
 
     fileprivate static func key(at place: LockPlace, in board: Board, locked: Bool = false) -> Entry? {
-        let slots = board.slots(place.page, locked: locked)
+        let slots = board.activeSlots(place.page, locked: locked)
         return slots.indices.contains(place.index) ? slots[place.index] : nil
     }
 }
@@ -350,7 +350,7 @@ private struct LockPlace: Hashable {
     /// Every slot in board order.
     static func all(in board: Board) -> [LockPlace] {
         (board.pages + board.folderIDs).flatMap { page in
-            (0..<DeckSpec.slotCount).map { LockPlace(page: page, index: $0) }
+            (0..<board.grid.keyCount).map { LockPlace(page: page, index: $0) }
         }
     }
 }
@@ -377,8 +377,8 @@ private struct LockState {
     init(_ board: Board) {
         let accounts = board.quotaAccounts(locked: true)
         for page in board.pages + board.folderIDs {
-            let open = board.slots(page, locked: true)
-            for (index, slot) in board.slots(page).enumerated() {
+            let open = board.activeSlots(page, locked: true)
+            for (index, slot) in board.activeSlots(page).enumerated() {
                 guard let entry = slot else { continue }
                 let place = LockPlace(page: page, index: index)
                 let stored = Self.grants(of: entry)
@@ -506,7 +506,7 @@ private struct LockReport {
 
     /// Where an edited folder is used, and the pages that lead to it.
     private func usage(of folder: UUID) -> [String] {
-        let uses = FolderUsage.saved(of: folder, in: after)
+        let uses = FolderUsage.active(of: folder, in: after)
         guard !uses.isEmpty else { return ["\(name(folder)): 여는 키 없음"] }
         let all = roots(of: folder, locked: false).map(name).joined(separator: ", ")
         let open = roots(of: folder, locked: true).map(name).joined(separator: ", ")
@@ -524,7 +524,8 @@ private struct LockReport {
             }
             // Multi-actions never run while locked.
             if !locked { sources += after.multis(opening: next).flatMap { after.multiReferences(to: $0.id) } }
-            for source in sources where seen.insert(source.page).inserted { queue.append(source.page) }
+            for source in sources where after.grid.position(of: source.index) != nil
+                && seen.insert(source.page).inserted { queue.append(source.page) }
         }
         return after.pages.filter(seen.contains)
     }

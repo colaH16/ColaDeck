@@ -81,7 +81,7 @@ struct DeviceScreen {
     /// Returns to the start page unless every step to the current panel is still allowed.
     mutating func refresh(_ board: Board) {
         guard session != .unknown, !locked || board.activeLockedStart != nil else {
-            entries = Array(repeating: nil, count: 15)
+            entries = Array(repeating: nil, count: board.grid.keyCount)
             page = nil
             path = []
             return
@@ -94,7 +94,7 @@ struct DeviceScreen {
             path = []
         }
         page = current
-        entries = board.slots(current, locked: locked)
+        entries = board.activeSlots(current, locked: locked)
     }
 
     private func isRouteValid(to page: UUID, board: Board) -> Bool {
@@ -114,7 +114,7 @@ struct DeviceScreen {
 
     /// Whether the key still runs a list that ends in this folder. Lists never run while locked.
     private func isOpenedByList(_ step: Step, target: UUID, board: Board) -> Bool {
-        let slots = board.slots(step.page)
+        let slots = board.activeSlots(step.page)
         guard session == .unlocked, slots.indices.contains(step.index), let entry = slots[step.index],
               entry.kind == .regular, case .multi(let id)? = step.longPress ? entry.longAction : entry.action
         else { return false }
@@ -500,44 +500,59 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     @Published private(set) var recovering = false
     /// The latest diagnostic lines, newest first. They identify no device, board or account.
     @Published private(set) var recoveryHistory: [String] = []
-    lazy var editor = EditorModel(store: BoardStore(url: URL.applicationSupportDirectory
-        .appending(path: "ColaDeck/board.json")), confirmPageExposure: { DeckController.confirmPageExposure($0) })
+    lazy var workspace = EditorWorkspace(root: URL.applicationSupportDirectory.appending(path: "ColaDeck"),
+                                         confirmPageExposure: { DeckController.confirmPageExposure($0) })
+    var editor: EditorModel { workspace.mk2 }
 
     /// Test models have no alert and deny exposure by default.
     private static func confirmPageExposure(_ labels: [String]) -> Bool {
         guard ConsoleSession.current() == .unlocked else { return false }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "잠금 중에 새로 열리는 페이지가 있습니다"
+        alert.messageText = "잠금 중 표시되거나 실행될 수 있는 항목이 늘어납니다"
         alert.informativeText = labels.joined(separator: ", ") +
-            "\n\n이 페이지에서 잠금 중 표시와 실행을 허용한 키를 누구나 사용할 수 있습니다. 변경할까요?"
+            "\n\n표시를 허용한 키와 정보가 보이거나 폴더가 열리고, 실행을 허용한 동작을 누구나 사용할 수 있습니다. 변경할까요?"
         alert.addButton(withTitle: "취소").keyEquivalent = "\r"
         alert.addButton(withTitle: "변경").keyEquivalent = ""
         return alert.runModal() == .alertSecondButtonReturn && ConsoleSession.current() == .unlocked
     }
 
     /// Kept here with the model, so that closing the window loses nothing.
-    let editorSession = EditorSession()
+    var editorSession: EditorSession { workspace.mk2Session }
     let backups = BackupCoordinator(archive: BackupArchive(root:
         URL.applicationSupportDirectory.appending(path: "ColaDeck/Backups", directoryHint: .isDirectory)))
 
+    let d200Backups = BackupCoordinator(archive: BackupArchive(root:
+        URL.applicationSupportDirectory.appending(path: "ColaDeck/D200/Backups", directoryHint: .isDirectory),
+        grid: .d200), grid: .d200)
+
     private func startBackups() {
-        backups.available = { [weak self] in
-            guard let self else { return false }
+        backups.peer = d200Backups
+        d200Backups.peer = backups
+        // Recover shared preferences before either peer snapshots them at launch.
+        let d200First = BackupTransaction.pending(.standard, grid: .d200)
+        if d200First { start(d200Backups, for: workspace.d200, session: workspace.d200Session) }
+        start(backups, for: editor, session: editorSession)
+        if !d200First { start(d200Backups, for: workspace.d200, session: workspace.d200Session) }
+        recoveryEnabled = USBRecovery.isEnabled(in: .standard)
+    }
+
+    private func start(_ coordinator: BackupCoordinator, for model: EditorModel, session: EditorSession) {
+        coordinator.available = { [weak self, weak model] in
+            guard let self, let model else { return false }
             return !isTerminating && !stopping && multiRunner.key == nil && pressed.isEmpty
                 && keys.press == nil && !discord.hasPress && !obs.hasPress && !home.hasPendingAction
                 && !obs.state.recordBusy && !obs.state.bufferBusy && !launcher.hasPendingAction
-                && !editorSession.isUnfinished(in: editor)
+                && !session.isUnfinished(in: model)
         }
-        backups.didRestore = { [weak self] old, new in
-            guard let self else { return }
+        coordinator.didRestore = { [weak self, weak model] old, new in
+            if old.feedback != new.feedback { NotificationCenter.default.post(name: FeedbackStrength.changed, object: nil) }
+            guard let self, model?.grid == .mk2 else { return }
             if old.usbRecovery != new.usbRecovery { setRecoveryEnabled(new.usbRecovery) }
             if old.brightness != new.brightness { _ = applyBrightness(new.brightness) }
-            if old.feedback != new.feedback { NotificationCenter.default.post(name: FeedbackStrength.changed, object: nil) }
         }
-        backups.warningsEnabled = true
-        backups.start(editor)
-        recoveryEnabled = USBRecovery.isEnabled(in: .standard)
+        coordinator.warningsEnabled = true
+        coordinator.start(model)
     }
     let menuBar = MenuBarController()
     private let quitGuard = QuitGuard.alerts()
@@ -596,6 +611,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private var protection: AnyCancellable?
     private var conflict: AnyCancellable?
     private var navigationSetting: AnyCancellable?
+    private var editorSelection: AnyCancellable?
     private var asleep = false
     /// Kept apart from the board, so that neither a backup nor undo changes it.
     private static let navigationLinkedKey = "navigationLinked"
@@ -690,25 +706,30 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     private func followNavigation() {
         editor.navigationLinked = UserDefaults.standard.object(forKey: Self.navigationLinkedKey) as? Bool ?? true
-        editor.isEditingNavigationTarget = { [weak self] in
-            guard let self else { return true }
-            let window = menuBar.editorAnchor?.window
-            return window?.attachedSheet != nil || NSApp.modalWindow != nil
-                || editorSession.sheet(for: editor) != nil
-        }
-        editor.isChoosingAction = { [weak self] in
-            guard let self else { return true }
-            return editorSession.isUnfinished(in: editor)
-        }
-        editor.navigationInput = { [weak self] in
-            NavigationInput(self?.menuBar.editorAnchor?.window?.firstResponder)
-        }
-        editor.finishTextInput = { [weak self] in
-            guard let window = self?.menuBar.editorAnchor?.window,
-                  NavigationInput(window.firstResponder) == .text else { return false }
-            return window.makeFirstResponder(nil) && NavigationInput(window.firstResponder) == .idle
+        for model in [editor, workspace.d200] {
+            model.isEditingNavigationTarget = { [weak self, weak model] in
+                guard let self, let model, workspace.current === model else { return true }
+                let window = menuBar.editorAnchor?.window
+                return window?.attachedSheet != nil || NSApp.modalWindow != nil
+                    || workspace.session.sheet(for: model) != nil
+            }
+            model.isChoosingAction = { [weak self, weak model] in
+                guard let self, let model, workspace.current === model else { return true }
+                return workspace.session.isUnfinished(in: model)
+            }
+            model.navigationInput = { [weak self] in
+                NavigationInput(self?.menuBar.editorAnchor?.window?.firstResponder)
+            }
+            model.finishTextInput = { [weak self, weak model] in
+                guard let self, workspace.current === model, let window = menuBar.editorAnchor?.window,
+                      NavigationInput(window.firstResponder) == .text else { return false }
+                return window.makeFirstResponder(nil) && NavigationInput(window.firstResponder) == .idle
+            }
         }
         editor.onBrowse = { [weak self] place in self?.browseDevice(place) }
+        // The device may have moved while D200 was shown. Also published before the new value is stored.
+        editorSelection = workspace.$selected.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshEditorLocation() }
         // Published before the new value is stored, so this has to run a moment later.
         navigationSetting = editor.$navigationLinked.dropFirst().removeDuplicates().receive(on: DispatchQueue.main)
             .sink { [weak self] linked in
@@ -720,7 +741,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     /// Whether the device and the editor may move each other right now.
     private var canLinkNavigation: Bool {
-        editor.navigationLinked && worker?.acceptingInput == true && generation != 0
+        workspace.selected == .mk2 && editor.navigationLinked && worker?.acceptingInput == true && generation != 0
             && !asleep && !stopping && !recovering && !handingOff && !isTerminating
             && !editor.isProtected && editor.diagnostic == nil && board == editor.layout
             && screen.session == .unlocked && ConsoleSession.current() == .unlocked
@@ -802,14 +823,17 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     @objc private func screenLocked() { leave(.locked) }
-    @objc private func screenUnlocked() { sessionWatch.observe(.unlocked); backups.notify() }
+    @objc private func screenUnlocked() { sessionWatch.observe(.unlocked); backups.notify(); d200Backups.notify() }
     @objc private func leavingSession() { leave(.unknown) }
 
     private func leave(_ session: ConsoleSession) {
         handoffTask?.cancel()
         editor.receiveDevicePlace(nil)
         editor.invalidateTargetPicks()
+        workspace.d200.receiveDevicePlace(nil)
+        workspace.d200.invalidateTargetPicks()
         backups.locked()
+        d200Backups.locked()
         sessionWatch.observe(session)
     }
 
@@ -818,7 +842,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         editor.receiveDevicePlace(nil)
         handoffTask?.cancel()
         editor.invalidateTargetPicks()
+        workspace.d200.receiveDevicePlace(nil)
+        workspace.d200.invalidateTargetPicks()
         backups.locked()
+        d200Backups.locked()
         worker?.suspend(true)
         sessionWatch.observe(.unknown)
         recovery.sleep(true)
@@ -848,7 +875,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard !isReviewingQuit else { return false }
         isReviewingQuit = true
         defer { isReviewingQuit = false }
-        return quitGuard.allowsQuit(editor, settings: .shared, reveal: { menuBar.openEditor() })
+        return quitGuard.allowsQuit(workspace, settings: .shared, reveal: { menuBar.openEditor() })
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -865,7 +892,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         quotaBoard = nil
         quotaFollower.follow(nil)
         backups.preferencesChanged()
-        guard discord.needsShutdown || backups.writing else { return .terminateNow }
+        d200Backups.preferencesChanged()
+        guard discord.needsShutdown || backups.writing || d200Backups.writing else { return .terminateNow }
         discord.disconnect()
         Task { @MainActor in
             let deadline = ContinuousClock.now + .seconds(5)
@@ -879,7 +907,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                 alert.addButton(withTitle: "종료")
                 alert.runModal()
             }
-            await backups.prepareToQuit()
+            async let mk2Writes: Void = backups.prepareToQuit()
+            async let d200Writes: Void = d200Backups.prepareToQuit()
+            _ = await (mk2Writes, d200Writes)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -974,7 +1004,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     func toggle(editor: EditorModel) {
-        guard !handingOff else { return }
+        guard editor === self.editor, !handingOff else { return }
         guard !recovering else { return stopRecovery() }
         // Whatever the user decides here, a later removal starts with new limits.
         recovery.stop(.user)

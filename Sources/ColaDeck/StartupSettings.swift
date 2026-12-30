@@ -61,6 +61,7 @@ final class LoginItem: ObservableObject {
 /// so changing one here never touches a live connection.
 @MainActor
 struct StartupSettings: View {
+    var showsUSB = true
     @Environment(\.dismiss) private var dismiss
     @AppStorage(StartupPolicy.usbKey) private var connectUSB = false
     @AppStorage(StartupPolicy.haKey) private var connectHA = false
@@ -139,8 +140,10 @@ struct StartupSettings: View {
     private var launchSection: some View {
         Section("ColaDeck을 열 때") {
             note("직접 열거나 로그인할 때 실행되면, 켜 둔 항목만 각각 따로 연결합니다.")
-            Toggle("Stream Deck MK.2 자동 연결", isOn: $connectUSB)
-            note("Elgato가 실행 중이면 USB 연결을 건너뜁니다. Elgato 앱을 종료한 후 ‘MK.2 연결’을 다시 누르세요.")
+            if showsUSB {
+                Toggle("Stream Deck MK.2 자동 연결", isOn: $connectUSB)
+                note("Elgato가 실행 중이면 USB 연결을 건너뜁니다. Elgato 앱을 종료한 후 ‘MK.2 연결’을 다시 누르세요.")
+            }
             Toggle("Home Assistant 자동 연결", isOn: $connectHA)
             Label("저장된 주소가 HTTP이면 토큰이 암호화되지 않은 채 전송되어 같은 네트워크에서 노출될 수 있습니다. 가능하면 HTTPS를 사용하세요.",
                   systemImage: "lock.open.trianglebadge.exclamationmark")

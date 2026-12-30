@@ -72,6 +72,14 @@ enum FolderUsage: Hashable, Sendable {
         return direct + indirect
     }
 
+    /// The same without keys in the storage of D200, which keep the folder from being deleted but open nothing.
+    static func active(of folder: UUID, in board: Board) -> [FolderUsage] {
+        saved(of: folder, in: board).filter { usage in
+            guard case .key(let key, _, _) = usage else { return true }
+            return board.grid.position(of: key.index) != nil
+        }
+    }
+
     /// Unsaved input that opens the folder, or belongs to a key inside it. Input that only keeps the
     /// saved link counts too, since it could not be saved without the folder.
     static func drafts(of folder: UUID, in board: Board, drafts: [DraftEntry]) -> [FolderUsage] {

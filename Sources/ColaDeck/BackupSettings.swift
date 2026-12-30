@@ -24,6 +24,7 @@ struct BackupSettings<Facts: View>: View {
 
     var body: some View {
         Form {
+            LabeledContent("백업 및 복원 대상", value: coordinator.grid.backupName)
             if unlocked {
                 overview
                 if blocked { unsaved }

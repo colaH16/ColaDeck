@@ -8,6 +8,14 @@ enum EditorClip: Equatable {
     case step(MultiAction, UUID, cut: Bool)
 }
 
+/// AC-072. Only copied keys cross editors. Keep all dependencies pinned to the saved graph
+/// and identify this copy even when two different models have identical first-page UUIDs.
+struct ForeignKeyClip {
+    let id = UUID()
+    let clip: EditorClip
+    let source: Board
+}
+
 /// A move is pending only in the destination editor until it saves both lists together.
 struct StepMove: Equatable {
     let original: MultiAction

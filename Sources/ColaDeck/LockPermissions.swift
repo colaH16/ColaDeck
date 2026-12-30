@@ -54,7 +54,7 @@ struct LockCatalog {
         var uses: [UUID: Int] = [:]
         let ids = board.pages + board.folderIDs
         for page in ids {
-            for case let entry? in board.slots(page) {
+            for case let entry? in board.activeSlots(page) {
                 for isLong in [false, true] {
                     let action = isLong ? entry.longAction : entry.action
                     if let folder = entry.folderTarget(longPress: isLong) {
@@ -77,7 +77,7 @@ struct LockCatalog {
                 id: id, name: names[id] ?? BoardPlace.label(for: id, in: board), isFolder: isFolder,
                 isStart: board.activeLockedStart == id, isOn: on.contains(id),
                 // Every folder that can be reached shows at least its back key.
-                isReachable: isFolder ? board.slots(id, locked: true).contains { $0 != nil } : reachable.contains(id),
+                isReachable: isFolder ? board.activeSlots(id, locked: true).contains { $0 != nil } : reachable.contains(id),
                 grants: grants[id] ?? 0, uses: uses[id] ?? 0
             )
         }
@@ -87,14 +87,14 @@ struct LockCatalog {
 
     /// The occupied slots.
     func keys(on page: UUID) -> [LockKey] {
-        let open = board.slots(page, locked: true)
-        return board.slots(page).enumerated().compactMap { index, entry in
+        let open = board.activeSlots(page, locked: true)
+        return board.activeSlots(page).enumerated().compactMap { index, entry in
             entry.map { LockKey(page: page, index: index, entry: $0, isShown: open[index] != nil) }
         }
     }
 
     func location(_ input: LockInput) -> String {
-        let slots = board.slots(input.page)
+        let slots = board.activeSlots(input.page)
         let title = slots.indices.contains(input.index) ? slots[input.index]?.tile.listName : nil
         return "\(names[input.page] ?? "폴더") · \(input.index + 1)번 ‘\(title ?? "빈 칸")’ · \(input.gesture)"
     }
@@ -781,7 +781,7 @@ struct LockPermissions: View {
             if place.isFolder {
                 if place.uses > 0 {
                     DisclosureGroup("여는 위치 \(place.uses)곳 · 권한은 모두 함께 바뀝니다") {
-                        ForEach(Array(FolderUsage.saved(of: place.id, in: session.catalog.board).enumerated()),
+                        ForEach(Array(FolderUsage.active(of: place.id, in: session.catalog.board).enumerated()),
                                 id: \.offset) { _, usage in
                             SettingsNote(usage.text(names: session.catalog.names))
                                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -1,4 +1,5 @@
 import AppKit
+import DeckCore
 
 /// Nonactivating. Never displays a file name, the underlying error or any key details.
 @MainActor
@@ -12,10 +13,10 @@ final class BackupOverlay {
         panel = nil
     }
 
-    func show(local: Bool) {
+    func show(local: Bool, grid: DeckGrid = .mk2) {
         hide()
         guard let area = NSScreen.main?.visibleFrame, ConsoleSession.current() == .unlocked else { return }
-        let frame = NSRect(x: area.maxX - 356, y: area.maxY - 94, width: 340, height: 78)
+        let frame = NSRect(x: area.maxX - 356, y: area.maxY - (grid == .mk2 ? 94 : 182), width: 340, height: 78)
         let window = NSPanel(contentRect: frame, styleMask: [.nonactivatingPanel, .borderless],
                              backing: .buffered, defer: false)
         window.isFloatingPanel = true
@@ -32,7 +33,7 @@ final class BackupOverlay {
         background.wantsLayer = true
         background.layer?.cornerRadius = 14
         background.layer?.masksToBounds = true
-        let label = NSTextField(labelWithString: local ? "ColaDeck · 이 Mac에 백업 실패" : "ColaDeck · 지정 폴더에 백업 실패")
+        let label = NSTextField(labelWithString: local ? "ColaDeck \(grid.backupName) · 이 Mac에 백업 실패" : "ColaDeck \(grid.backupName) · 지정 폴더에 백업 실패")
         label.font = .boldSystemFont(ofSize: 15)
         label.frame = NSRect(x: 18, y: 40, width: 310, height: 23)
         let note = NSTextField(labelWithString: "설정 › 백업 및 복원에서 확인하세요.")

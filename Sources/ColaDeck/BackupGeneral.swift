@@ -2,6 +2,11 @@ import CryptoKit
 import DeckCore
 import Foundation
 
+extension DeckGrid {
+    var backupName: String { self == .mk2 ? "MK.2" : "D200" }
+    func backupKey(_ key: String) -> String { self == .mk2 ? key : key + ".d200" }
+}
+
 /// The entire allowlist. No defaults dump, server, account mapping, keychain item or access token.
 struct BackupGeneral: Codable, Equatable, Sendable {
     var brightness: BrightnessSettings
@@ -12,7 +17,7 @@ struct BackupGeneral: Codable, Equatable, Sendable {
     var discord: Bool
     var obs: Bool
 
-    init(_ defaults: UserDefaults) {
+    init(_ defaults: UserDefaults, grid: DeckGrid = .mk2) {
         brightness = .load(from: defaults)
         feedback = .load(from: defaults)
         usbRecovery = defaults.object(forKey: USBRecovery.enabledKey) as? Bool ?? true
@@ -20,13 +25,25 @@ struct BackupGeneral: Codable, Equatable, Sendable {
         home = defaults.bool(forKey: StartupPolicy.haKey)
         discord = defaults.bool(forKey: StartupPolicy.discordKey)
         obs = defaults.bool(forKey: StartupPolicy.obsKey)
+        // Keep v1 decoding compatible, without copying live MK.2 device
+        // preferences into a D200 snapshot or triggering D200 autosaves.
+        if grid == .d200 {
+            brightness = BrightnessSettings()
+            usbRecovery = false
+            usb = false
+        }
     }
 
     enum Group: String, CaseIterable, Hashable {
         case brightness = "일반·잠금 밝기"
         case feedback = "누름 표시 세기"
-        case startup = "시작 시 연결"
+        case startup = "시작 시 서비스 연결"
+        case usb = "시작 시 MK.2 USB 연결"
         case recovery = "USB 자동 복구"
+
+        static func compatible(from source: DeckGrid, to target: DeckGrid) -> [Group] {
+            source == .mk2 && target == .mk2 ? allCases : [.feedback, .startup]
+        }
     }
 
     func label(_ group: Group) -> String {
@@ -34,8 +51,9 @@ struct BackupGeneral: Codable, Equatable, Sendable {
         case .brightness: return brightness.enabled ? "\(brightness.normal)% · 잠금 \(brightness.locked)%" : "관리 안 함"
         case .feedback: return feedback.title
         case .recovery: return usbRecovery ? "켬" : "끔"
+        case .usb: return usb ? "켬" : "끔"
         case .startup:
-            let items = [(usb, "MK.2"), (home, "HA"), (discord, "Discord"), (obs, "OBS")].filter(\.0)
+            let items = [(home, "HA"), (discord, "Discord"), (obs, "OBS")].filter(\.0)
             return items.isEmpty ? "연결 안 함" : items.map(\.1).joined(separator: ", ")
         }
     }
@@ -45,12 +63,30 @@ struct BackupGeneral: Codable, Equatable, Sendable {
         if groups.contains(.brightness) { next.brightness = other.brightness }
         if groups.contains(.feedback) { next.feedback = other.feedback }
         if groups.contains(.recovery) { next.usbRecovery = other.usbRecovery }
+        if groups.contains(.usb) { next.usb = other.usb }
         if groups.contains(.startup) {
-            next.usb = other.usb
             next.home = other.home
             next.discord = other.discord
             next.obs = other.obs
         }
+        return next
+    }
+
+    /// Takes each field from `current` that differs from `baseline`.
+    fileprivate func keepingChanges(in current: Self, since baseline: Self) -> Self {
+        var next = self
+        func keep<Value: Equatable>(_ field: WritableKeyPath<Self, Value>) {
+            if current[keyPath: field] != baseline[keyPath: field] { next[keyPath: field] = current[keyPath: field] }
+        }
+        keep(\.brightness.enabled)
+        keep(\.brightness.normal)
+        keep(\.brightness.locked)
+        keep(\.feedback)
+        keep(\.usbRecovery)
+        keep(\.usb)
+        keep(\.home)
+        keep(\.discord)
+        keep(\.obs)
         return next
     }
 
@@ -99,6 +135,9 @@ enum BackupProblem: LocalizedError {
 /// Keep a small durable intent, never another plaintext copy of the board in preferences.
 struct BackupTransaction: Codable {
     private static let key = "ColaDeck.pendingRestore.v1"
+    // Missing source/target fields are a legacy MK.2 journal.
+    private let source: DeckGrid?
+    private let target: DeckGrid?
     private let before: BackupGeneral
     private let after: BackupGeneral
     private let nextBoard: Data
@@ -109,33 +148,119 @@ struct BackupTransaction: Codable {
         return Data(SHA256.hash(data: try encoder.encode(board)))
     }
 
-    static func resume(_ defaults: UserDefaults, board: Board) throws {
-        guard let data = defaults.data(forKey: key) else { return }
+    static func pending(_ defaults: UserDefaults, grid: DeckGrid) -> Bool {
+        defaults.object(forKey: grid.backupKey(key)) != nil
+    }
+
+    private static func requireSingleIntent(_ defaults: UserDefaults, excluding: DeckGrid? = nil) throws {
+        guard !DeckGrid.allCases.contains(where: { $0 != excluding && pending(defaults, grid: $0) }) else {
+            throw BackupProblem.settings
+        }
+    }
+
+    /// The settings when recovery was first postponed. Later differences are the user's own choices.
+    /// Kept outside the journal, which stays exactly as `commit` wrote it.
+    private struct Baseline: Codable {
+        static let key = "ColaDeck.pendingRestoreBaseline.v1"
+        let intent: Data
+        let settings: BackupGeneral
+
+        /// Nil unless it belongs to exactly this journal.
+        static func read(_ defaults: UserDefaults, grid: DeckGrid, journal: Data) -> BackupGeneral? {
+            guard let data = defaults.data(forKey: grid.backupKey(key)),
+                  let saved = try? JSONDecoder().decode(Self.self, from: data),
+                  saved.intent == Data(SHA256.hash(data: journal)) else { return nil }
+            return saved.settings
+        }
+
+        static func discard(_ defaults: UserDefaults, grid: DeckGrid) {
+            let key = grid.backupKey(Self.key)
+            if defaults.object(forKey: key) != nil { defaults.removeObject(forKey: key) }
+        }
+    }
+
+    private static func decode(_ data: Data, grid: DeckGrid) throws -> (intent: Self, compatible: [BackupGeneral.Group]) {
         let intent = try JSONDecoder().decode(Self.self, from: data)
+        guard (intent.target ?? .mk2) == grid, (intent.source == nil) == (intent.target == nil),
+              intent.nextBoard.count == SHA256.byteCount else { throw BackupProblem.settings }
+        // `commit` never records a change outside the compatible groups. Such a journal is damaged.
+        let compatible = BackupGeneral.Group.compatible(from: intent.source ?? .mk2, to: grid)
+        guard intent.before.brightness.isValid, intent.after.brightness.isValid,
+              intent.before.replacing(Set(compatible), from: intent.after) == intent.after else {
+            throw BackupProblem.settings
+        }
+        return (intent, compatible)
+    }
+
+    /// Call while the board is unreadable. Only the first call for a journal records the settings,
+    /// so choices made since then survive relaunches. A damaged journal is left alone.
+    static func postpone(_ defaults: UserDefaults, grid: DeckGrid) {
+        guard let journal = defaults.data(forKey: grid.backupKey(key)),
+              (try? decode(journal, grid: grid)) != nil,
+              Baseline.read(defaults, grid: grid, journal: journal) == nil else { return }
+        let baseline = Baseline(intent: Data(SHA256.hash(data: journal)), settings: BackupGeneral(defaults, grid: grid))
+        guard let data = try? JSONEncoder().encode(baseline) else { return }
+        defaults.set(data, forKey: grid.backupKey(Baseline.key))
+        _ = defaults.synchronize()
+    }
+
+    static func resume(_ defaults: UserDefaults, board: Board) throws {
+        let key = board.grid.backupKey(Self.key)
+        guard pending(defaults, grid: board.grid) else { return Baseline.discard(defaults, grid: board.grid) }
+        try requireSingleIntent(defaults, excluding: board.grid)
+        guard let data = defaults.data(forKey: key) else { throw BackupProblem.settings }
+        let (intent, compatible) = try decode(data, grid: board.grid)
         let desired = try fingerprint(board) == intent.nextBoard ? intent.after : intent.before
-        try desired.install(defaults)
+        let groups = compatible.filter {
+            intent.before.replacing([$0], from: intent.after) != intent.before
+        }
+        let current = BackupGeneral(defaults)
+        var next = current.replacing(Set(groups), from: desired)
+        // A service group is one user choice but three separate writes.
+        // Only recover keys this transaction could have changed.
+        if intent.before.home == intent.after.home { next.home = current.home }
+        if intent.before.discord == intent.after.discord { next.discord = current.discord }
+        if intent.before.obs == intent.after.obs { next.obs = current.obs }
+        // Fields outside `groups` already equal `current`, so this only ever keeps live values.
+        if let baseline = Baseline.read(defaults, grid: board.grid, journal: data) {
+            next = next.keepingChanges(in: current, since: baseline)
+        }
+        try next.install(defaults)
+        // Journal first: without its baseline it could still undo the user's choices.
         defaults.removeObject(forKey: key)
+        Baseline.discard(defaults, grid: board.grid)
+        _ = defaults.synchronize()
     }
 
     static func commit(defaults: UserDefaults, before: BackupPayload, after: BackupPayload,
-                       replaceBoard: () throws -> Void) throws {
-        guard before.settings == BackupGeneral(defaults) else { throw BackupProblem.changed }
+                       source: DeckGrid? = nil, replaceBoard: () throws -> Void) throws {
+        let target = before.board.grid, source = source ?? before.board.grid
+        let key = target.backupKey(Self.key)
+        let groups = Set(BackupGeneral.Group.compatible(from: source, to: target))
+        guard after.board.grid == target,
+              before.settings.replacing(groups, from: after.settings) == after.settings,
+              before.settings == BackupGeneral(defaults, grid: target) else { throw BackupProblem.changed }
         guard after.settings != before.settings else { return try replaceBoard() }
-        let intent = try Self(before: before.settings, after: after.settings, nextBoard: fingerprint(after.board))
+        try requireSingleIntent(defaults)
+        let original = BackupGeneral(defaults)
+        let intent = try Self(source: source, target: target, before: before.settings, after: after.settings, nextBoard: fingerprint(after.board))
         let encoded = try JSONEncoder().encode(intent)
+        // An identical earlier restore could have left a baseline that matches this journal.
+        Baseline.discard(defaults, grid: target)
         defaults.set(encoded, forKey: key)
         guard defaults.synchronize(), defaults.data(forKey: key) == encoded else {
             defaults.removeObject(forKey: key)
             throw BackupProblem.settings
         }
         do {
-            try after.settings.install(defaults)
+            try original.replacing(groups, from: after.settings).install(defaults)
             try replaceBoard()
         } catch {
-            try before.settings.install(defaults)
+            try original.install(defaults)
             defaults.removeObject(forKey: key)
             throw error
         }
         defaults.removeObject(forKey: key)
+        _ = defaults.synchronize()
     }
 }

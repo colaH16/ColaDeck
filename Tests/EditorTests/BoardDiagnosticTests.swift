@@ -130,7 +130,7 @@ struct BoardDiagnosticTests {
                                                      backupVerified: true, location: "panels[1].slots[4]"))
         for text in ["1970-01-01 09:00:00 UTC+09:00", "1.2 (빌드 34)", "macOS 15.1.0", "원본 v3 → 대상 v6",
                      "단계: backup", "코드: backup-failed", "panels[1].slots[4]", "원본 사본: 확인됨",
-                     "모든 키 동작과 배치 저장 중지"] {
+                     "보호 조치: 이 배치의 모든 키 동작과 배치 저장 중지"] {
             #expect(value.summary.contains(text), "\(text)")
         }
         #expect(diagnostic(failure("x")).summary.contains("원본 사본: 확인되지 않음"))

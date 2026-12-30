@@ -299,7 +299,44 @@ final class EditorModel: ObservableObject {
     /// A shared folder has the same drafts, whichever key opened it.
     @Published private var drafts: [SlotKey: TileDraft] = [:]
 
-    @Published var clipboard: EditorClip?
+    private weak var clipboardPeer: EditorModel?
+    @Published private var localClip: EditorClip?
+    @Published private var foreignClip: ForeignKeyClip?
+    var hasForeignClip: Bool { foreignClip != nil }
+    var clipboard: EditorClip? {
+        get { foreignClip?.clip ?? localClip }
+        set {
+            dismissPaste()
+            foreignClip = nil
+            localClip = newValue
+            guard let peer = clipboardPeer else { return }
+            peer.dismissPaste()
+            peer.localClip = nil
+            if case .key(_, _, false)? = newValue, let newValue {
+                peer.foreignClip = ForeignKeyClip(clip: newValue, source: layout)
+            } else {
+                peer.foreignClip = nil
+            }
+        }
+    }
+
+    func linkClipboard(with peer: EditorModel) {
+        guard grid != peer.grid, clipboardPeer !== peer else { return }
+        clipboard = nil
+        peer.clipboard = nil
+        clipboardPeer = peer
+        peer.clipboardPeer = self
+    }
+
+    /// AC-070. Switching editors ends outstanding UI interactions, retaining input and the copy.
+    func retireEditorInteractions() {
+        dragNonce = UUID().uuidString
+        pickGeneration &+= 1
+        dismissPaste()
+        cancelNavigation()
+        trackingMenus.removeAllObjects()
+    }
+
     @Published private(set) var pasteQuestion: String?
     private var pendingPaste: KeyPaste?
     private let clipboardSession: () -> ConsoleSession
@@ -331,6 +368,8 @@ final class EditorModel: ObservableObject {
     /// Dropped with every commit, revert, selection, navigation and profile change.
     private var removedInputs: RemovedInputs?
     var onStored: ((Board) -> Void)?
+    /// Called synchronously once a protected board is usable again, before it can be edited.
+    var onRecovered: (() -> Void)?
     /// Whether the editor and the device follow each other to pages and folders. The controller keeps it.
     @Published var navigationLinked = true {
         didSet { if oldValue && !navigationLinked { cancelNavigation() } }
@@ -372,7 +411,7 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    var canSendBrowse: Bool { navigationLinked && !readOnly }
+    var canSendBrowse: Bool { grid == .mk2 && navigationLinked && !readOnly }
 
     // Menu actions can refer to a slot by index. Keep its page stable until tracking ends.
     private let trackingMenus = NSHashTable<NSObject>.weakObjects()
@@ -466,6 +505,7 @@ final class EditorModel: ObservableObject {
         followDevice(place)
     }
 
+    var grid: DeckGrid { store.grid }
     let store: BoardStore
     private let load: () throws -> Board
     /// Gets the names of the pages that a save would newly open to the lock screen.
@@ -479,7 +519,7 @@ final class EditorModel: ObservableObject {
     )
     private static let blockedStatus = EditorStatus(
         kind: .failure,
-        text: "배치를 열지 못해 모든 키 동작과 저장을 중지했습니다."
+        text: "배치를 열지 못해 이 배치의 모든 키 동작과 저장을 중지했습니다."
     )
     private var protectedStatus: EditorStatus {
         diagnostic == nil ? Self.conflictStatus : Self.blockedStatus
@@ -502,7 +542,7 @@ final class EditorModel: ObservableObject {
             isProtected = false
             status = EditorStatus(kind: .info, text: "편집할 키를 선택하세요.")
         case .failed(let failure):
-            let empty = Board(first: [])
+            let empty = Board(first: [], grid: store.grid)
             page = empty.normalStart
             layout = empty
             isProtected = true
@@ -583,6 +623,14 @@ final class EditorModel: ObservableObject {
 
     var occupiedCount: Int {
         slots.filter { $0 != nil }.count
+    }
+
+    /// Counts real keys only. The D200 storage slot is listed separately, and not in the locked preview.
+    var occupancyText: String {
+        let used = slots.prefix(grid.keyCount).filter { $0 != nil }.count
+        let active = "\(used)/\(grid.keyCount)칸 사용"
+        guard showsStorage else { return active }
+        return "\(active) · 보관함 \(slots[grid.keyCount] == nil ? 0 : 1)/1"
     }
 
     /// Whether this gesture of the draft runs a multi-action that is not in the library.
@@ -671,7 +719,7 @@ final class EditorModel: ObservableObject {
     }
 
     func moveSelection(_ direction: MoveCommandDirection) {
-        if let next = DeckSpec.neighbor(of: selection, toward: direction) { select(next) }
+        if let next = DeckSpec.neighbor(of: selection, toward: direction, grid: grid) { select(next) }
     }
 
     private func selectProfile(_ newProfile: Profile) {
@@ -791,7 +839,7 @@ final class EditorModel: ObservableObject {
 
     /// The shown page or folder as a place on the unlocked device. Nil while nothing can be edited.
     var navigationPlace: DeviceScreen.Place? {
-        guard !readOnly else { return nil }
+        guard grid == .mk2, !readOnly else { return nil }
         let steps = path.map { step -> DeviceScreen.Step in
             switch step.origin {
             case .key(let longPress):
@@ -875,7 +923,7 @@ final class EditorModel: ObservableObject {
 
     /// Whether the key runs a list that ends in this folder, which is how the device may have entered it.
     private func listOpens(_ folder: UUID, from step: Step, longPress: Bool) -> Bool {
-        guard !preview, let entry = layout.slots(step.page)[step.index], entry.kind == .regular,
+        guard !preview, grid.position(of: step.index) != nil, let entry = layout.slots(step.page)[step.index], entry.kind == .regular,
               case .multi(let id)? = longPress ? entry.longAction : entry.action else { return false }
         return layout.folderName(folder) != nil && layout.multi(id)?.steps.last?.command == .folder(folder)
     }
@@ -1089,10 +1137,11 @@ final class EditorModel: ObservableObject {
 
     /// Asks once before a save lets the lock screen reach more pages, whatever kind of edit does so.
     /// Fails if anything the save was based on changed before the answer.
-    private func allowsExposure(of next: Board) -> Bool {
+    private func allowsExposure(of next: Board, checking slots: [SlotKey] = []) -> Bool {
         guard !isConfirmingExposure else { return reject("먼저 열려 있는 확인에 답하세요.") }
-        let exposed = next.reachableLockedPages.subtracting(layout.reachableLockedPages)
-        let labels = next.pages.filter { exposed.contains($0) }.map { next.pageLabel($0) }
+        var exposed = next.reachableLockedPages.subtracting(layout.reachableLockedPages)
+        if !slots.isEmpty { exposed.formUnion(exposure(in: next, checking: slots)) }
+        let labels = (next.pages + next.folderIDs).filter { exposed.contains($0) }.map { next.pageLabel($0) }
         guard !labels.isEmpty else { return true }
 
         // The nonce changes with every commit, reload, navigation and profile change.
@@ -2205,7 +2254,8 @@ final class EditorModel: ObservableObject {
 
         let from = key(source), to = key(destination)
         let title = swaps ? "\(source + 1)번·\(destination + 1)번 키 교환" : "\(source + 1)번 키 이동"
-        let saved = commit(title, input: .exchanges(from, to)) { next in
+        let review = grid == .d200 && max(source, destination) == grid.keyCount ? [from, to] : []
+        let saved = commit(title, input: .exchanges(from, to), pastedSlots: review) { next in
             if swaps {
                 try next.swapSlots(source, destination, on: from.page)
             } else {
@@ -2260,7 +2310,7 @@ final class EditorModel: ObservableObject {
             status = EditorStatus(kind: .failure, text: failure ?? Self.message(for: error))
             return false
         }
-        guard isReviewed || allowsExposure(of: next) else { return false }
+        guard isReviewed || allowsExposure(of: next, checking: pastedSlots) else { return false }
         guard stillAllowed() else { return reject(Self.lockedSessionText) }
         guard persist(next) else { return false }
 
@@ -2358,6 +2408,8 @@ final class EditorModel: ObservableObject {
             return "이름을 확인하세요. 비어 있거나 너무 깁니다."
         case DeckError.emptyTile:
             return "이름과 아이콘 중 하나는 있어야 합니다."
+        case BoardStoreError.tooLarge:
+            return "보드가 허용된 크기를 넘었습니다."
         default:
             return "변경할 수 없습니다. 키 동작과 폴더 연결을 확인하세요. 폴더 안에서 같은 폴더로 돌아가는 연결은 만들 수 없습니다."
         }
@@ -2365,7 +2417,7 @@ final class EditorModel: ObservableObject {
 
     /// Whether `Board` shows folder keys that open this folder while locked.
     static func showsFolderKey(for id: UUID, in board: Board) -> Bool {
-        board.climateSource(id) == nil && board.slots(id).contains {
+        board.climateSource(id) == nil && board.activeSlots(id).contains {
             $0?.visible == true && ($0?.kind == .regular || $0?.kind == .folder)
         }
     }
@@ -2462,6 +2514,7 @@ final class EditorModel: ObservableObject {
 
     private func replaceLayout(_ newLayout: Board, drafts newDrafts: [SlotKey: TileDraft], isProtected protects: Bool,
                                status newStatus: EditorStatus) {
+        let recovers = isProtected && !protects
         dropPendingSave()
         forgetHistory()
         layout = newLayout
@@ -2475,6 +2528,7 @@ final class EditorModel: ObservableObject {
         status = newStatus
         // Published last, so observers never see an unblocked stale board.
         if diagnostic != nil { diagnostic = nil }
+        if recovers { onRecovered?() }
     }
 
     /// Drops the board and all input, except that `input` is set aside. The diagnostic is published
@@ -2484,7 +2538,7 @@ final class EditorModel: ObservableObject {
         diagnostic = failure
         dropPendingSave()
         forgetHistory()
-        let empty = Board(first: [])
+        let empty = Board(first: [], grid: store.grid)
         layout = empty
         path = []
         page = empty.normalStart
@@ -2517,7 +2571,7 @@ final class EditorModel: ObservableObject {
     }
 
     private func isSlot(_ index: Int) -> Bool {
-        index >= 0 && index < DeckSpec.slotCount
+        index >= 0 && index < (preview ? grid.keyCount : DeckSpec.slotCount)
     }
 
     private func storedDraft(at index: Int) -> TileDraft {
@@ -2558,6 +2612,7 @@ extension EditorModel {
         let to: SlotKey
         let moving: Bool
         let clip: EditorClip
+        let foreign: ForeignKeyClip?
         let before: Board
         let after: Board
         let drafts: [SlotKey: TileDraft]
@@ -2566,7 +2621,43 @@ extension EditorModel {
 
         var reviewSlots: [SlotKey] {
             if !moving { return [to] }
-            return from.page == to.page ? [] : [from, to]
+            let crossesStorage = max(from.index, to.index) >= before.grid.keyCount
+            return from.page == to.page && !crossesStorage ? [] : [from, to]
+        }
+
+        var hasExternalTargets: Bool {
+            func hasTarget(_ entry: Entry?) -> Bool {
+                guard let entry else { return false }
+                if entry.appBackground != nil || entry.battery != nil || entry.display != nil
+                    || entry.effectiveService != nil { return true }
+                return [entry.action, entry.longAction].contains { action in
+                    switch action {
+                    case .folder?, .nextPage?, .previousPage?, nil: false
+                    case .ha?, .discord?, .obs?, .preset?, .local?, .quota?, .multi?: true
+                    }
+                }
+            }
+            if hasTarget(after.slots(to.page)[to.index]) { return true }
+            return after.folderIDs.contains { !before.contains($0) && after.slots($0).contains(where: hasTarget) }
+        }
+
+        /// Whether a copied key with a long press, also inside copied folders, follows other press times here.
+        var changesTiming: Bool {
+            guard let source = foreign?.source,
+                  source.usesCommonTiming != before.usesCommonTiming
+                    || (source.usesCommonTiming && source.timing != before.timing) else { return false }
+            if after.slots(to.page)[to.index]?.hasLongPress == true { return true }
+            return after.folderIDs.contains { id in
+                !before.contains(id) && after.slots(id).contains { $0?.hasLongPress == true }
+            }
+        }
+
+        var route: String {
+            let source = foreign?.source ?? before
+            let first = BoardPlace.location(of: from.index, on: from.page, in: source)
+            let last = BoardPlace.location(of: to.index, on: to.page, in: before)
+            if foreign != nil { return "\(source.grid.editorName) \(first) → \(before.grid.editorName) \(last)" }
+            return "\(first) → \(last)"
         }
     }
 
@@ -2574,12 +2665,30 @@ extension EditorModel {
 
     /// Key-to-step conversion uses the same saved source as key-to-key transfer.
     func validClipKey(_ slot: EditorSlot, entry: Entry) -> Bool {
-        canUseClipboard && isSlot(slot.index) && entry.kind != .back && layout.contains(slot.page)
+        !hasForeignClip && canUseClipboard && isSlot(slot.index) && entry.kind != .back && layout.contains(slot.page)
             && storedEntry(slot, in: layout) == entry && drafts[slot] == nil && incompleteSlot != slot
+    }
+
+    /// A matching first-page ID or a matching tile does not establish ownership.
+    /// Also reject a changed dependency, even if the source key itself has not changed.
+    private func acceptsForeignClip(_ foreign: ForeignKeyClip) -> Bool {
+        guard foreignClip?.id == foreign.id, let peer = clipboardPeer,
+              case .key(let slot, let entry, false) = foreign.clip,
+              peer.localClip == foreign.clip, peer.grid != grid, peer.layout == foreign.source,
+              peer.canTravel, peer.pendingHistory == nil, peer.pendingPaste == nil,
+              peer.validClipKey(slot, entry: entry) else { return false }
+        return true
     }
 
     private static let pasteDraftWarning = "저장하지 않은 입력이 있습니다. 먼저 해당 키를 저장하거나 되돌리세요."
     private static let pasteChanged = "복사한 키나 붙여넣을 위치가 바뀌었습니다. 다시 확인하세요."
+
+    /// The copy itself is still current while its editor only shows the locked preview.
+    private func foreignClipProblem(_ foreign: ForeignKeyClip) -> String {
+        guard foreignClip?.id == foreign.id, let peer = clipboardPeer, peer.preview,
+              peer.localClip == foreign.clip, peer.layout == foreign.source else { return Self.pasteChanged }
+        return "원본 \(peer.grid.editorName) 편집기가 잠금 미리보기 중이라 복사한 키를 사용할 수 없습니다. 일반으로 돌아간 뒤 다시 붙여넣으세요."
+    }
 
     private func canStartTransfer() -> Bool {
         guard canChangePages() else { return false }
@@ -2624,16 +2733,30 @@ extension EditorModel {
             return reject("붙여넣을 키를 먼저 복사하세요.")
         }
         let to = key(index), moving = cut || move
-        guard from != to else { return reject("원본과 다른 칸을 선택하세요.") }
-        guard drafts[from] == nil, drafts[to] == nil, incompleteSlot == nil else {
-            return reject(Self.pasteDraftWarning)
+        let foreign = foreignClip
+        guard drafts[to] == nil, incompleteSlot == nil else { return reject(Self.pasteDraftWarning) }
+        if let foreign {
+            guard !moving else { return reject("다른 기기로는 키를 복사만 할 수 있습니다.") }
+            guard acceptsForeignClip(foreign) else { return reject(foreignClipProblem(foreign)) }
+        } else {
+            guard from != to else { return reject("원본과 다른 칸을 선택하세요.") }
+            guard drafts[from] == nil else { return reject(Self.pasteDraftWarning) }
+            guard validClipKey(from, entry: entry) else { return reject(Self.pasteChanged) }
         }
-        guard validClipKey(from, entry: entry) else { return reject(Self.pasteChanged) }
         let previous = slots[index]
         guard previous?.kind != .back else { return reject("뒤로 키에는 붙여넣을 수 없습니다.") }
         var next = layout
         do {
-            try next.transferKey(from: from.index, on: from.page, to: index, on: to.page, moving: moving)
+            if let foreign {
+                try next.copyKey(from: foreign.source, panel: from.page, index: from.index, to: to.page, at: index)
+            } else {
+                try next.transferKey(from: from.index, on: from.page, to: index, on: to.page, moving: moving)
+            }
+        } catch BoardError.unknownPage {
+            return reject("원본 기기의 특정 페이지로 이동하는 동작은 함께 복사할 수 없습니다.")
+        } catch BoardError.invalidStructure where foreign != nil {
+            // The pinned source is valid by itself. A preset needs its climate folder, and Back an active slot.
+            return reject("이 위치에서 쓸 수 없는 키이거나 연결된 폴더의 뒤로 키가 15번에 있습니다. 원본을 확인하세요.")
         } catch {
             return reject(Self.message(for: error))
         }
@@ -2646,10 +2769,19 @@ extension EditorModel {
             Self.settled(draft, at: slot, from: layout, to: next) == draft
         }) else { return reject(Self.pasteDraftWarning) }
 
-        let plan = KeyPaste(from: from, to: to, moving: moving, clip: clip, before: layout, after: next,
+        let plan = KeyPaste(from: from, to: to, moving: moving, clip: clip, foreign: foreign, before: layout, after: next,
                             drafts: drafts, selection: selection, nonce: dragNonce)
         var details: [String] = []
         if !moving, previous != nil { details.append("\(location(to))의 기존 키를 교체합니다.") }
+        if foreign != nil, plan.hasExternalTargets {
+            details.append("앱·파일·서비스 대상은 원본 설정을 따릅니다. 실제 대상은 사용 전에 확인하세요.")
+        }
+        if plan.changesTiming {
+            details.append("원본의 롱클릭 인식·취소 설정이 현재와 달라 누르는 시간이 달라질 수 있습니다.")
+        }
+        if foreign != nil, !details.isEmpty {
+            details.append("원본의 잠금 권한은 복사하지 않습니다.")
+        }
         let wider = exposure(in: next, checking: plan.reviewSlots)
         if !wider.isEmpty {
             let names = (next.pages + next.folderIDs).filter(wider.contains).map { Self.label(for: $0, in: next) }
@@ -2659,7 +2791,7 @@ extension EditorModel {
         guard canUseClipboard else { return reject(Self.lockedSessionText) }
         let operation = moving ? (previous == nil ? "이동" : "교환") : "복사"
         pendingPaste = plan
-        pasteQuestion = (["\(location(from)) → \(location(to)) 키 \(operation)"] + details).joined(separator: "\n")
+        pasteQuestion = (["\(plan.route) 키 \(operation)"] + details).joined(separator: "\n")
         return false
     }
 
@@ -2683,7 +2815,11 @@ extension EditorModel {
 
     private func exposure(in board: Board, checking slots: [SlotKey]) -> Set<UUID> {
         var panels = LockGrants(board).panels(exceeding: LockGrants(layout))
-        for slot in slots {
+        for slot in slots where slot.index < board.grid.keyCount {
+            if board.grid == .d200, let entry = storedEntry(slot, in: board) {
+                let known = storedEntry(slot, in: layout).map(LockGrants.init) ?? LockGrants()
+                if LockGrants(entry).exceeds(known) { panels.insert(slot.page) }
+            }
             if let visible = board.slots(slot.page, locked: true)[slot.index],
                visible != layout.slots(slot.page, locked: true)[slot.index] {
                 panels.insert(slot.page)
@@ -2702,12 +2838,19 @@ extension EditorModel {
         guard canTravel, pendingHistory == nil, clipboard == plan.clip, dragNonce == plan.nonce,
               page == to.page, selection == plan.selection, layout == plan.before,
               drafts == plan.drafts, incompleteSlot == nil else { return reject(Self.pasteChanged) }
+        guard foreignClip?.id == plan.foreign?.id else { return reject(Self.pasteChanged) }
+        if let foreign = plan.foreign {
+            guard acceptsForeignClip(foreign) else { return reject(foreignClipProblem(foreign)) }
+            guard let peer = clipboardPeer,
+                  (try? peer.store.isCurrent(foreign.source)) == true,
+                  canUseClipboard, peer.canUseClipboard else { return reject(Self.pasteChanged) }
+        }
         guard commit("키 \(operation)", input: effect, isReviewed: true, pastedSlots: plan.reviewSlots,
                      { $0 = plan.after }) else { return false }
         if plan.moving { clipboard = nil }
         reveal(to)
         slotRevision += 1
-        status = EditorStatus(kind: .success, text: "\(location(from)) → \(location(to)) 키 \(operation) 완료")
+        status = EditorStatus(kind: .success, text: "\(plan.route) 키 \(operation) 완료")
         return true
     }
 }

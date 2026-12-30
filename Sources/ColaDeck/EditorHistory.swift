@@ -231,13 +231,13 @@ struct LockGrants {
 
     init(_ board: Board) {
         for page in board.pages + board.folderIDs {
-            let slots = board.slots(page)
+            let slots = board.activeSlots(page)
             keys[page] = slots
             for (index, slot) in slots.enumerated() {
                 guard let entry = slot else { continue }
                 add(Self.permissions(of: entry), page: page, index: index)
             }
-            for (index, slot) in board.slots(page, locked: true).enumerated() {
+            for (index, slot) in board.activeSlots(page, locked: true).enumerated() {
                 guard let entry = slot else { continue }
                 var permissions = Self.permissions(of: entry)
                 permissions.append(Permission(grant: .shown))
@@ -249,11 +249,11 @@ struct LockGrants {
             }
         }
         // Another first page can show other keys, even if both could be reached before.
-        if let start = board.activeLockedStart, board.slots(start, locked: true).contains(where: { $0 != nil }) {
+        if let start = board.activeLockedStart, board.activeSlots(start, locked: true).contains(where: { $0 != nil }) {
             places.insert(Place(page: start, isReachable: true, grant: .start))
         }
         // A page without visible keys adds nothing until it gets one, which counts as shown.
-        for id in Self.reached(in: board) where board.slots(id, locked: true).contains(where: { $0 != nil }) {
+        for id in Self.reached(in: board) where board.activeSlots(id, locked: true).contains(where: { $0 != nil }) {
             places.insert(Place(page: id, isReachable: true, grant: .reached))
         }
     }
@@ -311,7 +311,7 @@ struct LockGrants {
         var queue = Array(board.reachableLockedPages)
         while let id = queue.popLast() {
             guard seen.insert(id).inserted else { continue }
-            for (index, slot) in board.slots(id, locked: true).enumerated() {
+            for (index, slot) in board.activeSlots(id, locked: true).enumerated() {
                 guard let entry = slot else { continue }
                 for longPress in [false, true] {
                     if let folder = entry.folderTarget(longPress: longPress),

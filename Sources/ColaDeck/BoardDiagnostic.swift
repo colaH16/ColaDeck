@@ -77,7 +77,7 @@ struct BoardDiagnostic: Identifiable, Equatable, Sendable {
             "구조 위치: \(location ?? "확인 불가")",
             "원본 보존 여부: 확인 정보 없음",
             "원본 사본: \(backup)",
-            "보호 조치: 모든 키 동작과 배치 저장 중지"
+            "보호 조치: 이 배치의 모든 키 동작과 배치 저장 중지"
         ].joined(separator: "\n")
     }
 

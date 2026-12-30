@@ -7,6 +7,8 @@ struct BackupBrowser: View {
     @ObservedObject var coordinator: BackupCoordinator
     @ObservedObject var model: EditorModel
     @Environment(\.dismiss) private var dismiss
+    @State private var otherHistory = false
+    @State private var peerEntries: [BackupEntry] = []
     @State private var url: URL?
     @State private var file: BackupRead?
     @State private var password = ""
@@ -24,6 +26,11 @@ struct BackupBrowser: View {
     @State private var inspected = UUID()
     @State private var preferencePlans: [BackupPreferenceRepair] = []
     @State private var chosenSetting: BackupPreferenceRepair?
+    private var route: String {
+        let target = coordinator.grid.backupName
+        guard let file else { return "복원 대상 · " + target }
+        return file.payload.board.grid.backupName + " → " + target
+    }
     private var repairing: Bool { model.diagnostic != nil }
     private var enabled: Bool {
         if let repair = preview?.repair {
@@ -37,6 +44,7 @@ struct BackupBrowser: View {
         VStack(spacing: 0) {
             HStack {
                 Text(repairing ? "손상된 배치 복구" : "백업에서 복원").font(.title2.bold())
+                Text(route).foregroundStyle(.secondary)
                 Spacer()
                 Button("파일에서 열기…", systemImage: "folder") { open() }.disabled(busy)
             }.padding(18)
@@ -79,6 +87,10 @@ struct BackupBrowser: View {
         .task {
             await coordinator.refresh()
             if url == nil, let first = coordinator.status?.entries.first { await load(first.url) }
+            if let peer = coordinator.peer {
+                await peer.refresh()
+                peerEntries = peer.status?.entries ?? []
+            }
             while !Task.isCancelled {
                 if coordinator.session() != .unlocked { password = ""; dismiss(); return }
                 try? await Task.sleep(for: .milliseconds(350))
@@ -89,9 +101,9 @@ struct BackupBrowser: View {
             Button("취소", role: .cancel) {}
             Button("확인 후 적용", role: .destructive) { apply() }
         } message: {
-            if let chosenSetting { Text(chosenSetting.summary + "\n손상된 설정 원본을 별도로 보관합니다.") }
+            if let chosenSetting { Text(route + "\n" + chosenSetting.summary + "\n손상된 설정 원본을 별도로 보관합니다.") }
             else if let preview {
-                Text(preview.summary + (repairing
+                Text(route + "\n" + preview.summary + (repairing
                      ? "\n손상 원본을 보관하고 확인한 범위만 복구합니다."
                      : "\n먼저 현재 배치를 보호 사본으로 보관합니다."))
             }
@@ -100,7 +112,23 @@ struct BackupBrowser: View {
 
     private var history: some View {
         List {
-            ForEach(coordinator.status?.entries ?? []) { entry in
+            if let peer = coordinator.peer {
+                Picker("백업 목록", selection: $otherHistory) {
+                    Text(coordinator.grid.backupName).tag(false)
+                    Text(peer.grid.backupName).tag(true)
+                }
+                .labelsHidden().pickerStyle(.segmented)
+                .onChange(of: otherHistory) {
+                    url = nil
+                    file = nil
+                    password = ""
+                    requestPassword = false
+                    warning = nil
+                    chosenSetting = nil
+                    invalidate()
+                }
+            }
+            ForEach(otherHistory ? peerEntries : (coordinator.status?.entries ?? [])) { entry in
                 Button {
                     Task { await load(entry.url) }
                 } label: {
@@ -124,6 +152,11 @@ struct BackupBrowser: View {
             }
         } else if let file {
             Section {
+                if file.payload.board.grid != coordinator.grid {
+                    Text(coordinator.grid == .d200
+                         ? "각 페이지와 폴더의 15번은 보관함으로 옮겨집니다. 14번은 넓은 키 하나로 표시됩니다."
+                         : "각 페이지와 폴더의 보관함 키가 15번으로 돌아갑니다. 잠금 권한을 확인하세요.")
+                }
                 LabeledContent("백업 시각", value: file.date.formatted(date: .abbreviated, time: .standard))
                 if !file.trusted {
                     Label("이 Mac에서 만든 사본으로 확인되지 않았습니다. 잠금 권한과 외부 동작을 다시 지정하세요.",
@@ -183,7 +216,12 @@ struct BackupBrowser: View {
             }
         }
         Section("일반 설정 · 선택한 항목만 적용") {
-            ForEach(BackupGeneral.Group.allCases, id: \.self) { group in
+            let groups = BackupGeneral.Group.compatible(from: board.grid, to: coordinator.grid)
+            Text("서비스 연결과 누름 표시는 이 Mac의 공용 설정입니다.").font(.caption)
+            if !groups.contains(.usb) {
+                Text("밝기와 USB 설정은 MK.2 백업을 MK.2에 복원할 때만 적용됩니다.").font(.caption)
+            }
+            ForEach(groups, id: \.self) { group in
                 Toggle(isOn: membership(group, in: $choice.groups)) {
                     VStack(alignment: .leading) {
                         Text(group.rawValue)
@@ -283,11 +321,18 @@ struct BackupBrowser: View {
     private func compare() async {
         guard let file, let url else { return }
         let id = revision
-        let before = BackupPayload(board: model.layout, settings: BackupGeneral(coordinator.defaults))
+        let before = BackupPayload(board: model.layout, settings: BackupGeneral(coordinator.defaults, grid: coordinator.grid))
         let store = model.store, repair = repairing, options = choice, selected = source, replace = full
         do {
             warning = nil
-            preferencePlans = repair ? [] : try BackupPreferenceRepair.plans(defaults: coordinator.defaults, from: file.payload.settings)
+            preferencePlans = repair ? [] : try BackupPreferenceRepair.plans(
+                defaults: coordinator.defaults, from: file.payload.settings,
+                sourceGrid: file.payload.board.grid, target: coordinator.grid)
+            if !repair && preferencePlans.isEmpty &&
+                !BackupPreferenceRepair.damagedGroups(in: coordinator.defaults, grid: coordinator.grid).isEmpty {
+                warning = "손상된 기기 설정을 복구하려면 같은 기기 모델의 백업을 선택하세요."
+                return
+            }
             if !preferencePlans.isEmpty { inspected = id; return }
             let result = try await Task.detached(priority: .userInitiated) {
                 var item = try repair

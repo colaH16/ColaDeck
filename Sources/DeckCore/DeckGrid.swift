@@ -1,5 +1,5 @@
 /// Zero-based logical keys in row order. The final key fills the rest of the last row.
-public enum DeckGrid: CaseIterable, Sendable {
+public enum DeckGrid: String, Codable, CaseIterable, Sendable {
     case mk2, d200
 
     public enum Direction: CaseIterable, Sendable {

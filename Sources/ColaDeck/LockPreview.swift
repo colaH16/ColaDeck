@@ -92,7 +92,7 @@ struct LockPreviewSession {
             selection = screen.entries.firstIndex { $0 != nil }
             return
         }
-        while let next = DeckSpec.neighbor(of: index, toward: direction) {
+        while let next = DeckSpec.neighbor(of: index, toward: direction, grid: board?.grid ?? .mk2) {
             if entry(at: next) != nil {
                 selection = next
                 return
@@ -440,11 +440,13 @@ private struct LockPreviewDeck: View {
         return session.faces(home: home, services: services, now: Date(), percent: batteries.percent)
     }
 
+    private var grid: DeckGrid { session.board?.grid ?? .mk2 }
+
     private func panel(_ faces: [DeviceFace?], images: [CGImage?]) -> some View {
         VStack(spacing: Self.gap) {
             ForEach(0..<DeckSpec.rows, id: \.self) { row in
                 HStack(spacing: Self.gap) {
-                    ForEach(DeckSpec.grid.keys(inRow: row), id: \.self) { index in
+                    ForEach(grid.keys(inRow: row), id: \.self) { index in
                         slot(index, face: faces[index], image: images[index])
                     }
                 }
@@ -458,7 +460,7 @@ private struct LockPreviewDeck: View {
             key(index, face: face, image: image)
         } else {
             keyShape.fill(.black)
-                .frame(width: Self.side, height: Self.side)
+                .frame(width: grid.editorWidth(of: index, side: Self.side, gap: Self.gap), height: Self.side)
                 .accessibilityElement()
                 .accessibilityLabel("\(index + 1)번 키")
                 .accessibilityValue("꺼짐")
@@ -480,10 +482,11 @@ private struct LockPreviewDeck: View {
                     Image(decorative: image, scale: 1)
                         .resizable()
                         .interpolation(.high)
+                        .frame(width: Self.side, height: Self.side)
                         .rotationEffect(.degrees(180))
                 }
             }
-            .frame(width: Self.side, height: Self.side)
+            .frame(width: grid.editorWidth(of: index, side: Self.side, gap: Self.gap), height: Self.side)
             .clipShape(keyShape)
             .contentShape(keyShape)
         }

@@ -189,6 +189,7 @@ enum SettingsEditor: Hashable, Identifiable {
     /// Why the sheet cannot be opened now, or nil.
     @MainActor
     func block(in model: EditorModel) -> String? {
+        if self == .deck, model.grid != .mk2 { return "MK.2에서만 변경할 수 있습니다." }
         switch self {
         case .general, .deck:
             return model.saveAllBlock
@@ -294,12 +295,12 @@ struct DeckUSBButton: View {
     var body: some View {
         let command = DeckUSBCommand(device)
         Button(command.title) {
-            guard command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected) else { return }
+            guard model.grid == .mk2, command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected) else { return }
             command.perform(current: DeckUSBCommand(device), stopRecovery: { device.stopRecovery() },
                             toggle: { device.toggle(editor: model) })
         }
         .fixedSize()
-        .disabled(device.handingOff || !command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected))
+        .disabled(model.grid != .mk2 || device.handingOff || !command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected))
         .help(command.help)
         .accessibilityIdentifier("usb.command")
     }
@@ -393,7 +394,7 @@ struct SettingsHub: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Text("설정")
+            Text("설정 · \(model.grid.editorName)")
                 .font(.title2.bold())
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
@@ -404,8 +405,10 @@ struct SettingsHub: View {
                 Divider()
                 Group {
                     if navigation.section == .backups {
-                        BackupSettings(coordinator: device.backups, model: model,
-                                       session: device.editorSession, facts: factsSection)
+                        BackupSettings(coordinator: model.grid == .mk2 ? device.backups : device.d200Backups,
+                                       model: model, session: model.grid == .mk2
+                                        ? device.editorSession : device.workspace.d200Session, facts: factsSection)
+                            .id(model.grid)
                     } else {
                         Form {
                             detail
@@ -465,7 +468,7 @@ struct SettingsHub: View {
             StreamDeckSettings(status: device.status, brightnessFailed: device.brightnessFailed) { [device] settings in
                 device.applyBrightness(settings)
             }
-        case .startup: StartupSettings()
+        case .startup: StartupSettings(showsUSB: model.grid == .mk2)
         case .quota: QuotaSettings(quota: device.quota, home: device.home)
         case .permissions: LockPermissions(model: model, device: device)
         case .lockPreview: LockPreview(model: model, device: device)
@@ -481,7 +484,9 @@ struct SettingsHub: View {
     @ViewBuilder private var detail: some View {
         switch navigation.section {
         case .general: general
-        case .deck: deck
+        case .deck:
+            if model.grid == .mk2 { deck }
+            else { Section("D200 · 편집 전용") { SettingsNote("연결과 화면 밝기는 MK.2 편집 화면에서 설정하세요.") } }
         case .startup: startup
         case .connections: connections
         case .quota: quota
@@ -593,8 +598,8 @@ struct SettingsHub: View {
     // MARK: Startup and connections
 
     private var startup: some View {
-        Section("서로 독립된 시작 설정 5가지") {
-            ForEach(StartupChoice.allCases) { choice in
+        Section("시작 설정") {
+            ForEach(StartupChoice.allCases.filter { model.grid == .mk2 || $0 != .usb }) { choice in
                 if let key = choice.key {
                     StartupValue(title: "\(choice.title) 자동 연결", key: key)
                 } else {
@@ -679,10 +684,24 @@ struct SettingsHub: View {
     // MARK: First use
 
     @ViewBuilder private var firstUse: some View {
+        if model.grid == .d200 {
+            Section("D200 · 편집 전용") {
+                SettingsNote("빈 배치에서 시작합니다. 15번 보관함은 각 페이지와 폴더에 따로 있습니다.")
+            }
+        } else {
+            mk2Examples
+        }
+        firstUseSteps
+    }
+
+    private var mk2Examples: some View {
         Section("예시 키") {
             SettingsNote("새로 설치하면 \(FirstUseGuide.examples.joined(separator: "·")) 예시 키 \(FirstUseGuide.examples.count)개가 보입니다. 이름과 아이콘만 있고 할당된 동작이 없어 눌러도 실행되지 않습니다.")
             SettingsNote("이미 쓰던 배치는 바꾸지 않습니다. 아래 순서는 자유롭게 골라도 됩니다.")
         }
+    }
+
+    @ViewBuilder private var firstUseSteps: some View {
         Section("키 만들기") {
             SettingsNote("빈 칸이나 예시 키를 고르고 오른쪽 ‘입력’ 탭에서 동작을 정한 뒤 ‘추가’나 ‘저장’을 누르세요.")
             Button("키 배치로 가기") { close() }
@@ -691,12 +710,14 @@ struct SettingsHub: View {
             SettingsNote("쓰던 프로필을 미리 본 뒤 새 페이지로 가져옵니다.")
             openButton("Elgato 설정 가져오기…", .elgato)
         }
-        Section("MK.2 연결하기") {
-            LabeledContent("현재 상태", value: device.status)
-            SettingsNote("Elgato 앱을 종료한 뒤 버튼을 누르세요. 안내를 보는 것만으로는 연결하지 않습니다.")
-            HStack {
-                DeckUSBButton(model: model, device: device)
-                Button("시작할 때 자동 연결…") { navigation.show(.startup) }
+        if model.grid == .mk2 {
+            Section("MK.2 연결하기") {
+                LabeledContent("현재 상태", value: device.status)
+                SettingsNote("Elgato 앱을 종료한 뒤 버튼을 누르세요. 안내를 보는 것만으로는 연결하지 않습니다.")
+                HStack {
+                    DeckUSBButton(model: model, device: device)
+                    Button("시작할 때 자동 연결…") { navigation.show(.startup) }
+                }
             }
         }
         Section("서비스 연결하기 (선택)") {

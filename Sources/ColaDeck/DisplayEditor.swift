@@ -425,7 +425,9 @@ private struct ServiceDisplayEditor: View {
         VStack(alignment: .leading, spacing: 9) {
             itemPicker
             if let target = model.draft.effectiveService?.quotaTarget {
-                QuotaReadout(monitor: quota, target: target, isHidden: model.preview && !model.draft.serviceLocked)
+                if !model.isStorage(model.selection) {
+                    QuotaReadout(monitor: quota, target: target, isHidden: model.preview && !model.draft.serviceLocked)
+                }
             } else {
                 statusToggle
             }
@@ -623,7 +625,8 @@ private struct DisplaySourceEditor: View {
     }
 
     private func value(_ display: KeyDisplay) -> String {
-        model.preview && !display.showLocked ? "잠금 중 숨김" : home.displayText(display)
+        if model.isStorage(model.selection) { return "보관함" }
+        return model.preview && !display.showLocked ? "잠금 중 숨김" : home.displayText(display)
     }
 
     @ViewBuilder private func lockToggle(_ display: KeyDisplay) -> some View {

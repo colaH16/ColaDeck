@@ -7,8 +7,15 @@ enum KeyMove: Equatable {
 }
 
 extension DeckSpec {
-    /// The slot next to `index`, or nil at the edge.
-    static func neighbor(of index: Int, toward direction: MoveCommandDirection) -> Int? {
+    /// The slot next to `index`, or nil at the edge. The storage of D200 stands to the right of all rows.
+    static func neighbor(of index: Int, toward direction: MoveCommandDirection, grid: DeckGrid = .mk2) -> Int? {
+        if grid == .d200 {
+            let storage = grid.keyCount
+            if index == storage { return direction == .left ? storage - 1 : nil }
+            if direction == .right, let place = grid.position(of: index), place.column + place.span == grid.columns {
+                return storage
+            }
+        }
         let step: DeckGrid.Direction
         switch direction {
         case .left: step = .left
@@ -89,7 +96,7 @@ extension EditorModel {
     }
 
     func moveTitle(from source: Int, to destination: Int) -> String {
-        let place = "\(destination + 1)번"
+        let place = "\(destination + 1)번" + (grid == .d200 && destination == grid.keyCount ? " 보관함" : "")
         switch keyMove(from: source, to: destination) {
         case .move?: return "\(place) 빈 칸으로 이동"
         case .swap?:
@@ -158,9 +165,21 @@ struct KeyMoveActions: View {
     ]
 
     var body: some View {
+        if model.grid == .d200 {
+            let storage = model.grid.keyCount
+            if source == storage {
+                KeyMoveItems(model: model, source: source)
+            } else if model.keyMove(from: source, to: storage) != nil {
+                Button(model.moveTitle(from: source, to: storage)) {
+                    if model.moveKeyAndAnnounce(from: source, to: storage) { onMoved() }
+                }
+            }
+        }
         ForEach(Self.directions.indices, id: \.self) { position in
             let item = Self.directions[position]
-            if let destination = DeckSpec.neighbor(of: source, toward: item.direction),
+            // Moves from and to the storage are offered above.
+            if let destination = DeckSpec.neighbor(of: source, toward: item.direction, grid: model.grid),
+               !model.isStorage(source), !model.isStorage(destination),
                model.keyMove(from: source, to: destination) != nil {
                 Button("\(item.name) \(model.moveTitle(from: source, to: destination))") {
                     if model.moveKeyAndAnnounce(from: source, to: destination) { onMoved() }

@@ -90,6 +90,7 @@ struct GridLink: Equatable {
 struct GridMove: Equatable {
     /// Changes even when a device round trip returns to the same page and selected slot.
     private let dragNonce: String
+    private let grid: DeckGrid
     let revision: Int
     let source: Int
     private(set) var target: Int
@@ -97,7 +98,8 @@ struct GridMove: Equatable {
     /// Nil if the selected key cannot move, or at the edge.
     @MainActor init?(_ model: EditorModel, toward direction: MoveCommandDirection) {
         guard model.canMoveKey(at: model.selection),
-              let target = DeckSpec.neighbor(of: model.selection, toward: direction) else { return nil }
+              let target = DeckSpec.neighbor(of: model.selection, toward: direction, grid: model.grid) else { return nil }
+        grid = model.grid
         dragNonce = model.dragNonce
         revision = model.slotRevision
         source = model.selection
@@ -106,7 +108,7 @@ struct GridMove: Equatable {
 
     /// False at the edge.
     mutating func step(_ direction: MoveCommandDirection) -> Bool {
-        guard let next = DeckSpec.neighbor(of: target, toward: direction) else { return false }
+        guard let next = DeckSpec.neighbor(of: target, toward: direction, grid: grid) else { return false }
         target = next
         return true
     }
@@ -137,6 +139,7 @@ enum GridVoice {
 
 /// Everything about a slot that is not drawn as text.
 struct GridSlotStatus: Equatable {
+    private let grid: DeckGrid
     let index: Int
     let kind: KeyKind?
     let isPreview: Bool
@@ -151,12 +154,13 @@ struct GridSlotStatus: Equatable {
     @MainActor init(_ model: EditorModel, at index: Int, lockedSlots: [Entry?]? = nil) {
         let entry = model.slots[index]
         self.index = index
+        grid = model.grid
         kind = entry?.kind
         isPreview = model.preview
         hasDraft = model.hasDraft(at: index)
         isUnfinished = !model.preview && model.hasIncompleteInput && model.selection == index
         block = model.editBlock
-        if let entry, !model.preview {
+        if let entry, !model.preview, grid.position(of: index) != nil {
             let locked = lockedSlots ?? model.layout.slots(model.page, locked: true)
             lockText = locked[index] != nil ? "잠금 중 표시"
                 : entry.visible ? "잠금 중 페이지 숨김" : "잠금 중 숨김"
@@ -180,8 +184,10 @@ struct GridSlotStatus: Equatable {
         if hasDraft { parts.append("저장 안 된 변경 있음") }
         if isUnfinished { parts.append("고르던 동작 있음") }
         if let lockText { parts.append(lockText) }
-        if let position = DeckSpec.grid.position(of: index) {
+        if let position = grid.position(of: index) {
             parts.append("\(position.row + 1)행 \(position.column + 1)열")
+        } else {
+            parts.append("보관함 · 기기에 표시되지 않음")
         }
         return parts.joined(separator: ", ")
     }
