@@ -2,7 +2,7 @@
 
 # ColaDeck
 
-macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편집합니다. 현재 개발판은 [0.24.0(빌드 32)](https://github.com/colaH16/ColaDeck/releases/tag/v0.24.0-dev.32)입니다. MK.2는 15키 USB 모델(VID 0x0FD9, PID 0x0080)을 지원합니다. D200은 배치 전송과 입력 인식 검증 단계입니다.
+macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편집합니다. 현재 공개 미리보기는 [0.24.0(빌드 32)](https://github.com/colaH16/ColaDeck/releases/tag/v0.24.0-dev.32)입니다. MK.2는 15키 USB 모델(VID 0x0FD9, PID 0x0080)을 지원합니다. D200은 배치 전송과 입력 인식 검증 단계입니다.
 
 [ColaDeck 소개 · cola16](https://dev.cola16.app/#coladeck)
 
@@ -63,20 +63,24 @@ macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편�
 - 복원할 기기를 먼저 선택하고 **백업 목록 및 복원…**에서 원본 기기의 사본을 고르세요. MK.2의 15번은 D200에서 보관함으로, 보관함의 키는 MK.2에서 15번으로 복원됩니다. 적용 전 잠금 권한과 Home Assistant 연결, 앱과 파일 경로를 확인하세요.
 - 백업 이력과 암호는 기기별로 관리합니다. 시작 시 서비스 연결과 누름 표시 세기는 이 Mac에서 공유합니다. USB와 밝기 설정은 MK.2 백업을 MK.2에 복원할 때만 적용합니다.
 
-## 개발판 설치와 업데이트
+## 미리보기 설치와 업데이트
 
-Apple Silicon Mac에서 macOS 14 이상과 Homebrew를 사용한다면 다음 명령으로 설치할 수 있습니다.
+**Apple Silicon Mac · macOS 14 이상**에서 사용할 수 있습니다. 현재 일반 설치 명령도 미리보기 버전을 설치합니다. 실제 기기 검증을 진행 중입니다.
+
+[미리보기 ZIP 다운로드](https://github.com/colaH16/ColaDeck/releases/download/v0.24.0-dev.32/ColaDeck-0.24.0-dev.32-arm64.zip) 후 압축을 풀어 ColaDeck.app을 응용 프로그램 폴더로 옮기세요. Homebrew를 사용한다면 다음 명령으로 설치할 수 있습니다.
 
 ```bash
-brew install --cask colah16/tap/coladeck@dev
+brew install --cask colah16/tap/coladeck
 ```
 
 업데이트 전 D200을 사용 중이면 연결을 해제하세요. 빌드 28 이하에서 등록한 헬퍼가 있다면 [등록도 해제](#d200-연결-전-확인)하세요. 그런 다음 ColaDeck을 종료하고 업데이트하세요.
 
 ```bash
 brew update
-brew upgrade --cask colah16/tap/coladeck@dev
+brew upgrade --cask colah16/tap/coladeck
 ```
+
+기존 `coladeck@dev` 사용자는 그대로 두고 `brew upgrade --cask colah16/tap/coladeck@dev`로 업데이트하세요. 새로 개발판을 설치하려면 `brew install --cask colah16/tap/coladeck@dev`를 사용하세요. 두 채널은 같은 앱·설정과 명령 경로를 사용하므로 하나만 설치하세요.
 
 ## 빌드
 
@@ -435,7 +439,7 @@ MK.2에서 키를 누르면 그 키는 **회색 배경과 흰 테두리**로 표
 
 ### 터미널에서 수동 백업하기
 
-Homebrew 개발판을 설치한 뒤 아래 명령 중 하나를 사용하세요.
+Homebrew로 설치한 뒤 아래 명령 중 하나를 사용하세요.
 
 ```sh
 coladeck backup
