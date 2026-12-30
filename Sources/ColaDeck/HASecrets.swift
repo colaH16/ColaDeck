@@ -78,6 +78,20 @@ internal struct HACredentials: Codable, Sendable, CustomStringConvertible,
             address, scheme: transport.addressScheme, paths: addressPaths, transport: transport)) != nil
     }
 
+    /// The web page where the user creates a token, on the same scheme, host and port that `init` would accept.
+    /// Built from the address alone, so it never carries a token.
+    static func profileSecurityURL(address: String, allowLocalHTTP: Bool) -> URL? {
+        let transport: Transport = address.lowercased().hasPrefix("http://") ? .localHTTP : .secure
+        guard transport == .secure || allowLocalHTTP,
+              let endpoint = try? makeEndpoint(
+                address, scheme: transport.addressScheme, paths: addressPaths, transport: transport)
+        else { return nil }
+        guard var page = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return nil }
+        page.scheme = transport.addressScheme
+        page.path = "/profile/security"
+        return page.url
+    }
+
     var description: String { "HACredentials(id: \(id), endpoint: \(endpoint), token: <redacted>)" }
     var debugDescription: String { description }
     var customMirror: Mirror {
