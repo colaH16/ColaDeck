@@ -427,3 +427,63 @@ extension BackupRestoreFlowTests {
         #expect(try await f.entries(.protection).count == 1)
     }
 }
+
+extension BackupRestoreFlowTests {
+    @Test func sharedAppendRequiresReviewedFileAndUnlockedSession() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let before = f.payload
+        let url = f.root.appending(path: "pages.coladeckshare")
+        var board = Board(first: [])
+        var key = Entry(tile: Tile(title: "녹화", symbol: "star", colorIndex: 1))
+        key.action = .obs(.record)
+        try board.set(key, at: 0, on: board.pages[0])
+        let export = try await LayoutSharePreview.export(board, destination: nil)
+        try BackupDirectory(f.root).write(export.bytes, name: url.lastPathComponent)
+        let preview = try LayoutSharePreview(LayoutSharePreview.read(url))
+        #expect(!preview.lines.isEmpty)
+        let epoch = f.coordinator.lockEpoch
+        func install() async throws {
+            try await f.coordinator.appendShared(preview, url: url, before: before.board, model: f.model,
+                                                 mapping: RestoreHomeChoice(), epoch: epoch)
+        }
+        #expect(try await f.entries(.protection).isEmpty)
+        f.session = .locked
+        await #expect(throws: (any Error).self) { try await install() }
+        f.session = .unlocked
+        try (export.bytes + Data(" ".utf8)).write(to: url, options: .atomic)
+        await #expect(throws: (any Error).self) { try await install() }
+        #expect(f.payload == before && !f.coordinator.restoring)
+        try export.bytes.write(to: url, options: .atomic)
+        try await install()
+        #expect(f.payload.settings == before.settings)
+        #expect(f.model.layout.pages.count == 2)
+        #expect(f.model.layout.pages.first == before.board.pages.first)
+        #expect(f.model.layout.slots(f.model.layout.pages[1])[0]?.action == key.action)
+        #expect(try await !f.entries(.protection).isEmpty)
+        await #expect(throws: (any Error).self) { try await install() }
+        #expect(f.model.layout.pages.count == 2)
+    }
+
+    @Test func sharingUsesOnlyTheReviewedAddressAsALabel() async throws {
+        var board = Board(first: [])
+        let server = UUID()
+        var key = Entry(tile: Tile(title: "Light", symbol: "star", colorIndex: 1))
+        key.action = .ha(HABinding(serverID: server, entityID: "light.bedroom"))
+        try board.set(key, at: 0, on: board.pages[0])
+        let address = "https://home.example.org"
+        let local = RestoreDestination(id: server, generation: 1, address: address)
+        let preview = try await LayoutSharePreview.export(board, destination: local)
+        let placeholder = try #require(preview.layout.addressServer)
+        #expect(placeholder != server)
+        #expect(preview.sources[placeholder] == ["light.bedroom"])
+        #expect(preview.layout.address == address)
+        let omitted = try await LayoutSharePreview.export(board, destination: nil)
+        #expect(!String(decoding: omitted.bytes, as: UTF8.self).contains(address))
+        #expect(omitted.layout.addressServer == nil)
+        for invalid in ["https://user@example.org", address + "/token", address + "?token=value"] {
+            let destination = RestoreDestination(id: server, generation: 1, address: invalid)
+            await #expect(throws: (any Error).self) { try await LayoutSharePreview.export(board, destination: destination) }
+        }
+    }
+}

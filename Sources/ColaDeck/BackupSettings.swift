@@ -12,6 +12,40 @@ struct BackupSettings<Facts: View>: View {
     @State private var confirmation = ""
     @State private var problem: String?
     @State private var browser = false
+    @State private var sharing: ShareRequest?
+
+    private struct ShareRequest: Identifiable {
+        let id = UUID()
+        let mode: LayoutShareMode
+        let before: Board
+        let epoch: UUID
+        let origin: RestoreDestination?
+    }
+
+    private func startShare(_ mode: LayoutShareMode) {
+        guard !blocked, !busy, model.canAcceptBackup, model.diagnostic == nil,
+              coordinator.session() == .unlocked else { return }
+        let board = model.layout
+        let source = coordinator.home?.restoreDestination.flatMap {
+            board.restoreHomeSources[$0.id] == nil ? nil : $0
+        }
+        sharing = ShareRequest(mode: mode, before: board, epoch: coordinator.lockEpoch, origin: source)
+    }
+
+    private var shareSection: some View {
+        Section("배치 공유") {
+            HStack {
+                Button("공유용 파일 저장…") { startShare(.save) }
+                Button("공유 파일에서 페이지 추가…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [LayoutShareMode.type]
+                    if panel.runModal() == .OK, let url = panel.url { startShare(.load(url)) }
+                }
+            }
+            .disabled(blocked || busy || !model.canAcceptBackup || model.diagnostic != nil)
+            Text("다른 사람에게는 개인 백업 대신 공개할 내용을 확인한 공유용 파일을 보내세요. 로그인 정보와 잠금 권한은 포함되지 않습니다.").font(.caption)
+        }
+    }
     @State private var confirmPlain = false
     @State private var confirmDiscard = false
     @State private var confirmTiming = false
@@ -28,6 +62,7 @@ struct BackupSettings<Facts: View>: View {
             if unlocked {
                 overview
                 if blocked { unsaved }
+                shareSection
                 preferences
                 folder
                 if draft.folder != nil || coordinator.options.remember { protection }
@@ -54,6 +89,10 @@ struct BackupSettings<Facts: View>: View {
             Button("암호 없이 저장", role: .destructive) { apply() }
         } message: {
             Text("이 폴더를 읽을 수 있는 사람에게 키 이름, 파일 경로와 웹 주소가 노출될 수 있습니다.")
+        }
+        .sheet(item: $sharing) { request in
+            LayoutShareSheet(coordinator: coordinator, model: model, mode: request.mode, before: request.before,
+                             epoch: request.epoch, origin: request.origin)
         }
         .sheet(isPresented: $browser) {
             BackupBrowser(coordinator: coordinator, model: model)
