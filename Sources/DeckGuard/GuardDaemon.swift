@@ -127,6 +127,10 @@ final class GuardPeer: NSObject, DeckGuardXPC, Sendable {
         super.init()
     }
 
+    func monitoringAccess(version: Int, reply: @escaping @Sendable (Int) -> Void) {
+        perform(reply) { $0.monitoringAccess($1, version: version, check: D200Access.current) }
+    }
+
     func acquire(version: Int, parentID: UInt64, reply: @escaping @Sendable (Int) -> Void) {
         perform(reply) { $0.acquire($1, version: version, parentID: parentID) }
     }

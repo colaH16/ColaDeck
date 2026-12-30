@@ -4,14 +4,16 @@ public enum DeckGuard {
     public static let appID = "com.github.colaH16.ColaDeck"
     /// Signing identifier, launchd label and Mach service name of the daemon.
     public static let helperID = "com.github.colaH16.ColaDeck.Guard"
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
     public static let leaseNanoseconds: UInt64 = 5_000_000_000
     package static let success = 0
 }
 
-/// One connection carries at most one lease. Replies are 0 or a `DeckGuardError` raw value.
+/// One connection carries at most one lease. Lease replies are 0 or a Guard error.
+/// Acquire can also return a tagged D200OpenFailure. The read-only query uses D200Access.reply.
 @objc(ColaDeckGuardXPC)
 public protocol DeckGuardXPC {
+    func monitoringAccess(version: Int, reply: @escaping @Sendable (Int) -> Void)
     func acquire(version: Int, parentID: UInt64, reply: @escaping @Sendable (Int) -> Void)
     func renew(version: Int, reply: @escaping @Sendable (Int) -> Void)
     func endLease(version: Int, reply: @escaping @Sendable (Int) -> Void)
@@ -35,6 +37,8 @@ public enum DeckGuardError: Int, Error, Sendable {
     case deviceGone = 13
     /// The keyboard may still be seized. The daemon exits right after this reply.
     case closeFailed = 14
+    case notPrivileged = 15
+    case monitoringRequired = 16
 
     // Only raised inside the app.
     case untrustedSignature = 100

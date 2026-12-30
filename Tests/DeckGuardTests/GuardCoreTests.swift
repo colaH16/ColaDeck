@@ -1,5 +1,7 @@
 import DeckGuardShared
 import Foundation
+import IOKit
+import IOKit.hidsystem
 import Testing
 
 @MainActor
@@ -57,6 +59,62 @@ private final class Fixture {
 @MainActor
 struct GuardCoreTests {
     private let second: UInt64 = 1_000_000_000
+
+    @Test func checkDoesNotOpenOrRenewAndRequiresTheCurrentConsole() {
+        let f = Fixture()
+        func read() -> Int {
+            f.core.monitoringAccess(f.peer, version: DeckGuard.protocolVersion) { .granted }
+        }
+        #expect(D200Access.decode(read()) == .granted)
+        #expect(f.opened.isEmpty && f.core.remaining == nil)
+        #expect(f.acquire() == 0)
+        f.time += second
+        let left = f.core.remaining
+        let busy = f.core.monitoringAccess(f.peer, version: DeckGuard.protocolVersion) {
+            Issue.record("A privacy check must not block a live lease")
+            return .granted
+        }
+        #expect(D200Access.decode(busy) == .unavailable)
+        #expect(f.core.remaining == left && f.keyboard.closes == 0)
+        #expect(f.release() == 0)
+        let old = f.core.monitoringAccess(f.peer, version: 1) { Issue.record("old version"); return .granted }
+        #expect(D200Access.decode(old) == .unavailable)
+        let switched = f.core.monitoringAccess(f.peer, version: DeckGuard.protocolVersion) {
+            f.console = Fixture.other
+            return .granted
+        }
+        #expect(switched == DeckGuardError.wrongSession.rawValue)
+        #expect(D200Access.decode(read()) == .unavailable)
+    }
+
+    @Test func accessCodesAreIndependentFromLeaseAndTransportReplies() {
+        #expect(D200Access.classify(kIOHIDAccessTypeGranted) == .granted)
+        #expect(D200Access.classify(kIOHIDAccessTypeDenied) == .denied)
+        #expect(D200Access.classify(kIOHIDAccessTypeUnknown) == .unknown)
+        for access in [D200Access.granted, .denied, .unknown, .unavailable] {
+            #expect(D200Access.decode(access.reply) == access)
+        }
+        for bad in [0, 10, 104, -1, Int.max, Int.min, 204] {
+            #expect(D200Access.decode(bad) == .unavailable)
+            #expect(D200OpenFailure(reply: bad) == nil)
+        }
+        #expect(D200OpenFailure(reply: 1 << 32) == nil)
+    }
+
+    @Test func keyboardOpenErrorsRoundTripWithoutLeases() throws {
+        for (status, reason) in [(kIOReturnNotPermitted, DeckGuardError.notPermitted),
+                                 (kIOReturnNotPrivileged, .notPrivileged),
+                                 (kIOReturnExclusiveAccess, .exclusiveAccess),
+                                 (kIOReturnNoDevice, .deviceChanged),
+                                 (kIOReturnNotAttached, .deviceChanged),
+                                 (Int32.max, .openFailed), (Int32.min, .openFailed)] {
+            let f = Fixture()
+            f.openError = D200OpenFailure(status: status)
+            let failure = try #require(D200OpenFailure(reply: f.acquire()))
+            #expect(failure.status == status && failure.reason == reason)
+            #expect(f.core.remaining == nil && f.keyboard.closes == 0)
+        }
+    }
 
     @Test func releaseClosesOnceWithoutRevoking() {
         let f = Fixture()
@@ -138,8 +196,20 @@ struct GuardCoreTests {
     @Test func userSwitchWhileOpeningReleases() {
         let f = Fixture()
         f.whileOpening = { [unowned f] in f.console = Fixture.other }
-        #expect(f.acquire() == DeckGuardError.wrongSession.rawValue)
+        let failure = D200OpenFailure(reply: f.acquire())
+        #expect(failure?.reason == .wrongSession && failure?.status == kIOReturnSuccess)
         #expect(f.keyboard.closes == 1 && f.core.check() == nil)
+    }
+
+    @Test func postOpenCloseFailureIsStillFatal() {
+        let f = Fixture()
+        f.openError = D200OpenFailure(afterOpen: .closeFailed)
+        let failure = D200OpenFailure(reply: f.acquire())
+        #expect(failure?.status == 0 && failure?.reason == .closeFailed)
+        #expect(f.closeFailures == 1)
+        f.openError = nil
+        #expect(f.acquire() == DeckGuardError.closeFailed.rawValue && f.opened.isEmpty)
+        #expect(D200OpenFailure(reply: (2 << 32) | DeckGuardError.notPermitted.rawValue) == nil)
     }
 
     @Test func unplugReleases() {
@@ -206,8 +276,8 @@ struct GuardCoreTests {
         let f = Fixture()
         let mismatch = DeckGuardError.versionMismatch.rawValue
         #expect(f.acquire(version: 0) == mismatch && f.opened.isEmpty)
-        #expect(f.core.renew(f.peer, version: 2) == mismatch)
-        #expect(f.core.release(f.peer, version: 2) == mismatch)
+        #expect(f.core.renew(f.peer, version: 1) == mismatch)
+        #expect(f.core.release(f.peer, version: 1) == mismatch)
     }
 
     @Test func openErrorLeavesNoLease() {

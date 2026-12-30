@@ -1,6 +1,7 @@
 import DeckCore
 import DeckGuardShared
 import Foundation
+import IOKit
 import ServiceManagement
 import Testing
 @testable import ColaDeck
@@ -39,6 +40,9 @@ private final class Rig {
     var holdsAnswer = false
     /// One entry per permission notice: whether the controller was already idle.
     private(set) var denials: [Bool] = []
+    var appAccess: D200Access = .unknown
+    var guardAccess: D200Access = .granted
+    var keyboardError: D200OpenFailure?
     var renewFails = false
     var closesOnStop = true
     var discardQueued = false
@@ -87,6 +91,8 @@ private final class Rig {
             now: { self.now },
             session: { self.session },
             officialApp: { self.officialApp },
+            access: D200Monitoring(appStatus: { self.appAccess }, guardStatus: { self.guardAccess },
+                                   request: { Issue.record("A connection must never request permission") }),
             serviceStatus: { self.service },
             register: {
                 self.log.append("register")
@@ -104,6 +110,7 @@ private final class Rig {
                     acquire: { _ in
                         self.log.append("acquire")
                         await self.whileAcquiring?()
+                        if let failure = self.keyboardError { throw failure }
                         if let refusal = self.refusal { throw refusal }
                         if self.acquireFails { throw Refused() }
                     },
@@ -274,6 +281,51 @@ struct D200ControllerTests {
         #expect(rig.log == ["acquire", "release"])
     }
 
+    @Test(arguments: [D200Access.denied, .unknown, .unavailable])
+    func appApprovalAloneNeverAuthorizesTheGuard(_ access: D200Access) async {
+        let rig = Rig()
+        rig.appAccess = .granted
+        rig.guardAccess = access
+        rig.controller.connect()
+        await rig.ended()
+        #expect(rig.log.isEmpty && rig.links == 0)
+        #expect(rig.denials == (access == .unavailable ? [] : [true]))
+        #expect(rig.controller.diagnostics.preview.isEmpty)
+    }
+
+    @Test(arguments: [kIOReturnNotPermitted, kIOReturnNotPrivileged, kIOReturnExclusiveAccess])
+    func approvalDoesNotProveSeizure(_ status: Int32) async {
+        let rig = Rig()
+        rig.appAccess = .granted
+        rig.keyboardError = D200OpenFailure(status: status)
+        rig.controller.diagnostics.start()
+        rig.controller.connect()
+        await rig.ended()
+        await rig.controller.diagnostics.settle()
+        #expect(rig.log == ["acquire"] && rig.links == 0)
+        #expect(rig.denials == (status == kIOReturnExclusiveAccess ? [] : [true]))
+        let preview = rig.controller.diagnostics.preview
+        #expect(preview.contains("app appAccess 2") && preview.contains("helper guardAccess 2"))
+        #expect(preview.contains("helper keyboardOpen \(status)"))
+        #expect(!preview.contains("helperLost"))
+        rig.controller.diagnostics.stop()
+        await rig.controller.diagnostics.settle()
+    }
+
+    @Test func distinguishesOpeningFromLaterValidationFailure() async {
+        let rig = Rig()
+        rig.keyboardError = D200OpenFailure(afterOpen: .deviceChanged)
+        rig.controller.diagnostics.start()
+        rig.controller.connect()
+        await rig.ended()
+        await rig.controller.diagnostics.settle()
+        let preview = rig.controller.diagnostics.preview
+        #expect(preview.contains("helper keyboardOpen 0") && preview.contains("helper lease 8"))
+        #expect(rig.links == 0 && rig.denials.isEmpty)
+        rig.controller.diagnostics.stop()
+        await rig.controller.diagnostics.settle()
+    }
+
     @Test func knownRefusalHasNoLeaseToRelease() async {
         let rig = Rig()
         rig.refusal = .notPermitted
@@ -327,7 +379,8 @@ struct D200ControllerTests {
         await rig.ended()
         await rig.settle()
         #expect(rig.denials.isEmpty)
-        #expect(rig.controller.status.hasPrefix(D200Controller.End.helperRefused.text))
+        let end: D200Controller.End = refusal == .exclusiveAccess ? .keyboardBusy : .helperRefused
+        #expect(rig.controller.status.hasPrefix(end.text))
     }
 
     @Test func denialAfterAnotherEndIsNotExplained() async {

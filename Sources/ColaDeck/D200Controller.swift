@@ -44,6 +44,7 @@ final class D200Controller: ObservableObject {
         var now: @MainActor () -> TimeInterval
         var session: @MainActor () -> ConsoleSession
         var officialApp: @MainActor () -> Bool
+        var access: D200Monitoring
         var serviceStatus: @MainActor () -> SMAppService.Status
         var register: @MainActor () async throws -> Void
         var unregister: @MainActor () async throws -> Void
@@ -82,6 +83,7 @@ final class D200Controller: ObservableObject {
         // Raw values are written to the diagnostics. Add new cases only at the end.
         /// macOS refused to open the keyboard. This does not tell who lacks which permission.
         case helperDenied
+        case monitoringRequired, monitoringUnavailable, keyboardBusy
 
         var text: String {
             switch self {
@@ -103,6 +105,9 @@ final class D200Controller: ObservableObject {
             case .timeout: "D200이 제한 시간 안에 응답하지 않았습니다."
             case .screen: "D200 화면을 만들지 못했습니다."
             case .unclosed: "USB 반납을 확인하지 못했습니다. 기기를 분리하고 ColaDeck을 다시 실행하세요."
+            case .monitoringRequired: "Guard의 입력 모니터링 허용을 확인하지 못했습니다."
+            case .monitoringUnavailable: "Guard의 입력 모니터링 상태를 조회할 수 없습니다. 도우미 등록과 버전을 확인하세요."
+            case .keyboardBusy: "다른 프로그램이 D200 키보드를 사용하고 있습니다."
             case .helperDenied: "macOS가 D200 키보드 열기를 거부했습니다. 입력 모니터링 설정을 확인하세요."
             }
         }
@@ -437,6 +442,19 @@ final class D200Controller: ObservableObject {
         if let expected = target.expected, before.identity != expected { return .replaced }
         target.identity = before.identity
 
+        // An open may trigger a system consent check. Query Guard before attempting a lease.
+        // The app's own permission is not evidence for or against the daemon's access.
+        let access = await environment.access.guardStatus()
+        guard target.phase == .preparing else { return nil }
+        if let reason = obstacle() { return reason }
+        diagnostics.record(.appAccess, environment.access.appStatus().rawValue)
+        diagnostics.record(.guardAccess, access.rawValue)
+        switch access {
+        case .unavailable: return .monitoringUnavailable
+        case .unknown, .denied: return .monitoringRequired
+        case .granted: break
+        }
+
         let lease = environment.makeLease { [weak target] in
             guard let target else { return }
             target.owner?.lose(target)
@@ -446,6 +464,7 @@ final class D200Controller: ObservableObject {
         target.mayHoldGuard = true
         let acquired = await limited(Self.acquireLimit, { try await lease.acquire(before.parentID) })
         diagnostics.record(.lease, acquired.code)
+        if acquired == .done { diagnostics.record(.keyboardOpen, 0) }
         guard acquired == .done else {
             // A definitive refusal leaves no lease to release. Timeouts, an invalid reply
             // or a failed close still require the normal cleanup and warning path.
@@ -453,12 +472,17 @@ final class D200Controller: ObservableObject {
                 switch error {
                 case .versionMismatch, .wrongSession, .busy, .notOwner, .deviceNotFound,
                      .deviceAmbiguous, .deviceMismatch, .deviceChanged, .registryFailed,
-                     .notPermitted, .exclusiveAccess, .openFailed, .deviceGone, .untrustedSignature, .notEnabled:
+                     .notPermitted, .notPrivileged, .monitoringRequired, .exclusiveAccess, .openFailed, .deviceGone, .untrustedSignature, .notEnabled:
                     target.mayHoldGuard = false
                 default: break
                 }
             }
-            return acquired == .helper(.notPermitted) ? .helperDenied : .helperRefused
+            switch acquired {
+            case .helper(.notPermitted), .helper(.notPrivileged): return .helperDenied
+            case .helper(.exclusiveAccess): return .keyboardBusy
+            case .helper(.monitoringRequired): return .monitoringRequired
+            default: return .helperRefused
+            }
         }
         guard target.phase == .preparing else { return nil }
 
@@ -513,6 +537,11 @@ final class D200Controller: ObservableObject {
                 do {
                     try await work()
                     once.finish(.done)
+                } catch let failure as D200OpenFailure {
+                    if !Task.isCancelled {
+                        self.diagnostics.record(.keyboardOpen, Int(failure.status))
+                    }
+                    once.finish(.helper(failure.reason))
                 } catch let error as DeckGuardError {
                     once.finish(.helper(error))
                 } catch {
@@ -940,7 +969,7 @@ final class D200Controller: ObservableObject {
 
     /// The Mac may have been locked, put to sleep or told to quit while the helper was still answering.
     private func mayExplainDenial(of target: Connection) -> Bool {
-        target.end == .helperDenied && target.expected == nil && !target.lockedDuringPreparation
+        (target.end == .helperDenied || target.end == .monitoringRequired) && target.expected == nil && !target.lockedDuringPreparation
             && !quitting && !changingService && !asleep && connection == nil
             && console() == .unlocked && environment.serviceStatus() == .enabled
     }
@@ -1042,6 +1071,7 @@ extension D200Controller.Environment {
                     D200Controller.isOfficialApp(identifier: $0.bundleIdentifier, name: $0.localizedName)
                 }
             },
+            access: .live(),
             serviceStatus: { D200GuardClient.service.status },
             register: { try D200GuardClient.service.register() },
             unregister: {

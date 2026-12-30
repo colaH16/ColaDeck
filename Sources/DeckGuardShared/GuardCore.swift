@@ -64,6 +64,17 @@ package final class GuardCore {
         self.closeFailed = closeFailed
     }
 
+    /// No lease creation, renewal or hardware access. Recheck the console across the query.
+    package func monitoringAccess(_ peer: GuardPeerID, version: Int, check: () -> D200Access) -> Int {
+        guard version == DeckGuard.protocolVersion else { return DeckGuardError.versionMismatch.rawValue }
+        // The synchronous OS privacy check must never delay an active lease's expiry or release.
+        guard lease == nil else { return DeckGuardError.busy.rawValue }
+        guard !broken, console() == peer.console else { return DeckGuardError.wrongSession.rawValue }
+        let access = check()
+        guard console() == peer.console else { return DeckGuardError.wrongSession.rawValue }
+        return access.reply
+    }
+
     package func acquire(_ peer: GuardPeerID, version: Int, parentID: UInt64) -> Int {
         guard version == DeckGuard.protocolVersion else { return DeckGuardError.versionMismatch.rawValue }
         guard console() == peer.console else { return DeckGuardError.wrongSession.rawValue }
@@ -73,6 +84,9 @@ package final class GuardCore {
         do {
             let keyboard = try open(parentID)
             lease = Lease(peer: peer, keyboard: keyboard, deadline: now() + DeckGuard.leaseNanoseconds)
+        } catch let failure as D200OpenFailure {
+            if failure.reason == .closeFailed { fail() }
+            return failure.reply
         } catch {
             let error = error as? DeckGuardError ?? .openFailed
             if error == .closeFailed { fail() }
@@ -80,7 +94,7 @@ package final class GuardCore {
         }
         // The user may have switched while the device was opening.
         guard console() == peer.console else {
-            return (end() == .failed ? DeckGuardError.closeFailed : .wrongSession).rawValue
+            return D200OpenFailure(afterOpen: end() == .failed ? .closeFailed : .wrongSession).reply
         }
         return DeckGuard.success
     }

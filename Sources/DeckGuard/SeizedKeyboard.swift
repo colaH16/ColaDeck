@@ -21,14 +21,10 @@ final class SeizedKeyboard: GuardedKeyboard {
         defer { IOObjectRelease(service) }
         guard let device = IOHIDDeviceCreate(nil, service) else { throw DeckGuardError.openFailed }
 
+        // Opening a keyboard can itself cause a privacy request. Never prompt from the daemon.
+        guard D200Access.current() == .granted else { throw DeckGuardError.monitoringRequired }
         let status = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
-        switch status {
-        case kIOReturnSuccess: break
-        case kIOReturnNotPermitted, kIOReturnNotPrivileged: throw DeckGuardError.notPermitted
-        case kIOReturnExclusiveAccess: throw DeckGuardError.exclusiveAccess
-        case kIOReturnNoDevice, kIOReturnNotAttached: throw DeckGuardError.deviceChanged
-        default: throw DeckGuardError.openFailed
-        }
+        if let failure = D200OpenFailure(status: status) { throw failure }
 
         let keyboard = SeizedKeyboard(device: device, entryID: pair.keyboardID)
         let problem: DeckGuardError
@@ -41,9 +37,9 @@ final class SeizedKeyboard: GuardedKeyboard {
             problem = .deviceChanged
         }
         switch keyboard.close() {
-        case .closed: throw problem
-        case .deviceGone: throw DeckGuardError.deviceGone
-        case .failed: throw DeckGuardError.closeFailed // GuardCore ends the process
+        case .closed: throw D200OpenFailure(afterOpen: problem)
+        case .deviceGone: throw D200OpenFailure(afterOpen: .deviceGone)
+        case .failed: throw D200OpenFailure(afterOpen: .closeFailed) // GuardCore ends the process
         }
     }
 

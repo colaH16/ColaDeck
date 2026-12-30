@@ -11,6 +11,23 @@ private final class Desk {
     var outcome = D200GuardFile.Outcome.shown
     private(set) var log: [String] = []
     private(set) var announced: [String] = []
+    var app = D200Access.unknown
+    var guardAccess = D200Access.unknown
+    /// Keeps the questions for Guard open until the test answers them.
+    var holdsGuard = false
+    var waiting: [CheckedContinuation<D200Access, Never>] = []
+    private(set) var guardChecks = 0
+    private(set) var requests = 0
+
+    private func askGuard() async -> D200Access {
+        guardChecks += 1
+        guard holdsGuard else { return guardAccess }
+        return await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func waitForQuestions(_ count: Int) async {
+        while waiting.count < count { await Task.yield() }
+    }
 
     func notice() -> D200PermissionNotice {
         D200PermissionNotice(effects: .init(
@@ -18,7 +35,10 @@ private final class Desk {
             reveal: { self.log.append("guard"); return self.outcome },
             show: { _ in self.log.append("show") },
             close: { self.log.append("close") },
-            announce: { self.announced.append($0) }))
+            announce: { self.announced.append($0) },
+            monitoring: D200Monitoring(appStatus: { self.app },
+                                       guardStatus: { await self.askGuard() },
+                                       request: { self.requests += 1 })))
     }
 
     func click(_ button: NSButton) throws {
@@ -50,8 +70,8 @@ struct D200PermissionNoticeTests {
 
     @Test func noButtonAnswersToAKey() {
         let desk = Desk(), view = desk.notice().view
-        let buttons = [view.settingsButton, view.guardButton, view.closeButton]
-        #expect(buttons.map(\.title) == ["설정 열기", "Guard 위치 보기", "닫기"])
+        let buttons = [view.settingsButton, view.guardButton, view.closeButton, view.requestButton]
+        #expect(buttons.map(\.title) == ["설정 열기", "Guard 위치 보기", "닫기", "ColaDeck 권한 요청…"])
         #expect(buttons.allSatisfy { $0.keyEquivalent.isEmpty })
         #expect(view.acceptsFirstResponder)
     }
@@ -81,6 +101,103 @@ struct D200PermissionNoticeTests {
         #expect(D200PermissionNotice.message.contains("확인할 수 없습니다"))
         #expect(!D200PermissionNotice.message.contains("Guard"))
         #expect(!D200PermissionNotice.message.contains("ColaDeck"))
+        #expect(D200PermissionNotice.message.contains("직접 다시 연결"))
+        #expect(D200PermissionNotice.requestScope.contains("모든 키보드 입력"))
+    }
+
+    @Test func showsBothStatusesApartWithoutRequesting() async {
+        let desk = Desk(), notice = desk.notice()
+        desk.app = .granted
+        desk.guardAccess = .denied
+        notice.present()
+        #expect(notice.view.appStatus == D200Access.granted.label)
+        #expect(notice.view.guardStatus == D200PermissionNotice.checking)
+        await notice.guardCheck?.value
+        #expect(notice.view.appStatus == D200Access.granted.label)
+        #expect(notice.view.guardStatus == D200Access.denied.label)
+        #expect(desk.requests == 0)
+    }
+
+    @Test func requestsOnceEvenIfTheStatusStaysUnknown() throws {
+        let desk = Desk(), notice = desk.notice()
+        notice.present()
+        #expect(notice.view.requestButton.isEnabled)
+        #expect(notice.view.requestHint.isEmpty)
+        try desk.click(notice.view.requestButton)
+        try desk.click(notice.view.requestButton)
+        #expect(desk.requests == 1)
+        #expect(!notice.view.requestButton.isEnabled)
+        #expect(notice.view.requestHint == D200PermissionNotice.requestUnavailable)
+
+        notice.close()
+        notice.present()
+        try desk.click(notice.view.requestButton)
+        #expect(desk.requests == 1)
+        #expect(!notice.view.requestButton.isEnabled)
+        #expect(desk.log == ["show", "close", "show"])
+    }
+
+    @Test(arguments: [D200Access.denied, .granted, .unavailable])
+    func requestsOnlyWhileUnknown(_ access: D200Access) throws {
+        let desk = Desk(), notice = desk.notice()
+        // Changed after the button was shown as available.
+        notice.present()
+        desk.app = access
+        try desk.click(notice.view.requestButton)
+        #expect(desk.requests == 0)
+        #expect(!notice.view.requestButton.isEnabled)
+        #expect(notice.view.appStatus == access.label)
+        #expect(notice.view.requestHint.isEmpty == (access == .granted))
+    }
+
+    @Test func returningToTheAppChecksAgainOnlyWhileVisible() async {
+        let desk = Desk(), notice = desk.notice()
+        notice.appBecameActive()
+        #expect(notice.guardCheck == nil)
+        notice.present()
+        await notice.guardCheck?.value
+        desk.app = .granted
+        desk.guardAccess = .granted
+        notice.appBecameActive()
+        await notice.guardCheck?.value
+        #expect(notice.view.appStatus == D200Access.granted.label)
+        #expect(notice.view.guardStatus == D200Access.granted.label)
+        #expect(desk.guardChecks == 2)
+
+        notice.windowClosed()
+        notice.appBecameActive()
+        #expect(notice.guardCheck == nil)
+        #expect(desk.guardChecks == 2)
+        #expect(desk.requests == 0)
+    }
+
+    @Test func ignoresAnswersOfAnEarlierCheck() async {
+        let desk = Desk(), notice = desk.notice()
+        desk.holdsGuard = true
+        notice.present()
+        let first = notice.guardCheck
+        await desk.waitForQuestions(1)
+        notice.appBecameActive()
+        let second = notice.guardCheck
+        await desk.waitForQuestions(2)
+        desk.waiting[1].resume(returning: .denied)
+        await second?.value
+        desk.waiting[0].resume(returning: .granted)
+        await first?.value
+        #expect(notice.view.guardStatus == D200Access.denied.label)
+    }
+
+    @Test(arguments: [true, false])
+    func ignoresAnswersAfterClosing(_ withWindowButton: Bool) async {
+        let desk = Desk(), notice = desk.notice()
+        desk.holdsGuard = true
+        notice.present()
+        let pending = notice.guardCheck
+        await desk.waitForQuestions(1)
+        if withWindowButton { notice.windowClosed() } else { notice.close() }
+        desk.waiting[0].resume(returning: .granted)
+        await pending?.value
+        #expect(notice.view.guardStatus == D200PermissionNotice.checking)
     }
 }
 

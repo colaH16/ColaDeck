@@ -24,13 +24,29 @@ final class D200GuardClient {
         self.open = open
     }
 
+    /// Only a fresh client may make this one-shot, non-leasing request.
+    func monitoringAccess() async -> D200Access {
+        guard !Task.isCancelled, link == nil, let connection = try? open() else { return .unavailable }
+        let link = connect(connection)
+        defer { drop(link) }
+        let code = await withTaskCancellationHandler {
+            await exchange(link, timeout: 4) {
+                $0.monitoringAccess(version: DeckGuard.protocolVersion, reply: $1)
+            }
+        } onCancel: {
+            link.end()
+        }
+        guard !Task.isCancelled, self.link === link else { return .unavailable }
+        return D200Access.decode(code)
+    }
+
     func acquire(parentID: UInt64) async throws {
         try Task.checkCancellation()
         guard link == nil else { throw DeckGuardError.busy }
         let link = connect(try open())
         do {
             try await withTaskCancellationHandler {
-                try await call(link, timeout: 12) { // launchd may delay a restart by 10 s
+                try await call(link, timeout: 12, acquiring: true) { // launchd may delay a restart by 10 s
                     $0.acquire(version: DeckGuard.protocolVersion, parentID: parentID, reply: $1)
                 }
             } onCancel: {
@@ -103,8 +119,8 @@ final class D200GuardClient {
         old.end()
     }
 
-    private func call(_ link: Link, timeout: TimeInterval,
-                      _ send: (any DeckGuardXPC, @escaping @Sendable (Int) -> Void) -> Void) async throws {
+    private func exchange(_ link: Link, timeout: TimeInterval,
+                      _ send: (any DeckGuardXPC, @escaping @Sendable (Int) -> Void) -> Void) async -> Int {
         let id = UUID()
         defer { link.finish(id) }
         let code: Int = await withCheckedContinuation { continuation in
@@ -122,6 +138,16 @@ final class D200GuardClient {
                 answer.give(DeckGuardError.timedOut.rawValue)
             }
             send(daemon) { answer.give($0) }
+        }
+        return code
+    }
+
+    private func call(_ link: Link, timeout: TimeInterval, acquiring: Bool = false,
+                      _ send: (any DeckGuardXPC, @escaping @Sendable (Int) -> Void) -> Void) async throws {
+        let code = await exchange(link, timeout: timeout, send)
+        if acquiring, let failure = D200OpenFailure(reply: code) {
+            drop(link)
+            throw failure
         }
         guard code == DeckGuard.success else {
             drop(link)

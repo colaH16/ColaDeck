@@ -10,6 +10,8 @@ enum D200Channel: String, Sendable {
 /// The whole vocabulary of the log. There is no way to record text.
 enum D200Event: String, Sendable, CaseIterable {
     case service, lease, helperLost, release
+    // Access uses D200Access.rawValue. keyboardOpen preserves the signed 32-bit IOReturn.
+    case appAccess, guardAccess, keyboardOpen
     case usbOpen, unplug, close, reconnect
     case info, send, receive, timeout, rejected, queue, keepalive, dropped
     /// Call once per key input. Only a count per minute is stored; the value is ignored.
@@ -21,13 +23,13 @@ enum D200Event: String, Sendable, CaseIterable {
 
     var channel: D200Channel {
         switch self {
-        case .service, .lease, .helperLost, .release: .helper
+        case .service, .lease, .helperLost, .release, .guardAccess, .keyboardOpen: .helper
         case .usbOpen, .unplug, .close, .reconnect: .usb
         case .info, .send, .receive, .timeout, .rejected, .queue, .keepalive, .dropped: .link
         case .keySummary, .keyRejected: .key
         case .attempt, .ending: .link
         case .screen, .lock, .reports, .progress: .screen
-        case .error: .app
+        case .error, .appAccess: .app
         case .mark, .start, .stop: .user
         }
     }

@@ -1,5 +1,6 @@
 import DeckGuardShared
 import Foundation
+import IOKit
 import Testing
 @testable import ColaDeck
 
@@ -38,6 +39,7 @@ private final class FakeDaemon: NSObject, NSXPCListenerDelegate, DeckGuardXPC, @
         return true
     }
 
+    func monitoringAccess(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
     func acquire(version: Int, parentID: UInt64, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
     func renew(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
     func endLease(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
@@ -67,6 +69,48 @@ struct D200GuardClientTests {
         for _ in 0..<400 where !condition() { try await Task.sleep(for: .milliseconds(5)) }
         let met = condition()
         try #require(met)
+    }
+
+    @Test func queryDistinguishesAccessFromLeaseAndTransportCodes() async throws {
+        let daemon = FakeDaemon()
+        let client = makeClient(daemon)
+        for access in [D200Access.unknown, .denied, .granted, .unavailable] {
+            daemon.answer(access.reply)
+            #expect(await client.monitoringAccess() == access)
+        }
+        daemon.answer(0)
+        #expect(await client.monitoringAccess() == .unavailable)
+        try await client.acquire(parentID: 1)
+        daemon.answer(D200Access.granted.reply)
+        #expect(await client.monitoringAccess() == .unavailable)
+        daemon.answer(0)
+        try await client.renew()
+        try await client.releaseConfirmed()
+    }
+
+    @Test func cancelledCheckAndIncompatibleHelperNeverAuthorize() async throws {
+        let daemon = FakeDaemon()
+        let client = makeClient(daemon)
+        daemon.answer(nil)
+        let query = Task { await client.monitoringAccess() }
+        try await wait { daemon.waiting == 1 }
+        query.cancel()
+        #expect(await query.value == .unavailable)
+        daemon.answer(DeckGuardError.versionMismatch.rawValue)
+        #expect(await client.monitoringAccess() == .unavailable)
+    }
+
+    @Test func onlyAcquireDecodesRawOpenErrors() async throws {
+        let daemon = FakeDaemon()
+        let client = makeClient(daemon)
+        let failure = try #require(D200OpenFailure(status: kIOReturnNotPrivileged))
+        daemon.answer(failure.reply)
+        #expect(await client.monitoringAccess() == .unavailable)
+        await #expect(throws: failure) { try await client.acquire(parentID: 1) }
+        daemon.answer(0)
+        try await client.acquire(parentID: 1)
+        daemon.answer(failure.reply)
+        await #expect(throws: DeckGuardError.badReply) { try await client.renew() }
     }
 
     @Test func cancelledTaskNeverConnects() async {
