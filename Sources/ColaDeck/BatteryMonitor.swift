@@ -27,14 +27,103 @@ enum BatteryRegistry {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return [] }
         defer { IOObjectRelease(iterator) }
-        var devices: [BatteryDevice] = []
+        // Raw identifiers only live in this local snapshot.
+        var services: [[String: Any]] = []
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            if let device = device(host: host, get: { property($0, on: service) }) {
-                devices.append(device)
+            var properties: [String: Any] = [:]
+            for key in keys { properties[key] = property(key, on: service) }
+            services.append(properties)
+        }
+        return IOIteratorIsValid(iterator) != 0 ? devices(host: host, services: services) : []
+    }
+
+    private static let keys = [
+        "BatteryPercent", "Built-In", "HasBattery", "Accessory Category", "PrimaryUsagePage", "PrimaryUsage",
+        "DeviceUsagePairs", "VendorID", "ProductID", "DeviceAddress", "SerialNumber", "Product"
+    ]
+
+    static func devices(host: String, services: [[String: Any]]) -> [BatteryDevice] {
+        var found = services.compactMap { service in device(host: host) { service[$0] } }
+        // Direct results win over anything inferred from a sibling service.
+        let direct = Set(found.map(\.target.id))
+        for service in services where hasKeyboardSibling(service, in: services) {
+            if let device = device(host: host, fallback: .keyboard, get: { service[$0] }),
+               !direct.contains(device.target.id) {
+                found.append(device)
             }
         }
-        return IOIteratorIsValid(iterator) != 0 ? unique(devices) : []
+        return unique(found)
+    }
+
+    /// Some keyboards report their battery on a vendor-defined service, separate from the keys.
+    /// Any ambiguity about the physical device rejects the match.
+    private static func hasKeyboardSibling(_ battery: [String: Any], in services: [[String: Any]]) -> Bool {
+        guard battery["BatteryPercent"] != nil, battery["Accessory Category"] == nil,
+              let page = number(battery["PrimaryUsagePage"]), (0xFF00...0xFFFF).contains(page),
+              let vendor = number(battery["VendorID"]), vendor > 0,
+              let product = number(battery["ProductID"]), product > 0,
+              let serial = self.serial(battery["SerialNumber"]) else { return false }
+        let model = services.filter {
+            number($0["VendorID"]) == vendor && number($0["ProductID"]) == product
+        }
+        // Either the battery or a sibling may carry the only address linking a third service.
+        let matching = model.filter { self.serial($0["SerialNumber"]) == serial }
+        let known = Set(matching.compactMap { self.address($0["DeviceAddress"]) })
+        guard known.count <= 1 else { return false }
+        let group = model.filter {
+            self.serial($0["SerialNumber"]) == serial
+                || self.address($0["DeviceAddress"]).map(known.contains) == true
+        }
+        let addresses = group.compactMap { $0["DeviceAddress"] }.map { self.address($0) }
+        let keyboards = group.filter { number($0["PrimaryUsagePage"]) == 1 && number($0["PrimaryUsage"]) == 6 }
+        return group.filter { $0["BatteryPercent"] != nil }.count == 1
+            && keyboards.count == 1 && self.serial(keyboards[0]["SerialNumber"]) == serial
+            && group.compactMap { self.serial($0["SerialNumber"]) }.allSatisfy { $0 == serial }
+            && !addresses.contains(nil) && Set(addresses).count <= 1
+            && group.allSatisfy(allowsKeyboard)
+    }
+
+    private static func allowsKeyboard(_ service: [String: Any]) -> Bool {
+        guard service["Built-In"] as? Bool != true,
+              !isPointer(number(service["PrimaryUsagePage"]), number(service["PrimaryUsage"])) else { return false }
+        if let category = service["Accessory Category"], (category as? String)?.lowercased() != "keyboard" {
+            return false
+        }
+        guard let raw = service["DeviceUsagePairs"] else { return true }
+        guard let pairs = raw as? [[String: Any]] else { return false }
+        return pairs.allSatisfy {
+            guard let page = number($0["DeviceUsagePage"]), let usage = number($0["DeviceUsage"]) else { return false }
+            return !isPointer(page, usage)
+        }
+    }
+
+    private static func isPointer(_ page: Int?, _ usage: Int?) -> Bool {
+        switch (page, usage) {
+        case (1, 1), (1, 2), (13, 5): true
+        default: false
+        }
+    }
+
+    /// Booleans also bridge to NSNumber, but are never valid numbers here.
+    private static func number(_ value: Any?) -> Int? {
+        guard let value = value as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+        return Int(exactly: value.doubleValue)
+    }
+
+    private static func address(_ value: Any?) -> String? {
+        guard let address = (value as? String)?.lowercased().filter({ $0 != ":" && $0 != "-" }),
+              address.utf8.count == 12, address.allSatisfy(\.isHexDigit),
+              address != "000000000000", address != "ffffffffffff" else { return nil }
+        return address
+    }
+
+    private static func serial(_ value: Any?) -> String? {
+        guard let serial = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              (6...128).contains(serial.utf8.count), Set(serial).count > 1,
+              !["unknown", "default", "123456", "12345678", "123456789", "1234567890"].contains(serial.lowercased())
+        else { return nil }
+        return serial
     }
 
     // Never resolve duplicate identities by the enumeration order.
@@ -44,7 +133,8 @@ enum BatteryRegistry {
         }.sorted { ($0.name, $0.target.id) < ($1.name, $1.target.id) }
     }
 
-    static func device(host: String, get: (String) -> Any?) -> BatteryDevice? {
+    /// `fallback` is only used when the service itself doesn't tell its kind.
+    static func device(host: String, fallback: BatteryTarget.Kind? = nil, get: (String) -> Any?) -> BatteryDevice? {
         guard let level = get("BatteryPercent") as? NSNumber,
               CFGetTypeID(level) != CFBooleanGetTypeID(),
               let percent = Int(exactly: level.doubleValue), BatteryLevel(percent) != nil,
@@ -59,7 +149,9 @@ enum BatteryRegistry {
             case (1, 6): kind = .keyboard
             case (1, 2): kind = .mouse
             case (13, 5): kind = .trackpad
-            default: return nil
+            default:
+                guard let fallback else { return nil }
+                kind = fallback
             }
         default: return nil
         }
@@ -68,13 +160,9 @@ enum BatteryRegistry {
         // Require a specific hardware identity. Names, model numbers and USB ports aren't identities.
         let identity: String
         if let raw = get("DeviceAddress") as? String {
-            let address = raw.lowercased().filter { $0 != ":" && $0 != "-" }
-            guard address.utf8.count == 12, address.allSatisfy(\.isHexDigit),
-                  address != "000000000000", address != "ffffffffffff" else { return nil }
+            guard let address = self.address(raw) else { return nil }
             identity = "address:" + address
-        } else if let serial = (get("SerialNumber") as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  (6...128).contains(serial.utf8.count), Set(serial).count > 1,
-                  !["unknown", "default", "123456", "12345678", "123456789", "1234567890"].contains(serial.lowercased()) {
+        } else if let serial = self.serial(get("SerialNumber")) {
             identity = "serial:" + serial
         } else { return nil }
         let key = "ColaDeck/battery/v1/\(host)/\(vendor)/\(product)/\(identity)"
