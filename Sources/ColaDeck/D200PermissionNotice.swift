@@ -6,7 +6,37 @@ import Security
 
 // MARK: - Helper file
 
-/// Shows the helper of the running app in Finder, but only after its place and signature were checked.
+/// One open item of the bundle. Staying open keeps its inode from being reused.
+private final class PinnedItem {
+    struct Identity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let seconds: Int
+        let nanoseconds: Int
+    }
+
+    let identity: Identity
+    private let descriptor: Int32
+
+    /// Nil if any part of the path is a link, the kind is wrong or a file has another hard link.
+    init?(_ path: String, isFolder: Bool) {
+        let descriptor = Darwin.open(path, O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == (isFolder ? S_IFDIR : S_IFREG),
+              isFolder || info.st_nlink == 1 else {
+            Darwin.close(descriptor)
+            return nil
+        }
+        self.descriptor = descriptor
+        identity = Identity(device: info.st_dev, inode: info.st_ino,
+                            seconds: info.st_ctimespec.tv_sec, nanoseconds: info.st_ctimespec.tv_nsec)
+    }
+
+    deinit { Darwin.close(descriptor) }
+}
+
+/// Shows the helper app inside the running app in Finder, but only after its place and signature were checked.
 /// Never runs it.
 @MainActor
 struct D200GuardFile {
@@ -26,50 +56,62 @@ struct D200GuardFile {
     }
 
     func reveal() -> Outcome {
-        guard let file = Self.locate(in: bundle()), let rule = try? requirement() else { return .unverified }
-        // Pin the original file while Security evaluates its signature. Finder accepts a path,
-        // so check every path component and the file identity again immediately before selecting.
-        let path = file.path(percentEncoded: false)
-        let original = Darwin.open(path, O_EVTONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard original >= 0 else { return .unverified }
-        defer { Darwin.close(original) }
-        var first = stat(), last = stat()
-        guard fstat(original, &first) == 0, first.st_mode & S_IFMT == S_IFREG, first.st_nlink == 1,
-              satisfies(file, rule) else { return .unverified }
-        let current = Darwin.open(path, O_EVTONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard current >= 0 else { return .unverified }
-        defer { Darwin.close(current) }
-        guard fstat(current, &last) == 0, last.st_nlink == 1,
-              first.st_dev == last.st_dev, first.st_ino == last.st_ino,
-              first.st_ctimespec.tv_sec == last.st_ctimespec.tv_sec,
-              first.st_ctimespec.tv_nsec == last.st_ctimespec.tv_nsec else {
+        // Pin the original items while Security evaluates the signature. Finder accepts a path,
+        // so check every item again immediately before selecting.
+        guard let root = Self.resolve(bundle()), let original = Self.pin(root),
+              let rule = try? requirement() else { return .unverified }
+        defer { withExtendedLifetime(original) {} }
+        let path = root + "/" + DeckGuard.helperBundle
+        guard satisfies(URL(filePath: path, directoryHint: .notDirectory), rule),
+              let current = Self.pin(root), current.map(\.identity) == original.map(\.identity) else {
             return .unverified
         }
         return select(path) ? .shown : .finderFailed
     }
 
-    /// Nil unless every step below the real bundle folder is a plain folder and the last one a plain file.
-    /// Without links on the way, the path cannot lead out of the bundle.
-    nonisolated static func locate(in bundle: URL) -> URL? {
-        guard bundle.isFileURL, let resolved = realpath(bundle.path(percentEncoded: false), nil) else { return nil }
+    nonisolated private static func resolve(_ url: URL) -> String? {
+        guard url.isFileURL, let resolved = realpath(url.path(percentEncoded: false), nil) else { return nil }
         defer { free(resolved) }
-        var path = String(cString: resolved)
-        for name in ["Contents", "Library", "LaunchServices", DeckGuard.helperID] {
-            path += "/" + name
-            var info = stat()
-            let kind = name == DeckGuard.helperID ? S_IFREG : S_IFDIR
-            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == kind else { return nil }
-        }
-        return URL(filePath: path, directoryHint: .notDirectory)
+        return String(cString: resolved)
     }
 
-    nonisolated static func isSigned(_ file: URL, as rule: String) -> Bool {
+    /// Opens every folder from the main app to the helper's executable and the files that identify the helper.
+    /// Without links on the way, the path cannot lead out of the bundle.
+    nonisolated private static func pin(_ root: String) -> [PinnedItem]? {
+        let helper = root + "/" + DeckGuard.helperBundle
+        let folders = [root, root + "/Contents", root + "/Contents/Library", root + "/Contents/Library/LaunchServices",
+                       helper, helper + "/Contents", helper + "/Contents/MacOS", helper + "/Contents/_CodeSignature"]
+        let files = [helper + "/Contents/Info.plist", helper + "/Contents/MacOS/" + DeckGuard.helperExecutable,
+                     helper + "/Contents/_CodeSignature/CodeResources"]
+        let items = folders.compactMap { PinnedItem($0, isFolder: true) }
+            + files.compactMap { PinnedItem($0, isFolder: false) }
+        return items.count == folders.count + files.count ? items : nil
+    }
+
+    /// The rule names the Developer ID team. The signed Info.plist must also describe the helper app.
+    nonisolated static func isSigned(_ app: URL, as rule: String) -> Bool {
         var code: SecStaticCode?
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
-              SecStaticCodeCreateWithPath(file as CFURL, [], &code) == errSecSuccess, let code else { return false }
+              SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else { return false }
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
-        return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
+        guard SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess else { return false }
+        // Only after the check above is this more than a claim.
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let values = info as? [String: Any] else { return false }
+        return describesHelper(values, at: app)
+    }
+
+    /// Checks what Security reports about the signed code.
+    nonisolated static func describesHelper(_ values: [String: Any], at app: URL) -> Bool {
+        guard values[kSecCodeInfoIdentifier as String] as? String == DeckGuard.helperID,
+              let plist = values[kSecCodeInfoPList as String] as? [String: Any],
+              plist["CFBundleIdentifier"] as? String == DeckGuard.helperID,
+              plist["CFBundleExecutable"] as? String == DeckGuard.helperExecutable,
+              let main = values[kSecCodeInfoMainExecutable as String] as? URL,
+              let executable = resolve(main), let folder = resolve(app) else { return false }
+        return executable == folder + "/Contents/MacOS/" + DeckGuard.helperExecutable
     }
 }
 
@@ -92,8 +134,11 @@ final class D200PermissionNotice: NSObject {
         이 권한은 D200에만 한정되지 않습니다. 허용된 앱은 다른 앱을 사용하는 동안을 포함해 \
         이 Mac의 모든 키보드 입력을 받을 수 있습니다.
 
-        ColaDeck을 허용해도 Guard 권한은 별도로 확인해야 합니다. \
-        ‘Guard 위치 보기’는 Finder에서 파일을 선택합니다. 설정에서 회색으로 보일 수 있습니다.
+        ColaDeck을 허용해도 Guard 권한은 별도로 확인해야 합니다. Guard 상태는 Guard가 직접 조회한 값입니다. \
+        ‘허용됨’이어도 실제 키보드 독점은 연결할 때 실패할 수 있습니다.
+
+        ‘Guard 위치 보기’는 Finder에서 ColaDeck Guard.app을 선택만 하고 실행하지 않습니다. \
+        이 앱을 설정에 추가할 수 있는지, 추가하면 권한이 적용되는지는 아직 검증 중입니다.
         """
     static let requestUnavailable = """
         지금은 권한을 요청할 수 없습니다. 바꾸려면 ‘설정 열기’를 눌러 직접 확인하세요.
@@ -109,7 +154,7 @@ final class D200PermissionNotice: NSObject {
         """
     static let finderFailure = """
         Guard는 확인했지만 Finder에 표시하지 못했습니다. Finder에서 ColaDeck을 Control-클릭해 \
-        ‘패키지 내용 보기’를 고른 뒤 Contents > Library > LaunchServices로 이동하세요.
+        ‘패키지 내용 보기’를 고른 뒤 Contents > Library > LaunchServices에서 ColaDeck Guard를 찾으세요.
         """
 
     /// Everything that is visible outside this object. Tests replace all of it.
@@ -253,7 +298,7 @@ final class D200PermissionView: NSView {
     }
 
     var guardStatus = "" {
-        didSet { update(guardLabel, to: "Guard 입력 모니터링: \(guardStatus)") }
+        didSet { update(guardLabel, to: "Guard 입력 모니터링(자체 조회): \(guardStatus)") }
     }
 
     var requestHint: String {
@@ -293,7 +338,7 @@ final class D200PermissionView: NSView {
         guardLabel.setAccessibilityIdentifier("d200.permission.status.guard")
 
         settingsButton.setAccessibilityHelp("시스템 설정의 입력 모니터링 화면을 엽니다.")
-        guardButton.setAccessibilityHelp("실행 중인 ColaDeck에 포함된 D200 도우미 파일을 Finder에서 선택합니다.")
+        guardButton.setAccessibilityHelp("실행 중인 ColaDeck에 포함된 ColaDeck Guard 앱을 Finder에서 선택합니다. 실행하지 않습니다.")
         settingsButton.setAccessibilityIdentifier("d200.permission.settings")
         guardButton.setAccessibilityIdentifier("d200.permission.guard")
         closeButton.setAccessibilityIdentifier("d200.permission.close")

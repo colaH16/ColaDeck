@@ -53,15 +53,34 @@ struct GuardTrustTests {
         #expect(ConsoleIdentity.classify([sessionless]) == nil)
     }
 
-    @Test func launchdPlistIsOnDemandOnly() throws {
+    private func resource(_ name: String) throws -> [String: Any] {
         let root = URL(filePath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let data = try Data(contentsOf: root.appending(path: "Resources/\(DeckGuard.helperID).plist"))
+        let data = try Data(contentsOf: root.appending(path: "Resources/\(name)"))
         let object = try PropertyListSerialization.propertyList(from: data, format: nil)
-        let plist = try #require(object as? [String: Any])
+        return try #require(object as? [String: Any])
+    }
+
+    @Test func helperAppIsBackgroundOnlyAndMatchesTheMainApp() throws {
+        let main = try resource("Info.plist"), helper = try resource("Guard-Info.plist")
+        #expect(helper["CFBundleIdentifier"] as? String == DeckGuard.helperID)
+        #expect(helper["CFBundleExecutable"] as? String == DeckGuard.helperExecutable)
+        #expect(helper["CFBundlePackageType"] as? String == "APPL")
+        #expect(helper["LSBackgroundOnly"] as? Bool == true)
+        #expect(main["CFBundleIdentifier"] as? String == DeckGuard.appID)
+        for key in ["CFBundleShortVersionString", "CFBundleVersion", "LSMinimumSystemVersion"] {
+            let version = try #require(main[key] as? String)
+            #expect(helper[key] as? String == version)
+        }
+    }
+
+    @Test func launchdPlistIsOnDemandOnly() throws {
+        let plist = try resource("\(DeckGuard.helperID).plist")
         #expect(Set(plist.keys) == ["Label", "BundleProgram", "AssociatedBundleIdentifiers", "MachServices"])
         #expect(plist["Label"] as? String == DeckGuard.helperID)
-        #expect(plist["BundleProgram"] as? String == "Contents/Library/LaunchServices/\(DeckGuard.helperID)")
+        let program = "Contents/Library/LaunchServices/ColaDeck Guard.app/Contents/MacOS/ColaDeck Guard"
+        #expect(plist["BundleProgram"] as? String == program)
+        #expect(program == "\(DeckGuard.helperBundle)/Contents/MacOS/\(DeckGuard.helperExecutable)")
         #expect(plist["MachServices"] as? [String: Bool] == [DeckGuard.helperID: true])
     }
 }

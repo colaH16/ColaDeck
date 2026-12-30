@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key><string>com.github.colaH16.ColaDeck.Guard</string>
-    <key>BundleProgram</key><string>Contents/Library/LaunchServices/com.github.colaH16.ColaDeck.Guard</string>
+    <key>BundleProgram</key><string>Contents/Library/LaunchServices/ColaDeck Guard.app/Contents/MacOS/ColaDeck Guard</string>
     <key>AssociatedBundleIdentifiers</key>
     <array>
         <string>com.github.colaH16.ColaDeck</string>

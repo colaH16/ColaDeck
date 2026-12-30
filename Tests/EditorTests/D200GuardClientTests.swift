@@ -39,13 +39,18 @@ private final class FakeDaemon: NSObject, NSXPCListenerDelegate, DeckGuardXPC, @
         return true
     }
 
-    func monitoringAccess(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
-    func acquire(version: Int, parentID: UInt64, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
-    func renew(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
-    func endLease(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(reply) }
+    /// The version of every call so far.
+    var versions: [Int] { lock.withLock { received } }
+    private var received: [Int] = []
 
-    private func handle(_ reply: @escaping @Sendable (Int) -> Void) {
+    func monitoringAccess(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(version, reply) }
+    func acquire(version: Int, parentID: UInt64, reply: @escaping @Sendable (Int) -> Void) { handle(version, reply) }
+    func renew(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(version, reply) }
+    func endLease(version: Int, reply: @escaping @Sendable (Int) -> Void) { handle(version, reply) }
+
+    private func handle(_ version: Int, _ reply: @escaping @Sendable (Int) -> Void) {
         let code = lock.withLock {
+            received.append(version)
             if self.code == nil { unanswered.append(reply) }
             return self.code
         }
@@ -98,6 +103,20 @@ struct D200GuardClientTests {
         #expect(await query.value == .unavailable)
         daemon.answer(DeckGuardError.versionMismatch.rawValue)
         #expect(await client.monitoringAccess() == .unavailable)
+    }
+
+    @Test func everyCallNamesTheCurrentVersionAndAStaleHelperIsRefused() async throws {
+        let daemon = FakeDaemon()
+        let client = makeClient(daemon)
+        _ = await client.monitoringAccess()
+        try await client.acquire(parentID: 1)
+        try await client.renew()
+        try await client.releaseConfirmed()
+        #expect(daemon.versions == [3, 3, 3, 3])
+
+        daemon.answer(DeckGuardError.versionMismatch.rawValue)
+        await #expect(throws: DeckGuardError.versionMismatch) { try await client.acquire(parentID: 1) }
+        #expect(daemon.versions.count == 5) // no retry
     }
 
     @Test func onlyAcquireDecodesRawOpenErrors() async throws {

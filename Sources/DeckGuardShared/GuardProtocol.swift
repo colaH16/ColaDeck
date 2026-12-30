@@ -4,7 +4,11 @@ public enum DeckGuard {
     public static let appID = "com.github.colaH16.ColaDeck"
     /// Signing identifier, launchd label and Mach service name of the daemon.
     public static let helperID = "com.github.colaH16.ColaDeck.Guard"
-    public static let protocolVersion = 2
+    /// The background-only app that contains the daemon, relative to the main app.
+    package static let helperBundle = "Contents/Library/LaunchServices/ColaDeck Guard.app"
+    package static let helperExecutable = "ColaDeck Guard"
+    /// 3: the daemon moved into its own app. Older apps and helpers must not be mixed with it.
+    public static let protocolVersion = 3
     public static let leaseNanoseconds: UInt64 = 5_000_000_000
     package static let success = 0
 }

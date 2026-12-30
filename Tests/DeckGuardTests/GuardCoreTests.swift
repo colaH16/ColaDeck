@@ -275,9 +275,24 @@ struct GuardCoreTests {
     @Test func versionMustMatch() {
         let f = Fixture()
         let mismatch = DeckGuardError.versionMismatch.rawValue
-        #expect(f.acquire(version: 0) == mismatch && f.opened.isEmpty)
-        #expect(f.core.renew(f.peer, version: 1) == mismatch)
-        #expect(f.core.release(f.peer, version: 1) == mismatch)
+        #expect(DeckGuard.protocolVersion == 3)
+        for version in [0, 1, 2, 4] {
+            #expect(f.acquire(version: version) == mismatch)
+            let access = f.core.monitoringAccess(f.peer, version: version) {
+                Issue.record("version \(version) must not reach the privacy check")
+                return .granted
+            }
+            #expect(access == mismatch)
+        }
+        #expect(f.opened.isEmpty)
+
+        #expect(f.acquire() == 0)
+        f.time += second
+        for version in [0, 1, 2, 4] {
+            #expect(f.core.renew(f.peer, version: version) == mismatch)
+            #expect(f.core.release(f.peer, version: version) == mismatch)
+        }
+        #expect(f.core.remaining == 4 * second && f.keyboard.closes == 0)
     }
 
     @Test func openErrorLeavesNoLease() {
