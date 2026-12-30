@@ -18,11 +18,13 @@ public enum SharedLayoutError: LocalizedError, Equatable, Sendable {
 
 /// A layout to give to someone else. Not a backup: it holds only what `SharedFile` can express, and
 /// both directions rebuild every value from there. Anything else is lost on purpose.
+///
+/// `encode` and `decode` handle version 1 only. `SharedLayoutPackage` writes complete files and reads both.
 public struct SharedLayout: Sendable {
     static let format = "ColaDeckSharedLayout"
     static let version = 1
     static let sizeLimit = 4 * 1024 * 1024
-    fileprivate static let maxPanels = 64 * 16
+    static let maxPanels = 64 * 16
     private static let maxAddressBytes = 2048
 
     /// Has new IDs, also for Home Assistant servers, and no lock permissions.
@@ -67,7 +69,7 @@ public struct SharedLayout: Sendable {
         }
     }
 
-    private static func isValidAddress(_ address: String?) -> Bool {
+    static func isValidAddress(_ address: String?) -> Bool {
         guard let address else { return true }
         return (1...maxAddressBytes).contains(address.utf8.count)
             && address.unicodeScalars.allSatisfy { !isHidden($0) && !$0.properties.isWhitespace }
@@ -78,6 +80,20 @@ public struct SharedLayout: Sendable {
         case .control, .format, .lineSeparator, .paragraphSeparator: true
         default: false
         }
+    }
+
+    /// Text from a file must not be able to imitate other lines, or hide anything.
+    static func quoted(_ text: String) -> String {
+        var result = ""
+        for scalar in text.unicodeScalars {
+            // The joiner within emoji is harmless.
+            if isHidden(scalar), scalar.value != 0x200D {
+                result += "⟨U+\(String(scalar.value, radix: 16, uppercase: true))⟩"
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return "‘\(result)’"
     }
 }
 
@@ -528,18 +544,15 @@ private struct DisclosureWriter {
         return lines
     }
 
-    /// Text from a file must not be able to imitate other lines, or hide anything.
-    private static func quoted(_ text: String) -> String {
-        var result = ""
-        for scalar in text.unicodeScalars {
-            // The joiner within emoji is harmless.
-            if SharedLayout.isHidden(scalar), scalar.value != 0x200D {
-                result += "⟨U+\(String(scalar.value, radix: 16, uppercase: true))⟩"
-            } else {
-                result.unicodeScalars.append(scalar)
-            }
-        }
-        return "‘\(result)’"
+    private static func quoted(_ text: String) -> String { SharedLayout.quoted(text) }
+
+    private static func path(_ path: String) -> String {
+        quoted(SharedLayoutPrivacy.abbreviated(path, home: NSHomeDirectory()))
+    }
+
+    private static func color(_ rgb: Int) -> String {
+        let digits = String(rgb, radix: 16, uppercase: true)
+        return "#" + String(repeating: "0", count: max(0, 6 - digits.count)) + digits
     }
 
     private func name(_ id: UUID) -> String { labels[id] ?? "알 수 없는 위치" }
@@ -553,7 +566,11 @@ private struct DisclosureWriter {
     private mutating func details(_ entry: Entry) -> [String] {
         var parts = [Self.quoted(entry.tile.title)]
         if let subtitle = entry.tile.subtitle { parts.append("둘째 줄 \(Self.quoted(subtitle))") }
-        parts.append(entry.tile.symbol.isEmpty ? "아이콘 없음" : "아이콘 \(entry.tile.symbol)")
+        if let icon = entry.tile.appIcon {
+            parts.append("사용자 이미지 \(icon.width)×\(icon.height)")
+        } else {
+            parts.append(entry.tile.symbol.isEmpty ? "아이콘 없음" : "아이콘 \(entry.tile.symbol)")
+        }
         parts.append("색상 \(entry.tile.colorIndex + 1)")
         switch entry.kind {
         case .regular: break
@@ -572,8 +589,30 @@ private struct DisclosureWriter {
             parts.append(line)
         }
         if let service = entry.serviceDisplay { parts.append("표시: \(text(service))") }
+        if let cancels = entry.cancelOverride { parts.append(cancels ? "오래 누르면 취소" : "오래 눌러도 취소 안 함") }
+        if let background = entry.appBackground {
+            parts.append("배경: 앱 \(Self.path(background.target.path)) 실행 중 \(Self.color(background.running)) · 종료 \(Self.color(background.stopped))")
+        }
+        if let battery = entry.battery {
+            var line = "배터리: \(battery.target?.kind.title ?? "기기 미지정")"
+            if battery.icon { line += " 아이콘" }
+            if let palette = battery.background {
+                line += " 배경 " + [palette.normal, palette.low, palette.critical].map(Self.color).joined(separator: "/")
+            }
+            parts.append(line)
+        }
         if entry.showStatus == false { parts.append("상태 문구 숨김") }
-        if entry.importIssue != nil { parts.append("공유할 수 없는 동작 제외") }
+        if entry.importIssue != nil { parts.append("동작 지정 필요") }
+        switch entry.importDraft {
+        case .media(let action)?: parts.append("미완성 동작: " + (action.map { text($0) } ?? "미디어 키 미지정"))
+        case .multi(let steps)?:
+            for (index, step) in steps.enumerated() {
+                let label = step.command.map { text($0) }
+                    ?? "미지정" + (step.suggestedChord.map { " (단축키 \($0.label))" } ?? "")
+                parts.append("미완성 \(index + 1)단계: \(label)")
+            }
+        case nil: break
+        }
         return parts
     }
 
@@ -599,7 +638,38 @@ private struct DisclosureWriter {
         case .previousPage: return "이전 페이지"
         case .nextPage: return "다음 페이지"
         case .multi(let id): return "\(lists[id] ?? "다중 동작") 실행"
-        case .local, .quota: return "지원하지 않는 동작" // Never in a shared layout.
+        case .local(let action): return text(action)
+        case .quota(let binding):
+            return "사용량 갱신 " + (binding.target.quotaDisplay.map { text($0) } ?? "전체 계정")
+        }
+    }
+
+    private func text(_ action: LocalAction) -> String {
+        switch action {
+        case .app(let path): return "앱 열기 \(Self.path(path))"
+        case .openApp(let app): return "앱 열기 \(Self.path(app.path)) \(app.isWebApp ? "웹 앱" : app.bundleID)"
+        case .quit(let app): return "앱 종료 \(Self.path(app.path)) \(app.isWebApp ? "웹 앱" : app.bundleID)"
+        case .file(let path): return "파일 열기 \(Self.path(path))"
+        case .folder(let path): return "Mac 폴더 열기 \(Self.path(path))"
+        case .url(let address): return "웹 주소 열기 \(Self.quoted(address))"
+        case .media(let media): return text(media)
+        case .shortcut(let binding):
+            switch binding.target {
+            case .current: return "단축키 \(binding.chord.label) → 사용 중인 앱"
+            case .application(let bundleID, let path):
+                return "단축키 \(binding.chord.label) → \(Self.path(path)) \(bundleID)"
+            }
+        }
+    }
+
+    private func text(_ media: MediaAction) -> String {
+        switch media {
+        case .playPause: "미디어 재생·일시 정지"
+        case .previous: "미디어 이전 곡"
+        case .next: "미디어 다음 곡"
+        case .volumeUp: "음량 높이기"
+        case .volumeDown: "음량 낮추기"
+        case .mute: "소리 끄기"
         }
     }
 
@@ -631,7 +701,8 @@ private struct DisclosureWriter {
             case .stopBuffer: return "OBS 리플레이 버퍼 중지"
             }
         case .folder(let id), .page(let id): return "\(name(id)) 열기"
-        case .local, .shortcut: return "지원하지 않는 동작" // Never in a shared layout.
+        case .local(let action, let wait): return text(action) + (wait ? " · 앱이 앞에 올 때까지 대기" : "")
+        case .shortcut(let chord, _): return "단축키 \(chord.label) → 앞 단계에서 연 앱"
         }
     }
 
@@ -652,7 +723,9 @@ private struct DisclosureWriter {
         case .deafen: "Discord 헤드셋"
         case .recording: "OBS 녹화"
         case .replay: "OBS 리플레이"
-        case .claudeMax, .claudePro, .codex: "지원하지 않는 상태" // Never in a shared layout.
+        case .claudeMax: "Claude Max 사용량"
+        case .claudePro: "Claude Pro 사용량"
+        case .codex: "Codex 사용량"
         }
     }
 }

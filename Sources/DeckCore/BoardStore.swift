@@ -44,7 +44,7 @@ public struct BoardStore: Sendable {
 
     /// For v6 files. Twice the v5 limit, so a v5 file of any accepted size has room for the page
     /// settings it gains.
-    private static let sizeLimit = 2 * v5SizeLimit
+    static let sizeLimit = 2 * v5SizeLimit
 
     /// Use the same representation and budget as writeStaged, including inline icon pixels.
     public static func fitsStorage(_ board: Board) -> Bool {
@@ -107,6 +107,17 @@ public struct BoardStore: Sendable {
         return stored.version == StoredBoard.currentVersion && stored.board == board
     }
 
+    /// Only the board already saved as v6 in `board.json`, or nil if that file does not exist.
+    /// Never looks at `layout.json`, converts an older file, supplies an initial board or writes anything.
+    public func savedBoard() throws -> Board? {
+        try checkLocation()
+        guard let stored = try readBoardFile()?.stored else { return nil }
+        guard stored.version == StoredBoard.currentVersion else {
+            throw BoardMigrationFailure(.conflict, .read, version: stored.version)
+        }
+        return stored.board
+    }
+
     // MARK: - Reading
 
     private var fresh: Board {
@@ -117,26 +128,30 @@ public struct BoardStore: Sendable {
         guard url.isFileURL, url != legacyURL else { throw DeckError.notAFileURL }
     }
 
+    private static func sourceBytes(at url: URL, limit: Int) throws -> Data? {
+        do {
+            return try bytes(at: url, limit: limit)
+        } catch {
+            throw failure(error, at: .read)
+        }
+    }
+
+    private func readBoardFile() throws -> Source? {
+        guard let data = try Self.sourceBytes(at: url, limit: Self.sizeLimit) else { return nil }
+        // Checked before converting anything.
+        guard data.count <= Self.legacySizeLimit || data.count <= Self.limit(for: data) else {
+            throw BoardMigrationFailure(.tooLarge, .read)
+        }
+        let stored = try StoredBoard(board: data)
+        guard stored.board.grid == grid else {
+            throw BoardMigrationFailure(.conflict, .read, version: stored.version)
+        }
+        return Source(url: url, stored: stored)
+    }
+
     private func readSource() throws -> Source? {
-        func read(_ url: URL, limit: Int) throws -> Data? {
-            do {
-                return try Self.bytes(at: url, limit: limit)
-            } catch {
-                throw Self.failure(error, at: .read)
-            }
-        }
-        if let data = try read(url, limit: Self.sizeLimit) {
-            // Checked before converting anything.
-            guard data.count <= Self.legacySizeLimit || data.count <= Self.limit(for: data) else {
-                throw BoardMigrationFailure(.tooLarge, .read)
-            }
-            let stored = try StoredBoard(board: data)
-            guard stored.board.grid == grid else {
-                throw BoardMigrationFailure(.conflict, .read, version: stored.version)
-            }
-            return Source(url: url, stored: stored)
-        }
-        if grid == .mk2, let data = try read(legacyURL, limit: Self.legacySizeLimit) {
+        if let source = try readBoardFile() { return source }
+        if grid == .mk2, let data = try Self.sourceBytes(at: legacyURL, limit: Self.legacySizeLimit) {
             return Source(url: legacyURL, stored: try StoredBoard(layout: data))
         }
         return nil

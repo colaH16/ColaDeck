@@ -18,6 +18,7 @@ struct BackupSettings<Facts: View>: View {
         let id = UUID()
         let mode: LayoutShareMode
         let before: Board
+        let settings: BackupGeneral
         let epoch: UUID
         let origin: RestoreDestination?
     }
@@ -29,7 +30,9 @@ struct BackupSettings<Facts: View>: View {
         let source = coordinator.home?.restoreDestination.flatMap {
             board.restoreHomeSources[$0.id] == nil ? nil : $0
         }
-        sharing = ShareRequest(mode: mode, before: board, epoch: coordinator.lockEpoch, origin: source)
+        sharing = ShareRequest(mode: mode, before: board,
+                               settings: BackupGeneral(coordinator.defaults, grid: coordinator.grid),
+                               epoch: coordinator.lockEpoch, origin: source)
     }
 
     private var shareSection: some View {
@@ -43,7 +46,7 @@ struct BackupSettings<Facts: View>: View {
                 }
             }
             .disabled(blocked || busy || !model.canAcceptBackup || model.diagnostic != nil)
-            Text("다른 사람에게는 개인 백업 대신 공개할 내용을 확인한 공유용 파일을 보내세요. 로그인 정보와 잠금 권한은 포함되지 않습니다.").font(.caption)
+            Text("다른 사람에게는 개인 백업 대신 공개할 내용을 확인한 공유용 파일을 보내세요. 모든 동작과 사용자 이미지가 들어가며 로그인 정보와 잠금 권한은 포함되지 않습니다.").font(.caption)
         }
     }
     @State private var confirmPlain = false
@@ -92,7 +95,7 @@ struct BackupSettings<Facts: View>: View {
         }
         .sheet(item: $sharing) { request in
             LayoutShareSheet(coordinator: coordinator, model: model, mode: request.mode, before: request.before,
-                             epoch: request.epoch, origin: request.origin)
+                             settings: request.settings, epoch: request.epoch, origin: request.origin)
         }
         .sheet(isPresented: $browser) {
             BackupBrowser(coordinator: coordinator, model: model)
@@ -224,7 +227,7 @@ struct BackupSettings<Facts: View>: View {
                 setting("폴더에 저장할 간격", value: $draft.interval, unit: "분", range: 1...120)
                 retention(count: $draft.externalCount, days: $draft.externalDays)
             }
-            Text("iCloud Drive나 OneDrive 폴더를 선택할 수 있습니다. 폴더에 기록한 뒤의 업로드 상태는 동기화 앱에서 확인하세요. 위치를 바꾸면 이전 폴더의 대기 사본은 그 위치를 다시 선택할 때 보냅니다.")
+            Text("iCloud Drive나 OneDrive를 사용할 수 있습니다. 자동 백업은 같은 폴더의 icons와 함께 보관하세요. 파일 하나만 옮길 때는 ‘지금 백업’을 사용하세요. 폴더에 기록한 뒤의 업로드 상태는 동기화 앱에서 확인하세요. 위치를 바꾸면 이전 폴더의 대기 사본은 그 위치를 다시 선택할 때 보냅니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

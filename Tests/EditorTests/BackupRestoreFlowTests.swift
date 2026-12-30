@@ -465,6 +465,44 @@ extension BackupRestoreFlowTests {
         #expect(f.model.layout.pages.count == 2)
     }
 
+    // AC-087. Only chosen settings change, stale ones stop everything, and targets are listed for a new choice.
+    @Test func sharedSettingsAreOptInAndUnlinkedKeysStayListed() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let before = f.payload
+        var board = Board(first: [])
+        var key = Entry(tile: Tile(title: "마우스", symbol: "star", colorIndex: 1))
+        key.serviceDisplay = .fixed
+        key.battery = BatteryRule(target: BatteryTarget(kind: .mouse, id: String(repeating: "a", count: 64)), icon: true)
+        key.action = .local(.file("/Applications/ColaDeck-missing/example.txt"))
+        try board.set(key, at: 0, on: board.pages[0])
+        var settings = before.settings
+        settings.feedback = .strong
+        settings.obs = !before.settings.obs
+        let preview = try await LayoutSharePreview.export(board, destination: nil, settings: settings)
+        #expect(Set(preview.groups(for: .mk2)) == Set(BackupGeneral.Group.allCases))
+        #expect(Set(preview.groups(for: .d200)) == [.feedback, .startup])
+        let url = f.root.appending(path: "pages.coladeckshare")
+        try BackupDirectory(f.root).write(preview.bytes, name: url.lastPathComponent)
+        func install(_ reviewed: BackupGeneral) async throws {
+            try await f.coordinator.appendShared(preview, url: url, before: before.board, model: f.model,
+                                                 mapping: RestoreHomeChoice(), epoch: f.coordinator.lockEpoch,
+                                                 groups: [.feedback], settings: reviewed)
+        }
+        await #expect(throws: (any Error).self) { try await install(settings) }
+        #expect(f.payload == before)
+        // The board is refused after the settings were staged, so they roll back.
+        f.coordinator.available = { [defaults = f.defaults] in BackupGeneral(defaults) == before.settings }
+        await #expect(throws: (any Error).self) { try await install(before.settings) }
+        #expect(f.payload == before)
+        f.coordinator.available = { true }
+        try await install(before.settings)
+        #expect(f.payload.settings.feedback == .strong && f.payload.settings.obs == before.settings.obs)
+        #expect(f.model.layout.pages.count == 2)
+        #expect(f.model.layout.slots(before.board.pages[0]) == before.board.slots(before.board.pages[0]))
+        #expect(f.coordinator.issues.items.count == 2)
+    }
+
     @Test func sharingUsesOnlyTheReviewedAddressAsALabel() async throws {
         var board = Board(first: [])
         let server = UUID()

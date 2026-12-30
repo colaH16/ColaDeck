@@ -89,6 +89,12 @@ public struct AppIcon: Codable, Hashable, Sendable {
         self = AppIcon(width: width, height: height, packed: packed, checked: rgba)
     }
 
+    /// Minimum JSON bytes for an inline icon, before JSON escapes and dimensions.
+    var inlineBase64Bytes: Int {
+        let bytes = width == Self.side && height == Self.side ? width * height * 4 : packed.count
+        return ((bytes + 2) / 3) * 4
+    }
+
     public func encode(to encoder: Encoder) throws {
         if width == Self.side, height == Self.side {
             let pixels = rgba
