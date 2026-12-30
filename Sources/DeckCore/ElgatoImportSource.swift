@@ -49,7 +49,8 @@ extension ElgatoImport {
         private var heights: [UUID: Int] = [:]
         private var active: Set<UUID> = []
 
-        init(_ manifests: [String: Data], resolveImages: Bool = true) throws {
+        /// `grid` only decides how many pixels the pictures keep.
+        init(_ manifests: [String: Data], resolveImages: Bool = true, grid: DeckGrid = .mk2) throws {
             guard manifests.count <= Self.maxFiles, manifests.values.allSatisfy({ $0.count <= Self.maxFileSize }),
                   manifests.values.reduce(0, { $0 + $1.count }) <= Self.maxTotalSize
             else { throw Failure.tooLarge }
@@ -84,7 +85,8 @@ extension ElgatoImport {
                     guard var panel = panels[id] else { continue }
                     for index in panel.keys.indices {
                         guard let name = panel.keys[index].image else { continue }
-                        let result = renderer.render(name, page: id, in: manifests)
+                        let limit = grid.iconLimit(at: panel.keys[index].index)
+                        let result = renderer.render(name, page: id, limit: limit, in: manifests)
                         panel.keys[index].icon = result.icon
                         panel.keys[index].imageIssue = result.issue
                     }

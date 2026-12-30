@@ -96,7 +96,9 @@ struct SuggestedFace: View {
     var body: some View {
         if !model.readOnly, case .local(let local)? = model.draft.shownAction(longPress: longPress),
            local.suggestsAppIcon {
-            AppSuggestion(model: model, longPress: longPress, action: local).id(local)
+            // Another key may run the same app, but its icon may have another size.
+            AppSuggestion(model: model, longPress: longPress, action: local)
+                .id(AppSuggestionScope(key: model.modeScope, action: local))
         } else if let change = model.faceChange(longPress: longPress) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("추천 표시")
@@ -132,7 +134,7 @@ struct SuggestedFace: View {
     private func symbolRow(from old: String, icon: AppIcon?, to new: String) -> some View {
         HStack(spacing: 6) {
             Text("아이콘").foregroundStyle(.secondary)
-            if let icon { Image(nsImage: icon.image).resizable().frame(width: 18, height: 18) }
+            if let icon { Image(nsImage: icon.image).resizable().scaledToFit().frame(width: 18, height: 18) }
             else if old.isEmpty { Text("없음") } else { Image(systemName: old) }
             arrow
             Image(systemName: new)
@@ -192,6 +194,11 @@ struct AppFaceChange {
     }
 }
 
+struct AppSuggestionScope: Hashable {
+    let key: ModeScope
+    let action: LocalAction
+}
+
 private struct AppSuggestion: View {
     @ObservedObject var model: EditorModel
     let longPress: Bool
@@ -205,7 +212,7 @@ private struct AppSuggestion: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("추천 표시").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 HStack {
-                    if let icon { Image(nsImage: icon.image).resizable().frame(width: 30, height: 30) }
+                    if let icon { Image(nsImage: icon.image).resizable().scaledToFit().frame(width: 30, height: 30) }
                     if let title = change.title { Text(verbatim: title).lineLimit(2) }
                 }
                 if loaded && icon == nil {
@@ -224,12 +231,13 @@ private struct AppSuggestion: View {
             .task(id: isEnabled) {
                 // The hidden input tab remains mounted. Only read artwork for a visible suggestion.
                 guard isEnabled, !loaded else { return }
+                let scope = model.modeScope, limit = model.grid.iconLimit(at: scope.index)
                 var target = action.selectedApp
                 if case .app(let path) = action { target = await localLookup { AppTarget.inspect(path) } }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, model.modeScope == scope else { return }
                 if let target {
-                    let result = await AppIcon.load(from: target)
-                    guard !Task.isCancelled else { return }
+                    let result = await AppIcon.load(from: target, limit: limit)
+                    guard !Task.isCancelled, model.modeScope == scope else { return }
                     icon = result
                 }
                 loaded = true

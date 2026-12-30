@@ -74,6 +74,7 @@ struct ElgatoImageRenderer {
     }
 
     private var remainingPixels = 64 * 1024 * 1024
+    /// By size as well, since a wide key may share its picture with a normal one.
     private var cache: [String: Result] = [:]
     private let directories: [UUID: String]
 
@@ -81,7 +82,7 @@ struct ElgatoImageRenderer {
         directories = ElgatoSource.panelDirectories(files)
     }
 
-    mutating func render(_ name: String, page: UUID, in files: [String: Data]) -> Result {
+    mutating func render(_ name: String, page: UUID, limit: AppIconLimit, in files: [String: Data]) -> Result {
         guard let directory = directories[page], ElgatoSource.imageComponents(name) != nil else {
             return Result("프로필 내부의 안전한 이미지 경로만 지원합니다.")
         }
@@ -90,13 +91,14 @@ struct ElgatoImageRenderer {
         guard let bytes = files[path], !bytes.isEmpty else {
             return Result("이미지를 읽을 수 없거나 파일 크기 한도를 넘었습니다.")
         }
-        if let result = cache[path] { return result }
-        let result = autoreleasepool { decode(bytes) }
-        cache[path] = result
+        let key = "\(limit.width)x\(limit.height)/\(path)"
+        if let result = cache[key] { return result }
+        let result = autoreleasepool { decode(bytes, limit: limit) }
+        cache[key] = result
         return result
     }
 
-    private mutating func decode(_ data: Data) -> Result {
+    private mutating func decode(_ data: Data, limit: AppIconLimit) -> Result {
         let unsupported = Result("애니메이션과 SVG는 지원하지 않습니다. 정적 PNG·JPEG만 가져옵니다.")
         let corrupt = Result("이미지 파일이 손상되었습니다.")
         let png = data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10])
@@ -139,15 +141,26 @@ struct ElgatoImageRenderer {
         guard (1...2048).contains(width), (1...2048).contains(height),
               width * height <= remainingPixels else { return Result("이미지 해상도 한도를 넘었습니다.") }
         remainingPixels -= width * height
-        let thumbnail: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: AppIcon.side,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnail as CFDictionary),
-              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
-              let icon = AppIcon(rendering: image) else { return corrupt }
+        // Orientations from 5 on lie on their side.
+        let orientation = info[kCGImagePropertyOrientation] as? Int ?? 1
+        let turned = (5...8).contains(orientation)
+        let upright = (width: turned ? height : width, height: turned ? width : height)
+        let size = limit.fitting(width: upright.width, height: upright.height)
+        let image: CGImage?
+        if orientation == 1, size == upright {
+            // The original pixels, without a pass through the thumbnail scaler.
+            image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        } else {
+            let thumbnail: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(size.width, size.height),
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnail as CFDictionary)
+        }
+        guard let image, CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let icon = AppIcon(rendering: image, limit: limit) else { return corrupt }
         return Result(icon: icon)
     }
 

@@ -174,7 +174,7 @@ struct AppArtworkRenderingTests {
         }
         let artwork = try #require(AppIcon(rgba: bytes))
         let bitmap = try #require(artwork.bitmap)
-        #expect(AppIcon(snapshot: bitmap) == artwork)
+        #expect(AppIcon(rendering: bitmap, limit: DeckGrid.mk2.iconLimit(at: 0)) == artwork)
         var tile = Tile(title: "", symbol: "app.fill", colorIndex: 2)
         tile.appIcon = artwork
         let frame = try #require(KeyRenderer.bitmap(tile, pressed: false))
@@ -187,6 +187,80 @@ struct AppArtworkRenderingTests {
         let warning = KeyRenderer.jpeg(tile, pressed: false)
         tile.appIcon = nil
         #expect(warning == KeyRenderer.jpeg(tile, pressed: false))
+    }
+
+    private func red(_ width: Int, _ height: Int) throws -> AppIcon {
+        var bytes = Data(capacity: width * height * 4)
+        for _ in 0..<(width * height) { bytes.append(contentsOf: [255, 0, 0, 255]) }
+        return try #require(AppIcon(width: width, height: height, rgba: bytes))
+    }
+
+    @Test func wideAndTallArtworkIsNotStretched() throws {
+        var tile = Tile(title: "", symbol: "app.fill", colorIndex: 2)
+        // Without captions, the icon has the 48 points in the middle of the key.
+        for (width, height) in [(100, 50), (50, 100)] {
+            let icon = try red(width, height)
+            #expect(icon.image.size == NSSize(width: width, height: height))
+            tile.appIcon = icon
+            let frame = try #require(KeyRenderer.bitmap(tile, pressed: false))
+            func isRed(_ x: Int, _ y: Int) -> Bool {
+                (frame.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.9
+            }
+            let isWide = width > height
+            #expect(isRed(36, 36))
+            #expect(isRed(16, 36) == isWide && isRed(55, 36) == isWide)
+            #expect(isRed(36, 16) != isWide && isRed(36, 55) != isWide)
+        }
+    }
+
+    private func representation(_ width: Int, _ height: Int) throws -> NSBitmapImageRep {
+        NSBitmapImageRep(cgImage: try #require(red(width, height).bitmap))
+    }
+
+    @Test func captureUsesNativePixelsWithinTheLimit() throws {
+        func size(_ sides: [Int], _ limit: AppIconLimit, native: Int? = nil) throws -> [Int] {
+            let image = NSImage(size: NSSize(width: 32, height: 32))
+            for side in sides { image.addRepresentation(try representation(side, side)) }
+            let icon = try #require(AppIcon.capture(image, limit: limit, native: native))
+            return [icon.width, icon.height]
+        }
+        let mk2 = DeckGrid.mk2.iconLimit(at: 0), normal = DeckGrid.d200.iconLimit(at: 0)
+        let wide = DeckGrid.d200.iconLimit(at: 13)
+        #expect(try size([16, 32, 128, 256, 392], mk2) == [144, 144])
+        #expect(try size([16, 32, 128, 256, 392], normal) == [392, 392])
+        #expect(try size([16, 32, 128, 256, 392], wide) == [392, 392])
+        // Smaller originals are never enlarged, even if the system offers more pixels.
+        #expect(try size([16, 32], normal) == [32, 32])
+        #expect(try size([32, 128, 256], normal, native: 128) == [128, 128])
+
+        let banner = NSImage(size: NSSize(width: 80, height: 20))
+        banner.addRepresentation(try representation(800, 200))
+        let icon = try #require(AppIcon.capture(banner, limit: wide))
+        #expect(icon.width == 800 && icon.height == 200)
+        let small = try #require(AppIcon.capture(banner, limit: mk2))
+        #expect(small.width == 144 && small.height == 36)
+    }
+
+    @Test func nativeSizeComesFromTheIconFile() throws {
+        let bundle = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).app")
+        let contents = bundle.appending(path: "Contents"), resources = contents.appending(path: "Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: bundle) }
+        let png = try #require(representation(128, 128).representation(using: .png, properties: [:]))
+        try png.write(to: resources.appending(path: "Site.png"))
+        func side(_ info: [String: String]) throws -> Int? {
+            let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try data.write(to: contents.appending(path: "Info.plist"))
+            return AppIcon.nativeSide(ofBundle: bundle.path(percentEncoded: false))
+        }
+        #expect(try side(["CFBundleIconFile": "Site.png"]) == 128)
+        #expect(try side(["CFBundleIconFile": "../Resources/Site.png"]) == nil)
+        #expect(try side(["CFBundleIconFile": "Missing"]) == nil)
+        try FileManager.default.createSymbolicLink(at: resources.appending(path: "Shortcut.png"),
+                                                   withDestinationURL: resources.appending(path: "Site.png"))
+        #expect(try side(["CFBundleIconFile": "Shortcut.png"]) == nil)
+        #expect(try side(["CFBundleIconFile": "Site.png", "CFBundleIconName": "AppIcon"]) == nil)
+        #expect(try side([:]) == nil)
     }
 
     @Test func backgroundYieldsToFeedbackWithoutInterruptingInput() throws {

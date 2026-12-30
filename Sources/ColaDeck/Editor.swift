@@ -1520,7 +1520,7 @@ private struct InspectorView: View {
                     Text(title).fontWeight(.semibold).fixedSize()
                     Spacer(minLength: 0)
                     if !expanded.wrappedValue {
-                        if let icon { Image(nsImage: icon.image).resizable().frame(width: 20, height: 20) }
+                        if let icon { Image(nsImage: icon.image).resizable().scaledToFit().frame(width: 20, height: 20) }
                         Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             .multilineTextAlignment(.trailing).help(summary)
                     }

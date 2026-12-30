@@ -289,10 +289,15 @@ struct ElgatoReader: Sendable {
         return (try? document.encode()) != nil
     }
 
-    static let live = ElgatoReader(
-        list: { ElgatoProfile.named(try ElgatoSource.localProfiles()) },
-        preview: { ElgatoPreview(try ElgatoImport(manifests: try ElgatoSource.read($0), keepingIcons: $1)) }
-    )
+    /// `grid` is the model that is imported to.
+    static func live(for grid: DeckGrid) -> ElgatoReader {
+        ElgatoReader(
+            list: { ElgatoProfile.named(try ElgatoSource.localProfiles()) },
+            preview: { url, keep in
+                ElgatoPreview(try ElgatoImport(manifests: try ElgatoSource.read(url), keepingIcons: keep, grid: grid))
+            }
+        )
+    }
 }
 
 // MARK: - Append check
@@ -399,9 +404,13 @@ final class ElgatoSession: ObservableObject {
     private let reader: ElgatoReader
     private var isClosed = false
 
-    init(model: EditorModel, reader: ElgatoReader = .live) {
+    init(model: EditorModel, reader: ElgatoReader) {
         self.model = model
         self.reader = reader
+    }
+
+    convenience init(model: EditorModel) {
+        self.init(model: model, reader: .live(for: model.grid))
     }
 
     var review: Review? {

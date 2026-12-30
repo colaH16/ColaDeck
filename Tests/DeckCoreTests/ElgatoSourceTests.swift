@@ -277,16 +277,19 @@ extension ElgatoSourceTests {
         return try JSONSerialization.data(withJSONObject: ["Controllers": [["Type": "Keypad", "Actions": actions]]])
     }
 
-    private func artwork(jpeg: Bool = false, width: Int = 48) throws -> Data {
-        let canvas = try XCTUnwrap(CGContext(data: nil, width: width, height: 24, bitsPerComponent: 8,
+    private func artwork(jpeg: Bool = false, width: Int = 48, height: Int = 24, orientation: Int = 1) throws -> Data {
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
             bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         canvas.setFillColor(red: 1, green: 0, blue: 0, alpha: jpeg ? 1 : 0.5)
-        canvas.fill(CGRect(x: 0, y: 0, width: width, height: 24))
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let bytes = NSMutableData()
         let type = jpeg ? "public.jpeg" : "public.png"
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, type as CFString, 1, nil))
-        let properties = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFArtist: "private-artist"]]
+        let properties: [CFString: Any] = [
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFArtist: "private-artist"],
+            kCGImagePropertyOrientation: orientation
+        ]
         CGImageDestinationAddImage(destination, try XCTUnwrap(canvas.makeImage()), properties as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return bytes as Data
@@ -305,8 +308,12 @@ extension ElgatoSourceTests {
         let icon = try XCTUnwrap(row.icon)
         XCTAssertEqual(row.title, "Selected")
         XCTAssertFalse(row.difference.isEmpty)
-        XCTAssertEqual(icon.rgba[3], 0, "The area above a 2:1 picture stays clear")
-        XCTAssertEqual(Int(icon.rgba[(32 * 64 + 32) * 4 + 3]), 128, accuracy: 1)
+        XCTAssertEqual(icon.width, 48, "A small picture is neither padded nor enlarged")
+        XCTAssertEqual(icon.height, 24)
+        let pixels = icon.rgba
+        for pixel in [0, 12 * 48 + 24, 24 * 48 - 1] {
+            XCTAssertEqual(Int(pixels[pixel * 4 + 3]), 128, accuracy: 1)
+        }
         let board = try preview.applying(to: Board(first: []), approved: [])
         let saved = try JSONEncoder().encode(board)
         XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("private"))
@@ -318,6 +325,35 @@ extension ElgatoSourceTests {
         let changed = try ElgatoImport(manifests: ElgatoSource.read(folder))
         XCTAssertNotEqual(preview.fingerprint, changed.fingerprint)
         XCTAssertNotEqual(icon, try XCTUnwrap(changed.rows.first?.icon))
+    }
+
+    func testPicturesFitTheKeyOfTheModel() throws {
+        try put(imageRoot, "manifest.json")
+        try put(imagePanel(Array(repeating: "Images/large.png", count: 15)), page)
+        try put(artwork(width: 1000, height: 500), "Images/large.png")
+        let files = try ElgatoSource.read(folder)
+        func sizes(_ value: ElgatoImport) -> [[Int]] { value.rows.map { [$0.icon?.width ?? 0, $0.icon?.height ?? 0] } }
+        let small = try ElgatoImport(manifests: files)
+        XCTAssertEqual(sizes(small), Array(repeating: [144, 72], count: 15))
+        let large = try ElgatoImport(manifests: files, grid: .d200)
+        var expected = Array(repeating: [392, 196], count: 15)
+        // All keys share one file, but the wide key has room for more of it.
+        expected[13] = [784, 392]
+        XCTAssertEqual(sizes(large), expected)
+
+        let board = try large.applying(to: Board(first: [], grid: .d200), approved: [])
+        XCTAssertEqual(board.slots(board.pages[1])[13]?.tile.appIcon, large.rows[13].icon)
+        XCTAssertThrowsError(try large.applying(to: Board(first: []), approved: []))
+        XCTAssertNoThrow(try small.applying(to: Board(first: [], grid: .d200), approved: []))
+    }
+
+    func testTurnedPictureKeepsItsUprightShape() throws {
+        try put(imageRoot, "manifest.json")
+        try put(imagePanel(["Images/small.jpg", "Images/large.jpg"]), page)
+        try put(artwork(jpeg: true, orientation: 6), "Images/small.jpg")
+        try put(artwork(jpeg: true, width: 1000, height: 500, orientation: 6), "Images/large.jpg")
+        let rows = try ElgatoImport(manifests: ElgatoSource.read(folder)).rows
+        XCTAssertEqual(rows.map { [$0.icon?.width, $0.icon?.height] }, [[24, 48], [72, 144]])
     }
 
     func testUnsafeLinksPathsCorruptAndOversizedPicturesOnlyLoseTheirIcons() throws {

@@ -80,7 +80,7 @@ struct AppIconEditor: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 if let current = model.draft.appIcon {
-                    Image(nsImage: current.image).resizable().frame(width: 26, height: 26)
+                    Image(nsImage: current.image).resizable().scaledToFit().frame(width: 26, height: 26)
                         .accessibilityLabel("선택한 앱 아이콘")
                 }
                 Button("앱 아이콘 가져오기…") {
@@ -99,7 +99,7 @@ struct AppIconEditor: View {
             if let pick, pick.isCurrent(in: model) {
                 HStack {
                     if let candidate {
-                        Image(nsImage: candidate.image).resizable().frame(width: 32, height: 32)
+                        Image(nsImage: candidate.image).resizable().scaledToFit().frame(width: 32, height: 32)
                             .accessibilityLabel(MultiStepOrigin.appName(pick.path))
                         Button("아이콘 적용") {
                             guard pick.isCurrent(in: model) else { return }
@@ -122,8 +122,10 @@ struct AppIconEditor: View {
         .task(id: pick) {
             guard let pick else { return }
             let target = await pick.inspect()
-            guard !Task.isCancelled, pick.isCurrent(in: model) else { return }
-            let icon = if let target { await AppIcon.load(from: target) } else { nil as AppIcon? }
+            guard !Task.isCancelled, self.pick == pick, pick.isCurrent(in: model) else { return }
+            // For the key that was picked for, which is checked again once the icon is there.
+            let limit = model.grid.iconLimit(at: pick.scope.key.index)
+            let icon = if let target { await AppIcon.load(from: target, limit: limit) } else { nil as AppIcon? }
             guard !Task.isCancelled, self.pick == pick, pick.isCurrent(in: model) else { return }
             candidate = icon
             if icon == nil { failed = true; self.pick = nil }

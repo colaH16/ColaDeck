@@ -109,16 +109,20 @@ public struct ElgatoImport: Sendable {
     /// Identifies the exact manifests, to notice a change after the review. Not reversible, and never stored.
     public let fingerprint: Data
     private let environment: Environment
+    private let grid: DeckGrid
     private let pages: [Panel]
     private let folders: [Panel]
 
-    public init(manifests: [String: Data], keepingIcons: Bool = true) throws {
-        try self.init(manifests: manifests, environment: .live, keepingIcons: keepingIcons)
+    /// `grid` is the model of the board to import to. It limits the pixels of the icons.
+    public init(manifests: [String: Data], keepingIcons: Bool = true, grid: DeckGrid = .mk2) throws {
+        try self.init(manifests: manifests, environment: .live, keepingIcons: keepingIcons, grid: grid)
     }
 
-    init(manifests: [String: Data], environment: Environment, keepingIcons: Bool = true) throws {
+    init(manifests: [String: Data], environment: Environment, keepingIcons: Bool = true,
+         grid: DeckGrid = .mk2) throws {
         self.environment = environment
-        let source = try Source(manifests)
+        self.grid = grid
+        let source = try Source(manifests, grid: grid)
         let ordinals = Dictionary(uniqueKeysWithValues: source.folders.enumerated().map { ($1, $0) })
         let names = source.folders.map { id in
             [source.panels[id]?.name, source.openers[id]].lazy
@@ -191,6 +195,8 @@ public struct ElgatoImport: Sendable {
     /// their place, do nothing, and say why in the second caption and in `Entry.importIssue`.
     /// Checks approved app targets on disk, so call off the main thread.
     public func applying(to board: Board, approved: Set<Int>, edits: [Int: ImportDraft] = [:]) throws -> Board {
+        // Icons read for MK.2 are small enough for any model, but not the other way around.
+        guard grid == .mk2 || grid == board.grid else { throw Failure.notApplied }
         for (id, edit) in edits {
             guard rows.indices.contains(id), let source = rows[id].draft,
                   edit.isValid, edit.matchesShape(of: source) else { throw Failure.invalidApproval }

@@ -332,7 +332,7 @@ private struct ElgatoRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     if let icon = row.icon {
-                        Image(nsImage: icon.image).resizable().frame(width: 32, height: 32)
+                        Image(nsImage: icon.image).resizable().scaledToFit().frame(width: 32, height: 32)
                             .accessibilityLabel("원본 정지 아이콘")
                     }
                     Text(verbatim: title).fontWeight(.medium)

@@ -727,8 +727,9 @@ enum KeyRenderer {
         let name = tile.symbol
         // Service warnings and lock badges can replace the user's static icon.
         if let image = tile.staticArtwork?.bitmap {
-            let side = min(box.width, box.height)
-            cg.draw(image, in: NSRect(x: box.midX - side / 2, y: box.midY - side / 2, width: side, height: side))
+            let scale = min(box.width / CGFloat(image.width), box.height / CGFloat(image.height))
+            let width = CGFloat(image.width) * scale, height = CGFloat(image.height) * scale
+            cg.draw(image, in: NSRect(x: box.midX - width / 2, y: box.midY - height / 2, width: width, height: height))
             return
         }
         // No icon was chosen. Only an unknown name gets a replacement.

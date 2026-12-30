@@ -55,6 +55,28 @@ struct AppAppearanceEditorTests {
         }
     }
 
+    // The icon that was loaded for one key must not be offered for, or applied to, another one.
+    @Test func recommendationBelongsToOneKeyAndKeepsItsPixels() throws {
+        try withModel { model, store, _ in
+            let action = LocalAction.openApp(target)
+            let icon = try #require(AppIcon(width: 144, height: 72, rgba: Data(repeating: 255, count: 144 * 72 * 4)))
+            model.draft.setLocal(action, longPress: false)
+            let first = AppSuggestionScope(key: model.modeScope, action: action)
+            let stale = try #require(AppFaceChange(in: model, action: action, longPress: false, icon: icon))
+            model.select(1)
+            model.draft.setLocal(action, longPress: false)
+            #expect(AppSuggestionScope(key: model.modeScope, action: action) != first)
+            #expect(!stale.apply(.both, in: model) && model.draft.appIcon == nil)
+            let change = try #require(AppFaceChange(in: model, action: action, longPress: false, icon: icon))
+            #expect(change.apply(.both, in: model))
+            try #require(model.canSave)
+            model.saveDraft()
+            try #require(!model.isDirty, "\(model.status)")
+            let saved = try #require(EditorModel(store: store).slots[1]?.tile.appIcon)
+            #expect(saved == icon && saved.width == 144 && saved.height == 72)
+        }
+    }
+
     @Test func appPickCannotReplaceAnEarlierRecommendationWithoutApplyingIt() throws {
         try withModel { model, _, _ in
             model.draft.setLocal(.media(.mute), longPress: false)
