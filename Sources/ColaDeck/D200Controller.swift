@@ -79,6 +79,9 @@ final class D200Controller: ObservableObject {
         case user, quitting, unready, board, locked, session, sleep, officialApp
         case serviceMissing, serviceApproval, helperRefused, helperLost
         case notFound, replaced, unplugged, usb, timeout, screen, unclosed
+        // Raw values are written to the diagnostics. Add new cases only at the end.
+        /// macOS refused to open the keyboard. This does not tell who lacks which permission.
+        case helperDenied
 
         var text: String {
             switch self {
@@ -100,6 +103,7 @@ final class D200Controller: ObservableObject {
             case .timeout: "D200이 제한 시간 안에 응답하지 않았습니다."
             case .screen: "D200 화면을 만들지 못했습니다."
             case .unclosed: "USB 반납을 확인하지 못했습니다. 기기를 분리하고 ColaDeck을 다시 실행하세요."
+            case .helperDenied: "macOS가 D200 키보드 열기를 거부했습니다. 입력 모니터링 설정을 확인하세요."
             }
         }
 
@@ -154,6 +158,7 @@ final class D200Controller: ObservableObject {
         var identity: DeckIdentity?
         var phase = Phase.preparing
         var end = End.user
+        var lockedDuringPreparation = false
         var isClean = true
 
         var lease: Lease?
@@ -215,6 +220,9 @@ final class D200Controller: ObservableObject {
     }
 
     var onHidden: (() -> Void)?
+    /// Called at most once per `connect()`, after the cleanup, if macOS refused to open the keyboard.
+    /// Never called for a recovery or an attempt that something else ended.
+    var onPermissionDenied: (() -> Void)?
     let diagnostics: D200Diagnostics
     @Published private(set) var status = End.user.text
     @Published private(set) var connected = false
@@ -450,7 +458,7 @@ final class D200Controller: ObservableObject {
                 default: break
                 }
             }
-            return .helperRefused
+            return acquired == .helper(.notPermitted) ? .helperDenied : .helperRefused
         }
         guard target.phase == .preparing else { return nil }
 
@@ -593,6 +601,7 @@ final class D200Controller: ObservableObject {
     private func receive(_ notice: Notice) {
         switch notice {
         case .locked:
+            if connection?.phase == .preparing { connection?.lockedDuringPreparation = true }
             lockedUntil = environment.now() + 2
             if let connection { inspect(connection) }
         case .unlocked:
@@ -926,6 +935,14 @@ final class D200Controller: ObservableObject {
         let waiting = waiters
         waiters = []
         waiting.forEach { $0.resume() }
+        if mayExplainDenial(of: target) { onPermissionDenied?() }
+    }
+
+    /// The Mac may have been locked, put to sleep or told to quit while the helper was still answering.
+    private func mayExplainDenial(of target: Connection) -> Bool {
+        target.end == .helperDenied && target.expected == nil && !target.lockedDuringPreparation
+            && !quitting && !changingService && !asleep && connection == nil
+            && console() == .unlocked && environment.serviceStatus() == .enabled
     }
 
     /// Only categories and numeric results. No individual key is logged.

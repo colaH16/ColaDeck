@@ -34,6 +34,11 @@ private final class Rig {
     var registerFails = false
     var acquireFails = false
     var refusal: DeckGuardError?
+    /// Runs before the helper answers.
+    var whileAcquiring: (@MainActor () async -> Void)?
+    var holdsAnswer = false
+    /// One entry per permission notice: whether the controller was already idle.
+    private(set) var denials: [Bool] = []
     var renewFails = false
     var closesOnStop = true
     var discardQueued = false
@@ -70,6 +75,10 @@ private final class Rig {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         controller = D200Controller(environment: environment(), diagnostics: D200Diagnostics(base: directory))
         controller.configure(editor: Self.editor(broken: brokenBoard)) { [weak self] in self?.page ?? [] }
+        controller.onPermissionDenied = { [weak self] in
+            guard let self else { return }
+            denials.append(!controller.busy && !controller.connected && !controller.canDisconnect)
+        }
     }
 
     private func environment() -> D200Controller.Environment {
@@ -94,6 +103,7 @@ private final class Rig {
                 return D200Controller.Lease(
                     acquire: { _ in
                         self.log.append("acquire")
+                        await self.whileAcquiring?()
                         if let refusal = self.refusal { throw refusal }
                         if self.acquireFails { throw Refused() }
                     },
@@ -272,6 +282,137 @@ struct D200ControllerTests {
         await rig.ended()
         #expect(rig.log == ["acquire"] && rig.links == 0)
         #expect(!rig.controller.status.contains("해제 미확인"))
+    }
+
+    // MARK: Permission notice
+
+    @Test func denialIsExplainedOncePerDirectAttemptAfterTheCleanup() async {
+        let rig = Rig()
+        rig.refusal = .notPermitted
+        rig.controller.connect()
+        await rig.ended()
+        await rig.settle()
+        #expect(rig.denials == [true])
+        #expect(rig.controller.status == D200Controller.End.helperDenied.text)
+
+        // Neither a late callback nor time alone brings it back or tries again.
+        rig.loseHelper()
+        await rig.run(3)
+        #expect(rig.denials == [true] && rig.log == ["acquire"])
+
+        rig.controller.connect()
+        await rig.ended()
+        await rig.settle()
+        #expect(rig.denials == [true, true] && rig.links == 0)
+    }
+
+    @Test func menuBarAttemptIsExplainedToo() async {
+        let rig = Rig()
+        rig.refusal = .notPermitted
+        let menuBar = MenuBarController(activate: { true })
+        menuBar.followD200({ D200Link(rig.controller) }, connect: { rig.controller.connect() },
+                           disconnect: { rig.controller.disconnect() }, confirm: { true })
+        menuBar.toggleD200()
+        await rig.ended()
+        await rig.settle()
+        #expect(rig.denials == [true] && rig.log == ["acquire"])
+    }
+
+    @Test(arguments: [DeckGuardError.busy, .wrongSession, .deviceNotFound, .exclusiveAccess, .openFailed,
+                      .closeFailed, .untrustedSignature, .untrustedPeer, .notEnabled, .connectionLost, .timedOut])
+    func otherRefusalsAreNotAboutPermission(_ refusal: DeckGuardError) async {
+        let rig = Rig()
+        rig.refusal = refusal
+        rig.controller.connect()
+        await rig.ended()
+        await rig.settle()
+        #expect(rig.denials.isEmpty)
+        #expect(rig.controller.status.hasPrefix(D200Controller.End.helperRefused.text))
+    }
+
+    @Test func denialAfterAnotherEndIsNotExplained() async {
+        let changes: [@MainActor (Rig) -> Void] = [
+            { $0.controller.disconnect() }, { $0.session = .locked }, { $0.send(.locked) },
+            { $0.send(.locked); $0.send(.unlocked) },
+            { $0.session = .unknown }, { $0.send(.leaving) }, { $0.send(.sleeping) },
+            { $0.service = .requiresApproval }, { $0.controller.removeHelper() }
+        ]
+        for change in changes {
+            let rig = Rig()
+            rig.refusal = .notPermitted
+            rig.whileAcquiring = { change(rig) }
+            rig.controller.connect()
+            await rig.ended()
+            await rig.settle()
+            #expect(rig.denials.isEmpty && rig.links == 0)
+        }
+    }
+
+    @Test func denialWhileQuittingIsNotExplained() async {
+        let rig = Rig()
+        rig.refusal = .notPermitted
+        rig.whileAcquiring = {
+            Task { await rig.controller.shutdown() }
+            await rig.settle()
+        }
+        rig.controller.connect()
+        await rig.ended()
+        await rig.settle()
+        #expect(rig.denials.isEmpty)
+    }
+
+    @Test func denialAfterTheTimeLimitIsIgnored() async {
+        let rig = Rig()
+        rig.holdsAnswer = true
+        rig.refusal = .notPermitted
+        rig.whileAcquiring = {
+            // In its own task, because the cancelled one could no longer wait.
+            while rig.holdsAnswer { await Task { await rig.settle() }.value }
+        }
+        rig.controller.connect()
+        await rig.until { rig.log.contains("acquire") }
+        await rig.settle()
+        await rig.run(D200Controller.acquireLimit + 1)
+        await rig.ended()
+        rig.holdsAnswer = false
+        await rig.settle()
+        await rig.settle()
+        #expect(rig.denials.isEmpty)
+        #expect(rig.controller.status == D200Controller.End.helperRefused.text)
+    }
+
+    @Test func denialDuringRecoveryIsNotExplained() async {
+        let rig = Rig()
+        rig.controller.autoRecover = true
+        await rig.start()
+        rig.refusal = .notPermitted
+        rig.emit(.failed(0x1000_0003))
+        await rig.until { rig.log.last == "release" }
+        await rig.run(4)
+        await rig.until { rig.log.filter { $0 == "acquire" }.count == 2 }
+        await rig.ended()
+        await rig.settle()
+        #expect(rig.denials.isEmpty && rig.links == 1)
+        #expect(rig.controller.status == D200Controller.End.helperDenied.text)
+    }
+
+    @Test func denialKeepsTheMeaningOfTheDiagnostics() async {
+        // Older numbers must not move.
+        #expect(D200Controller.End.helperRefused.rawValue == 10 && D200Controller.End.helperLost.rawValue == 11)
+        #expect(D200Controller.End.unclosed.rawValue == 18 && D200Controller.End.helperDenied.rawValue == 19)
+
+        let rig = Rig()
+        rig.refusal = .notPermitted
+        rig.controller.diagnostics.start()
+        rig.controller.connect()
+        await rig.ended()
+        await rig.controller.diagnostics.settle()
+        let lines = rig.controller.diagnostics.preview
+        #expect(lines.contains("helper lease 10"))
+        #expect(lines.contains("link ending 19") && lines.contains("link rejected 0"))
+        #expect(!lines.contains("helperLost"))
+        rig.controller.diagnostics.stop()
+        await rig.controller.diagnostics.settle()
     }
 
     @Test func failedGuardOpensNothing() async {

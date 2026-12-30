@@ -484,6 +484,7 @@ struct MultiProgress {
 @MainActor
 final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     let d200Controller = D200Controller()
+    private let d200PermissionNotice = D200PermissionNotice()
     private var d200Screen = DeviceScreen()
     @Published private var line = StatusLine("USB 연결 안 됨")
     private(set) var status: String {
@@ -636,6 +637,11 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         // Load the board before anything else can start.
         startBackups()
         d200Controller.onHidden = { BatteryMonitor.shared.setD200Panel(false) }
+        // Both the settings and the menu bar connect through this controller.
+        d200Controller.onPermissionDenied = { [weak self] in
+            guard let self, !isTerminating else { return }
+            d200PermissionNotice.present()
+        }
         d200Controller.configure(editor: workspace.d200) { [weak self] in
             self?.d200Faces() ?? Array(repeating: nil, count: D200Page.keyCount)
         }
