@@ -839,7 +839,13 @@ final class EditorModel: ObservableObject {
 
     /// The shown page or folder as a place on the unlocked device. Nil while nothing can be edited.
     var navigationPlace: DeviceScreen.Place? {
-        guard grid == .mk2, !readOnly else { return nil }
+        guard grid == .mk2 else { return nil }
+        return savedDisplayPlace
+    }
+
+    /// The saved display can follow the editor without accepting navigation from a diagnostic device.
+    var savedDisplayPlace: DeviceScreen.Place? {
+        guard !readOnly else { return nil }
         let steps = path.map { step -> DeviceScreen.Step in
             switch step.origin {
             case .key(let longPress):

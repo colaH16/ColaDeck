@@ -4,12 +4,19 @@ import PackageDescription
 let package = Package(
     name: "ColaDeck",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "ColaDeck", targets: ["ColaDeck"])],
+    products: [
+        .executable(name: "ColaDeck", targets: ["ColaDeck"]),
+        .executable(name: "DeckGuard", targets: ["DeckGuard"])
+    ],
     targets: [
         .target(name: "DeckCore"),
         .target(name: "DeckHID", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
-        .executableTarget(name: "ColaDeck", dependencies: ["DeckCore", "DeckHID"]),
+        .target(name: "DeckGuardShared", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("Security")]),
+        .executableTarget(name: "DeckGuard", dependencies: ["DeckGuardShared"],
+                          linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("SystemConfiguration")]),
+        .executableTarget(name: "ColaDeck", dependencies: ["DeckCore", "DeckHID", "DeckGuardShared"]),
         .testTarget(name: "DeckCoreTests", dependencies: ["DeckCore"]),
-        .testTarget(name: "EditorTests", dependencies: ["ColaDeck", "DeckCore"])
+        .testTarget(name: "DeckGuardTests", dependencies: ["DeckGuardShared"]),
+        .testTarget(name: "EditorTests", dependencies: ["ColaDeck", "DeckCore", "DeckGuardShared"])
     ]
 )

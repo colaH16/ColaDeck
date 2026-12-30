@@ -57,6 +57,7 @@ enum DiscordChange: Equatable {
 
 /// One press, never a queue. A release received while the write is being
 /// confirmed is remembered. A release before a temporary write cancels it.
+/// `DiscordHolds` decides when the keys of a temporary press count as released.
 struct DiscordKeys {
     struct Press {
         let key: Int
@@ -72,9 +73,17 @@ struct DiscordKeys {
     private(set) var released = false
     private(set) var cancelled = false
     private(set) var external = false
+    /// Opposite temporary actions overlapped, so the end never unmutes.
+    private(set) var keepsMuted = false
+    /// This temporary mute took over from another one, whose unmute may have been left to it.
+    private(set) var continuesMute = false
     private(set) var expected: DiscordVoice?
     var busy: Bool { press != nil }
     var finishing: Bool { released || cancelled || external }
+    /// Ownership was lost, so keys pressed meanwhile must not continue from here.
+    var interrupted: Bool { cancelled || external }
+    /// A talk press that never started, although its overlap has to end muted.
+    var lacksMute: Bool { keepsMuted && !sent && !interrupted && press?.action == .talk }
 
     mutating func begin(_ binding: DiscordBinding, key: Int, visible: Bool,
                         session: ConsoleSession, voice: DiscordVoice, time: Double) {
@@ -95,10 +104,23 @@ struct DiscordKeys {
         press = Press(key: key, action: action, session: session, before: voice, change: change, time: time)
     }
 
-    mutating func updateHeld(_ held: Set<Int>) {
-        guard let press, press.action.temporary else { return }
-        if held.isEmpty { released = true }
-        else if held != [press.key] { cancelled = true }
+    /// The last key of a temporary press went up.
+    mutating func release() {
+        if press?.action.temporary == true { released = true }
+    }
+
+    mutating func keepMuted() {
+        if press?.action.temporary == true { keepsMuted = true }
+    }
+
+    mutating func continueMute() {
+        if press?.action == .silence { continuesMute = true }
+    }
+
+    /// The opposite action takes over.
+    mutating func replace() {
+        keepMuted()
+        release()
     }
 
     mutating func cancel() {
@@ -120,8 +142,14 @@ struct DiscordKeys {
 
     mutating func startWrite(voice: DiscordVoice, session: ConsoleSession,
                              now: Double) -> DiscordChange? {
-        guard let press, !sent, !finishing, press.before == voice, press.session == session,
-              now >= press.time, now - press.time < 0.5 else { return nil }
+        guard let press, !sent, !interrupted, press.before == voice, press.session == session,
+              now >= press.time else { return nil }
+        // The mute of an overlap is still due after a quick release or a slow cleanup.
+        let mutesOverlap = keepsMuted && press.action == .silence
+        // A mute that waited for a cleanup is never too old. If it is already released, it still
+        // has to run when the microphone was left muted for it, because its end unmutes.
+        let continues = continuesMute && (!released || voice.mute)
+        guard mutesOverlap || continues || (!released && now - press.time < 0.5) else { return nil }
         sent = true
         return press.change
     }
@@ -137,7 +165,7 @@ struct DiscordKeys {
         if press.action == .talk {
             return voice.mute ? .none : .restore(.mute(true))
         }
-        guard !cancelled, session == .unlocked, voice.mode == DiscordVoice.activity,
+        guard !cancelled, !keepsMuted, session == .unlocked, voice.mode == DiscordVoice.activity,
               voice.mute, !voice.deaf else { return .none }
         // A normal PTM release explicitly enables voice activity even if muted at key-down.
         return .restore(.mute(false))

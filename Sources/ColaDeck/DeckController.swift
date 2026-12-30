@@ -340,8 +340,12 @@ final class QuotaFollower {
     }
 
     /// Takes the saved board, or nil while there is no valid one.
-    func follow(_ board: Board?) {
-        accounts = board.map { (unlocked: $0.quotaAccounts(locked: false), locked: $0.quotaAccounts(locked: true)) }
+    func follow(_ board: Board?, d200: Board? = nil) {
+        // A D200 never contributes accounts to the lock screen.
+        accounts = board == nil && d200 == nil ? nil : (
+            unlocked: (board?.quotaAccounts(locked: false) ?? []).union(d200?.quotaAccounts(locked: false) ?? []),
+            locked: board?.quotaAccounts(locked: true) ?? []
+        )
         check()
     }
 
@@ -479,6 +483,8 @@ struct MultiProgress {
 
 @MainActor
 final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
+    let d200Controller = D200Controller()
+    private var d200Screen = DeviceScreen()
     @Published private var line = StatusLine("USB 연결 안 됨")
     private(set) var status: String {
         get { line.text }
@@ -629,6 +635,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         menuBar.install(for: self)
         // Load the board before anything else can start.
         startBackups()
+        d200Controller.onHidden = { BatteryMonitor.shared.setD200Panel(false) }
+        d200Controller.configure(editor: workspace.d200) { [weak self] in
+            self?.d200Faces() ?? Array(repeating: nil, count: D200Page.keyCount)
+        }
         followNavigation()
         protection = editor.$diagnostic.sink { [weak self] failure in
             guard let self else { return }
@@ -780,9 +790,13 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                 self.quota.stop()
             }
         }
-        quotaBoard = editor.$layout.combineLatest(editor.$diagnostic).sink { [weak self] layout, failure in
-            self?.quotaFollower.follow(failure == nil ? layout : nil)
-        }
+        let d200 = workspace.d200
+        quotaBoard = editor.$layout.combineLatest(editor.$diagnostic)
+            .combineLatest(d200.$layout.combineLatest(d200.$diagnostic, d200.$isProtected), d200Controller.$connected)
+            .sink { [weak self] mk2, other, connected in
+                self?.quotaFollower.follow(mk2.1 == nil ? mk2.0 : nil,
+                    d200: connected && other.1 == nil && !other.2 ? other.0 : nil)
+            }
     }
 
     private func serviceChanged() {
@@ -889,13 +903,16 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         BatteryMonitor.shared.setPanel(false)
         recovery.stop(.quitting)
         cancelMulti()
+        d200Controller.diagnostics.stop()
         quotaBoard = nil
         quotaFollower.follow(nil)
         backups.preferencesChanged()
         d200Backups.preferencesChanged()
-        guard discord.needsShutdown || backups.writing || d200Backups.writing else { return .terminateNow }
+        guard discord.needsShutdown || backups.writing || d200Backups.writing
+                || d200Controller.connected || d200Controller.busy else { return .terminateNow }
         discord.disconnect()
         Task { @MainActor in
+            await d200Controller.shutdown()
             let deadline = ContinuousClock.now + .seconds(5)
             while discord.active && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(30))
@@ -1280,7 +1297,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                               time: time, wasClear: wasClear, commonTiming: board.usesCommonTiming,
                               settings: board.timing)
                 }
-                discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time)
+                discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time,
+                              from: .mk2(connection))
                 let depth = screen.path.count
                 if let key = down.first, screen.press(down, physical: physical, board: board) {
                     cancelMulti()
@@ -1616,7 +1634,31 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         return result
     }
 
+    private func d200Faces() -> [DeviceFace?] {
+        let model = workspace.d200
+        guard !isTerminating, !asleep, !model.isProtected, model.diagnostic == nil,
+              ConsoleSession.current() == .unlocked else {
+            BatteryMonitor.shared.setD200Panel(false)
+            return Array(repeating: nil, count: D200Page.keyCount)
+        }
+        let board = model.layout
+        if d200Screen.session != .unlocked { d200Screen.transition(to: .unlocked, board: board) }
+        d200Screen.refresh(board)
+        if workspace.current === model, let place = model.savedDisplayPlace {
+            _ = d200Screen.browse(to: place, board: board)
+        }
+        let screen = d200Screen
+        BatteryMonitor.shared.setD200Panel(screen.entries.indices.contains { screen.battery(at: $0, board: board) != nil })
+        return screen.entries.enumerated().map { index, entry in
+            entry.map { face($0, at: index, screen: screen, board: board) }
+        }
+    }
+
     private func face(_ entry: Entry, at index: Int) -> DeviceFace {
+        face(entry, at: index, screen: screen, board: board)
+    }
+
+    private func face(_ entry: Entry, at index: Int, screen: DeviceScreen, board: Board) -> DeviceFace {
         let services = ServiceReader(discord: discord, obs: obs, quota: { [quota] target, now in
             quota.presentation(target, at: now)
         })
@@ -1625,7 +1667,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         if let battery = screen.battery(at: index, board: board) {
             face.applyBattery(BatteryFace(battery, percent: BatteryMonitor.shared.percent(battery)))
         }
-        if let step = multi.shownStep(at: index, on: screen.page) {
+        if board.grid == .mk2, let step = multi.shownStep(at: index, on: screen.page) {
             face.show(progress: step, of: entry, at: index, screen: screen, board: board, home: home,
                       services: services)
         }

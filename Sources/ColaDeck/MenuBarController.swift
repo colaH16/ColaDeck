@@ -57,6 +57,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let toggleLine = NSMenuItem(title: "", action: #selector(MenuBarController.toggleDevice), keyEquivalent: "")
     private let elgatoLine = NSMenuItem(title: "", action: #selector(MenuBarController.openElgato), keyEquivalent: "")
+    private let d200StatusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let d200ToggleLine = NSMenuItem(title: "", action: #selector(MenuBarController.toggleD200), keyEquivalent: "")
+    private var d200: @MainActor () -> D200Link = { D200Link() }
+    private var connectD200: @MainActor () -> Void = {}
+    private var disconnectD200: @MainActor () -> Void = {}
+    private var confirmD200: @MainActor () -> Bool = { false }
+    private var displayedD200Command = D200Command.connect
     private var handoff: @MainActor () -> Void = {}
     private let activate: @MainActor () -> Bool
     private var showWindow: @MainActor () -> Void = {}
@@ -80,10 +87,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let note = NSMenuItem(title: ElgatoHandoff.notice, action: nil, keyEquivalent: "")
         note.isEnabled = false
         statusLine.isEnabled = false
+        d200StatusLine.isEnabled = false
+        d200ToggleLine.target = self
         // Without a target, this reaches the app through the responder chain.
         let quit = NSMenuItem(title: "ColaDeck 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.autoenablesItems = false
-        menu.items = [edit, statusLine, toggleLine, elgatoLine, note, .separator(), quit]
+        menu.items = [edit, statusLine, toggleLine, elgatoLine, note, .separator(),
+                      d200StatusLine, d200ToggleLine, .separator(), quit]
         menu.delegate = self
         refresh()
     }
@@ -102,8 +112,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         refresh()
     }
 
+    /// `confirm` shows the warning before connecting and returns whether the user accepted it.
+    func followD200(_ d200: @escaping @MainActor () -> D200Link, connect: @escaping @MainActor () -> Void,
+                    disconnect: @escaping @MainActor () -> Void, confirm: @escaping @MainActor () -> Bool) {
+        self.d200 = d200
+        connectD200 = connect
+        disconnectD200 = disconnect
+        confirmD200 = confirm
+        refresh()
+    }
+
     func install(for controller: DeckController) {
         guard self.item == nil else { return }
+        let d200Controller = controller.d200Controller
+        followD200({ [weak d200Controller] in d200Controller.map { D200Link($0) } ?? D200Link() },
+                   connect: { [weak d200Controller] in d200Controller?.connect() },
+                   disconnect: { [weak d200Controller] in d200Controller?.disconnect() },
+                   confirm: { D200Notice.confirmConnection() })
         follow({ [weak controller] in
             guard let controller else { return Device() }
             return Device(status: controller.status, isConnected: controller.isConnected,
@@ -116,9 +141,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             controller?.stopRecovery()
         }, handoff: { [weak controller] in controller?.openElgato() })
         // Sent before the change, so read it one turn later. The main queue also runs while the menu is open.
-        changes = controller.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
-            self?.refresh()
-        }
+        changes = Publishers.Merge(controller.objectWillChange, d200Controller.objectWillChange)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                self?.refresh()
+            }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.item = item
@@ -176,6 +202,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         displayedCommand.perform(current: current.command, stopRecovery: stopRecovery, toggle: toggle)
     }
 
+    /// Independent of the MK.2. Connecting asks first, disconnecting does not.
+    @objc func toggleD200() {
+        let current = d200(), shown = displayedD200Command
+        guard current.canPerform, current.command == shown else { return }
+        switch shown {
+        case .disconnect:
+            disconnectD200()
+        case .connect:
+            guard activate(), confirmD200() else { return }
+            // The device or the helper may have changed while the question was open.
+            let latest = d200()
+            if latest.canPerform, latest.command == .connect { connectD200() }
+        }
+    }
+
     /// The item has a menu only while it is open. Otherwise a primary click would open it, too.
     @objc private func showMenu() {
         refresh()
@@ -194,6 +235,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         toggleLine.isEnabled = current.canPerform
         elgatoLine.title = ElgatoHandoff.title(connected: current.isConnected || current.recovering)
         elgatoLine.isEnabled = !current.stopping && !current.handingOff
+        let link = d200()
+        displayedD200Command = link.command
+        d200StatusLine.title = link.menuTitle
+        d200ToggleLine.title = link.command.title
+        d200ToggleLine.isEnabled = link.canPerform
+        d200ToggleLine.toolTip = link.isConnected || link.isHelperReady
+            ? nil : "편집 화면의 ‘D200 설정’에서 도우미를 먼저 등록하고 승인하세요."
     }
 
     private static func activateApp() -> Bool {

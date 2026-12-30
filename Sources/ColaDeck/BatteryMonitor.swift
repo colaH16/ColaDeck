@@ -94,6 +94,7 @@ final class BatteryMonitor: ObservableObject {
     private var timer: AnyCancellable?
     private var views = 0
     private var panel = false
+    private var d200Panel = false
     private var revision = 0
     private var pending = false
     private let read: @Sendable () -> [BatteryDevice]
@@ -120,7 +121,13 @@ final class BatteryMonitor: ObservableObject {
         updateDemand()
     }
 
-    private var active: Bool { views > 0 || panel }
+    func setD200Panel(_ active: Bool) {
+        guard d200Panel != active else { return }
+        d200Panel = active
+        updateDemand()
+    }
+
+    private var active: Bool { views > 0 || panel || d200Panel }
 
     private func updateDemand() {
         guard active else {

@@ -357,8 +357,7 @@ private struct EditorHeader: View {
                 }
                 DeckUSBButton(model: model, device: device)
             } else {
-                Label("편집 전용", systemImage: "pencil").foregroundStyle(.secondary)
-                    .help("D200에 연결하거나 동작을 실행하지 않습니다. MK.2는 저장된 배치로 계속 동작합니다.")
+                D200HeaderStatus(controller: device.d200Controller) { settings = .hub(.deck) }
             }
             Spacer()
             settingsMenu
@@ -381,7 +380,7 @@ private struct EditorHeader: View {
     private var settingsMenu: some View {
         Menu {
             ForEach(SettingsSection.allCases) { section in
-                Button(section.menuTitle) { settings = .hub(section) }
+                Button(section.menuTitle(for: model.grid)) { settings = .hub(section) }
             }
             Divider()
             Button(AccessibilitySettings.title) { accessibilityFailed = !AccessibilitySettings.open() }

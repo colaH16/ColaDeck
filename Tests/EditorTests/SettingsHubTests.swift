@@ -118,6 +118,41 @@ struct SettingsHubTests {
         #expect(delete.storage == .keychain && delete.note.contains("자동 연결을 끕니다"))
     }
 
+    @Test func deviceSectionFollowsTheEditedModel() {
+        for section in SettingsSection.allCases {
+            #expect(section.title(for: .mk2) == section.title && section.menuTitle(for: .mk2) == section.menuTitle)
+            #expect(section.facts(for: .mk2) == section.facts)
+            guard section != .deck else { continue }
+            #expect(section.title(for: .d200) == section.title && section.facts(for: .d200) == section.facts)
+        }
+        #expect(SettingsSection.deck.title(for: .d200) == "D200")
+        #expect(SettingsSection.deck.menuTitle(for: .d200) == "D200 설정…")
+        let facts = SettingsSection.deck.facts(for: .d200)
+        #expect(facts.map(\.effect) == [.immediate, .onConfirm] && facts.map(\.storage) == [.none, .system])
+        #expect(!facts.contains { $0.title.contains("MK.2") || $0.note.contains("MK.2") })
+    }
+
+    // MARK: D200
+
+    @Test func d200NeedsAnApprovedHelperOnlyToConnect() {
+        #expect(!D200Link().canPerform)
+        #expect(D200Link(isHelperReady: true).canPerform)
+        #expect(!D200Link(isBusy: true, isHelperReady: true).canPerform)
+        for isBusy in [false, true] {
+            let link = D200Link(isConnected: true, isBusy: isBusy)
+            #expect(link.command == .disconnect && link.canPerform)
+        }
+        #expect(D200Helper.isRegistered(.enabled) && D200Helper.isRegistered(.requiresApproval))
+        #expect(!D200Helper.isRegistered(.notRegistered) && !D200Helper.isRegistered(.notFound))
+    }
+
+    @Test func d200WarningNamesEveryRisk() {
+        for risk in ["기본 키보드 매크로", "시작하기 전", "끝난 뒤", "실패", "다른 앱", "보장할 수 없습니다", "진단만", "실행하지 않습니다", "잠가도"] {
+            #expect(D200Notice.connectMessage.contains(risk), "\(risk)")
+        }
+        #expect(D200Notice.registerMessage.contains("연결하지 않습니다"))
+    }
+
     @Test func fiveStartupChoicesAreIndependent() {
         #expect(StartupChoice.allCases.count == 5)
         let keys = StartupChoice.allCases.compactMap(\.key)

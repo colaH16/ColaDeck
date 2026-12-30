@@ -149,6 +149,25 @@ extension SettingsSection {
     }
 }
 
+/// The device section belongs to the model being edited. All others are the same for both.
+extension SettingsSection {
+    func title(for grid: DeckGrid) -> String {
+        self == .deck && grid == .d200 ? "D200" : title
+    }
+
+    func menuTitle(for grid: DeckGrid) -> String {
+        self == .deck && grid == .d200 ? "D200 설정…" : menuTitle
+    }
+
+    func facts(for grid: DeckGrid) -> [SettingsFact] {
+        guard self == .deck, grid == .d200 else { return facts }
+        return [SettingsFact(title: "D200 연결과 해제", effect: .immediate, storage: .none,
+                             note: "지금 연결만 바꿉니다. ColaDeck을 열 때 D200에 자동으로 연결하지 않습니다."),
+                SettingsFact(title: "D200 도우미 등록", effect: .onConfirm, storage: .system,
+                             note: "macOS의 로그인 항목입니다. 시스템 설정의 승인이 필요할 수 있습니다.")]
+    }
+}
+
 /// The choices of the startup settings. None of them depends on another.
 enum StartupChoice: CaseIterable, Identifiable {
     case login, usb, home, discord, obs
@@ -377,6 +396,7 @@ struct FirstUseBanner: View {
 
 /// One place for all settings. Showing it or moving through it only reads what is already in memory or in
 /// the preferences of this app: nothing connects, signs in, asks macOS or changes the selected key.
+/// Only the D200 section also reads from macOS whether its helper is approved.
 @MainActor
 struct SettingsHub: View {
     @ObservedObject private var model: EditorModel
@@ -409,6 +429,8 @@ struct SettingsHub: View {
                                        model: model, session: model.grid == .mk2
                                         ? device.editorSession : device.workspace.d200Session, facts: factsSection)
                             .id(model.grid)
+                    } else if navigation.section == .deck, model.grid == .d200 {
+                        D200Settings(controller: device.d200Controller, facts: factsSection)
                     } else {
                         Form {
                             detail
@@ -453,7 +475,7 @@ struct SettingsHub: View {
             set: { if let section = $0 { navigation.show(section) } }
         )) {
             ForEach(SettingsSection.allCases) { section in
-                Label(section.title, systemImage: section.symbol).tag(section)
+                Label(section.title(for: model.grid), systemImage: section.symbol).tag(section)
             }
         }
         .listStyle(.sidebar)
@@ -484,9 +506,7 @@ struct SettingsHub: View {
     @ViewBuilder private var detail: some View {
         switch navigation.section {
         case .general: general
-        case .deck:
-            if model.grid == .mk2 { deck }
-            else { Section("D200 · 편집 전용") { SettingsNote("연결과 화면 밝기는 MK.2 편집 화면에서 설정하세요.") } }
+        case .deck: deck // Only for the MK.2. The D200 has its own form.
         case .startup: startup
         case .connections: connections
         case .quota: quota
@@ -499,7 +519,7 @@ struct SettingsHub: View {
 
     private var factsSection: some View {
         Section("적용 시점과 저장 위치") {
-            ForEach(navigation.section.facts) { fact in
+            ForEach(navigation.section.facts(for: model.grid)) { fact in
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: fact.title)
                     Text(verbatim: fact.scope).font(.caption)
@@ -685,8 +705,10 @@ struct SettingsHub: View {
 
     @ViewBuilder private var firstUse: some View {
         if model.grid == .d200 {
-            Section("D200 · 편집 전용") {
+            Section("D200 배치와 연결") {
                 SettingsNote("빈 배치에서 시작합니다. 15번 보관함은 각 페이지와 폴더에 따로 있습니다.")
+                SettingsNote("지금은 진단용으로만 연결하며, 배치에 저장한 동작은 D200에서 실행하지 않습니다.")
+                Button("D200 설정 보기") { navigation.show(.deck) }
             }
         } else {
             mk2Examples

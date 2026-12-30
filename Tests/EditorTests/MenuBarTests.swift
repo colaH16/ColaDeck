@@ -10,6 +10,9 @@ private final class Calls {
     var log: [String] = []
     var mayShow = true
     var device = MenuBarController.Device(status: "USB 연결 안 됨")
+    var d200 = D200Link(status: "연결 안 됨")
+    var accepts = true
+    var whileAsking: () -> Void = {}
 
     func controller() -> MenuBarController {
         let result = MenuBarController(activate: {
@@ -20,6 +23,13 @@ private final class Calls {
         result.follow({ self.device }, toggle: { self.log.append("toggle") },
                       stopRecovery: { self.log.append("stop recovery") },
                       handoff: { self.log.append("elgato") })
+        result.followD200({ self.d200 }, connect: { self.log.append("connect D200") },
+                          disconnect: { self.log.append("disconnect D200") },
+                          confirm: {
+                              self.log.append("confirm D200")
+                              self.whileAsking()
+                              return self.accepts
+                          })
         return result
     }
 }
@@ -73,13 +83,66 @@ struct MenuBarTests {
 
     @Test func menuKeepsItsEntriesAndShortcuts() {
         let calls = Calls(), menuBar = calls.controller(), items = menuBar.menu.items
-        #expect(items.map(\.title) == ["키 배치 편집…", "USB 연결 안 됨", "MK.2 연결", "Elgato 열기", ElgatoHandoff.notice, "", "ColaDeck 종료"])
-        #expect(items.map(\.isSeparatorItem) == [false, false, false, false, false, true, false])
-        #expect(items.map(\.keyEquivalent) == ["e", "", "", "", "", "", "q"])
-        #expect(items[0].isEnabled && !items[1].isEnabled && items[2].isEnabled && items[3].isEnabled && !items[4].isEnabled && items[6].isEnabled)
+        #expect(items.map(\.title) == ["키 배치 편집…", "USB 연결 안 됨", "MK.2 연결", "Elgato 열기", ElgatoHandoff.notice, "",
+                                        "D200 · 연결 안 됨", "D200 연결…", "", "ColaDeck 종료"])
+        #expect(items.map(\.isSeparatorItem) == [false, false, false, false, false, true, false, false, true, false])
+        #expect(items.map(\.keyEquivalent) == ["e", "", "", "", "", "", "", "", "", "q"])
+        #expect(items[0].isEnabled && !items[1].isEnabled && items[2].isEnabled && items[3].isEnabled && !items[4].isEnabled && items[9].isEnabled)
+        // Without an approved helper there is nothing to connect with.
+        #expect(!items[6].isEnabled && !items[7].isEnabled)
+        #expect(items[7].target === menuBar && items[7].action == #selector(MenuBarController.toggleD200))
         #expect(items[0].target === menuBar && items[0].action == #selector(MenuBarController.openEditor))
         #expect(items[2].target === menuBar && items[2].action == #selector(MenuBarController.toggleDevice))
-        #expect(items[6].target == nil && items[6].action == #selector(NSApplication.terminate(_:)))
+        #expect(items[9].target == nil && items[9].action == #selector(NSApplication.terminate(_:)))
+    }
+
+    // MARK: D200
+
+    @Test func d200ConnectsOnlyAfterTheWarning() {
+        let calls = Calls(), menuBar = calls.controller()
+        menuBar.toggleD200()
+        #expect(calls.log.isEmpty)
+
+        calls.d200.isHelperReady = true
+        menuBar.refresh()
+        #expect(menuBar.menu.items[7].isEnabled)
+        calls.accepts = false
+        menuBar.toggleD200()
+        #expect(calls.log == ["activate", "confirm D200"])
+
+        calls.log = []
+        calls.accepts = true
+        menuBar.toggleD200()
+        #expect(calls.log == ["activate", "confirm D200", "connect D200"])
+
+        // Another alert has to be answered first.
+        calls.log = []
+        calls.mayShow = false
+        menuBar.toggleD200()
+        #expect(calls.log == ["activate"])
+    }
+
+    @Test func d200ChangeDuringTheWarningStopsTheConnection() {
+        let calls = Calls(), menuBar = calls.controller()
+        calls.d200.isHelperReady = true
+        calls.whileAsking = { calls.d200.isHelperReady = false }
+        menuBar.toggleD200()
+        #expect(calls.log == ["activate", "confirm D200"])
+    }
+
+    @Test(arguments: [false, true])
+    func d200DisconnectsWithoutTouchingTheMK2(isBusy: Bool) {
+        let calls = Calls(), menuBar = calls.controller(), items = menuBar.menu.items
+        calls.device.isConnected = true
+        calls.d200 = D200Link(status: "D200 진단 중", isConnected: true, isBusy: isBusy)
+        // The menu still offers to connect.
+        menuBar.toggleD200()
+        #expect(calls.log.isEmpty)
+        menuBar.refresh()
+        #expect(items[6].title == "D200 진단 중" && items[7].title == "D200 연결 해제" && items[7].isEnabled)
+        #expect(items[2].title == "USB 반납")
+        menuBar.toggleD200()
+        #expect(calls.log == ["disconnect D200"])
     }
 
     @Test func handoffDoesNotReplaceThePlainReturnOrActOnStaleLabels() {

@@ -40,6 +40,8 @@ final class DiscordClient: ObservableObject {
     private var sending: Origin?
     private var job: Task<Void, Never>?
     private var keys = DiscordKeys()
+    /// The physical keys behind a temporary press. A group waits here only while `keys` is busy.
+    private var holds = DiscordHolds()
     /// Never set together with a press in `keys`.
     private var multi: DiscordMulti?
     private var checking = false
@@ -49,6 +51,8 @@ final class DiscordClient: ObservableObject {
     /// Published because the voice settings do not change with it.
     @Published private var pttDown = false
     private var writing = false
+    /// The end of a temporary mute is opening the microphone.
+    private var reopening = false
     private var stopping = false
     private let session: () -> ConsoleSession
     private let open: () async throws -> DiscordRPC
@@ -219,7 +223,17 @@ final class DiscordClient: ObservableObject {
     // A temporary voice change may still be restoring after cancelInput().
     var inputBusy: Bool { keys.busy || pttDown || writing || multi != nil }
 
-    func cancelInput() { keys.cancel() }
+    func cancelInput() {
+        holds.cancel()
+        keys.cancel()
+    }
+
+    /// Drops only the held temporary keys of one device, for when several share this client.
+    /// The action goes on while another device holds it.
+    func cancelHolds(from device: HoldDevice) {
+        if holds.lose(device) == .cancelled { keys.cancel() }
+    }
+
     func sleep(_ value: Bool) {
         sleeping = value
         if value { cancelInput() }
@@ -232,28 +246,82 @@ final class DiscordClient: ObservableObject {
     private func loseConnection() {
         if writing || (keys.sent && keys.press?.action.temporary == true) { warning = true }
         keys = DiscordKeys()
+        holds.cancel()
         multi?.loseConnection()
         multi = nil
         origin = nil
         sending = nil
         writing = false
+        reopening = false
         checking = false
         voice = nil
         connectedAt = .infinity
         onDisplayChange?()
     }
 
-    func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], screen: ConsoleSession, time: Double) {
-        if keys.busy {
-            keys.updateHeld(held)
+    /// `down` and `held` describe the keys of `device` only.
+    func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], screen: ConsoleSession, time: Double,
+               from device: HoldDevice = .mk2(0)) {
+        var actions: [Int: DiscordAction] = [:]
+        for key in held where entries.indices.contains(key) {
+            guard let entry = entries[key], entry.kind == .regular, entry.longAction == nil,
+                  let action = entry.discord?.action, action.temporary else { continue }
+            actions[key] = action
+        }
+        let report = DiscordHolds.Report(device: device, down: down, held: held, actions: actions, time: time)
+
+        if let press = keys.press {
+            guard press.action.temporary else { return }
+            // Keys pressed during an interrupted hold do nothing until they are pressed again.
+            guard !keys.interrupted, !stopping, !sleeping, screen == .unlocked, session() == .unlocked else {
+                return cancelInput()
+            }
+            switch holds.apply(report) {
+            case .none: break
+            case .released: keys.release()
+            case .replaced: keys.replace()
+            case .cancelled: keys.cancel()
+            }
+            if !holds.isWaiting, holds.group?.mixed == true { keys.keepMuted() }
             return
         }
+
         guard multi == nil, !checking, !warning, !stopping, !sleeping, let voice, time > connectedAt,
-              down.count == 1, held == down, let index = down.first, entries.indices.contains(index),
+              screen != .unknown, screen == session() else { return }
+        if down.contains(where: { actions[$0] != nil }) {
+            guard screen == .unlocked else { return }
+            if holds.apply(report) == .none { beginHold(from: voice) }
+            return
+        }
+        guard down.count == 1, held == down, let index = down.first, entries.indices.contains(index),
               let entry = entries[index], entry.kind == .regular, let binding = entry.discord,
-              entry.longAction == nil, screen != .unknown, screen == session() else { return }
+              entry.longAction == nil else { return }
         keys.begin(binding, key: index, visible: entry.visible, session: screen, voice: voice, time: time)
         origin = keys.busy ? Origin(key: index, started: time) : nil
+    }
+
+    /// Starts the waiting group from a voice state that nobody else has changed.
+    private func beginHold(from voice: DiscordVoice, continuesMute: Bool = false) {
+        guard !keys.busy, holds.isWaiting, let group = holds.group else { return }
+        keys.begin(DiscordBinding(group.action), key: group.key, visible: true, session: session(),
+                   voice: voice, time: group.started)
+        guard keys.busy else { return holds.cancel() }
+        origin = Origin(key: group.key, started: group.started)
+        if group.mixed { keys.keepMuted() }
+        if continuesMute { keys.continueMute() }
+        if group.sources.isEmpty { keys.release() }
+        holds.start()
+    }
+
+    /// Ends the press in progress. Keys pressed during its cleanup take over in the same turn, so no
+    /// redraw can come between them, but never after an interruption or with an uncertain microphone.
+    private func complete(_ voice: DiscordVoice) {
+        if keys.interrupted || warning || !holds.isWaiting { holds.cancel() }
+        let continuesMute = keys.sent && keys.press?.action == .silence
+        keys = DiscordKeys()
+        origin = nil
+        beginHold(from: voice, continuesMute: continuesMute)
+        show(voice)
     }
 
     /// Runs the chosen action of a key that also has a long press. Any voice change or
@@ -377,9 +445,9 @@ final class DiscordClient: ObservableObject {
         rpc.shouldReleasePTT = { [weak self] in
             guard let self else { return false }
             self.reportSent()
-            guard self.pttDown else { return false }
+            guard self.pttDown || self.reopening else { return false }
             if self.sleeping || self.stopping || self.session() != .unlocked { self.keys.cancel() }
-            return self.keys.finishing
+            return self.pttDown && self.keys.finishing
         }
         rpc.onVoiceChange = { [weak self] data in self?.keys.observe(DiscordVoice(data)) }
         try await sync(rpc)
@@ -453,25 +521,25 @@ final class DiscordClient: ObservableObject {
                 switch keys.end(voice: fresh, session: session()) {
                 case .none: break
                 case .uncertain: warning = true
+                case .restore(.mute(false)):
+                    final = try await reopen(from: fresh, rpc: rpc)
                 case .restore(let change):
                     final = try await write(change, from: fresh, rpc: rpc)
                 }
-                keys = DiscordKeys()
-                show(final)
+                complete(final)
                 return
             }
 
             let fresh = try await rpc.settings()
             keys.observe(fresh)
             guard let change = keys.startWrite(voice: fresh, session: session(), now: HIDReport.now) else {
-                keys = DiscordKeys()
-                show(fresh)
+                if keys.lacksMute { holds.requireMute(key: press.key, started: press.time) }
+                complete(fresh)
                 return
             }
             if !press.action.temporary {
                 let confirmed = try await write(change, from: fresh, rpc: rpc)
-                keys = DiscordKeys()
-                show(confirmed)
+                complete(confirmed)
                 return
             }
 
@@ -497,7 +565,8 @@ final class DiscordClient: ObservableObject {
                 if !current.mute {
                     current = try await write(.mute(true), from: current, rpc: rpc)
                 }
-                if !keys.cancelled && !keys.external && session() == .unlocked &&
+                // Once an overlap has moved on, voice activity is no longer needed.
+                if !keys.interrupted && !(keys.released && keys.keepsMuted) && session() == .unlocked &&
                     current.mute && current.mode != DiscordVoice.activity {
                     current = try await select(DiscordVoice.activity, from: current, rpc: rpc)
                 }
@@ -508,13 +577,17 @@ final class DiscordClient: ObservableObject {
             refusal = true
             warning = true
             writing = false
+            reopening = false
             keys = DiscordKeys()
+            holds.cancel()
             show(try await rpc.settings())
         }
     }
 
     private func mayOpen(_ press: DiscordKeys.Press) -> Bool {
-        guard !keys.finishing, !sleeping, !stopping, session() == .unlocked,
+        // Already ending. Cancelling here would also drop the key that replaced this press.
+        guard !keys.finishing else { return false }
+        guard !sleeping, !stopping, session() == .unlocked,
               HIDReport.now - press.time < 0.5 else {
             keys.cancel()
             return false
@@ -546,9 +619,28 @@ final class DiscordClient: ObservableObject {
         return confirmed
     }
 
+    /// The microphone must not be open after the temporary mute that is ending.
+    private var staysMuted: Bool { keys.cancelled || holds.waitsMuted || session() != .unlocked }
+
+    /// Unmutes after a temporary mute, unless a new one waits. Whatever arrives while a command is
+    /// under way is applied afterwards, but never over a change made by somebody else.
+    private func reopen(from voice: DiscordVoice, rpc: DiscordRPC) async throws -> DiscordVoice {
+        var current = voice
+        reopening = true
+        while !keys.external, session() != .unknown, current.mute != staysMuted {
+            // A lock counts even if it ends before the microphone is muted again.
+            if session() != .unlocked { keys.cancel() }
+            current = try await write(.mute(staysMuted), from: current, rpc: rpc)
+        }
+        if !keys.external && staysMuted && !current.mute { warning = true }
+        reopening = false
+        return current
+    }
+
     private func emergencyStop(_ rpc: DiscordRPC) {
         let talking = keys.sent && keys.press?.action == .talk && !keys.external
-        let mute = (talking || multi?.keepsMuted == true) && session() != .unknown
+        let reopened = reopening && staysMuted && !keys.external
+        let mute = (talking || reopened || multi?.keepsMuted == true) && session() != .unknown
         rpc.emergencyStop(releasePTT: pttDown, mute: mute)
         if pttDown { pttDown = false }
     }

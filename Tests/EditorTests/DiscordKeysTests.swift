@@ -58,7 +58,7 @@ struct DiscordKeysTests {
             (DiscordAction.deafen, voice(deaf: on), DiscordChange.deaf(!on)),
         ] {
             var keys = pressed(action, before)
-            keys.updateHeld([])
+            keys.release()
             #expect(!keys.released)
             let change = write(&keys, before)
             #expect(change == expected)
@@ -83,9 +83,8 @@ struct DiscordKeysTests {
         var keys = try holding(action)
         let during = voice(muted: action == .silence)
         keys.observe(during)
-        keys.updateHeld([1])
         #expect(keys.end(voice: during, session: .unlocked) == End.none)
-        keys.updateHeld([])
+        keys.release()
         #expect(keys.end(voice: during, session: .unlocked)
             == End.restore(.mute(action == .talk)))
     }
@@ -95,7 +94,7 @@ struct DiscordKeysTests {
     func endedBeforeWrite(cancel: Bool) {
         let before = voice(muted: true)
         var keys = pressed(.talk, before)
-        if cancel { keys.cancel() } else { keys.updateHeld([]) }
+        if cancel { keys.cancel() } else { keys.release() }
         let change = write(&keys, before)
         #expect(change == nil)
         #expect(!keys.sent)
@@ -116,8 +115,8 @@ struct DiscordKeysTests {
     @Test func lockDuringHold() throws {
         var talk = try holding(.talk)
         var silence = try holding(.silence)
-        talk.updateHeld([])
-        silence.updateHeld([])
+        talk.release()
+        silence.release()
         #expect(talk.end(voice: voice(), session: .locked) == End.restore(.mute(true)))
         #expect(silence.end(voice: voice(muted: true), session: .locked) == End.none)
         #expect(talk.end(voice: voice(), session: .unknown) == End.uncertain)
@@ -136,7 +135,7 @@ struct DiscordKeysTests {
         var keys = try holding(.talk)
         keys.observe(voice(muted: true))
         keys.observe(voice())
-        keys.updateHeld([])
+        keys.release()
         #expect(keys.external)
         #expect(keys.end(voice: voice(), session: .unlocked) == End.uncertain)
         #expect(keys.end(voice: voice(muted: true), session: .unlocked) == End.none)
@@ -147,13 +146,69 @@ struct DiscordKeysTests {
         #expect(change == nil)
     }
 
-    // AC-012: a second held key cancels, and a later key-up does not undo that.
-    @Test func simultaneousKeys() throws {
+    // AC-012: a foreign key cancels, and a later key-up does not undo that.
+    @Test func releaseDoesNotUndoACancellation() throws {
         var keys = try holding(.silence)
-        keys.updateHeld([1, 2])
-        keys.updateHeld([])
+        keys.cancel()
+        keys.release()
         #expect(keys.cancelled && keys.released)
         #expect(keys.end(voice: voice(muted: true), session: .unlocked) == End.none)
+    }
+
+    @Test func overlapNeverUnmutes() throws {
+        var silence = try holding(.silence)
+        silence.keepMuted()
+        silence.release()
+        #expect(silence.end(voice: voice(muted: true), session: .unlocked) == End.none)
+        var talk = try holding(.talk)
+        talk.replace()
+        #expect(talk.finishing && !talk.interrupted)
+        #expect(talk.end(voice: voice(), session: .unlocked) == End.restore(.mute(true)))
+    }
+
+    // Only the mute of an overlap may still be written after its release or late.
+    @Test func overlapMayStillMuteButNeverOpen() {
+        var silence = pressed(.silence, voice())
+        silence.replace()
+        let muted = write(&silence, voice(), now: 12)
+        #expect(muted == DiscordChange.mute(true))
+
+        var talk = pressed(.talk, voice())
+        talk.replace()
+        let opened = write(&talk, voice())
+        #expect(opened == nil && talk.lacksMute)
+
+        var cancelled = pressed(.silence, voice())
+        cancelled.replace()
+        cancelled.cancel()
+        let late = write(&cancelled, voice())
+        #expect(late == nil && !cancelled.lacksMute)
+    }
+
+    @Test func onlyAContinuedMuteMayStartLate() {
+        var held = pressed(.silence, voice())
+        held.continueMute()
+        let late = write(&held, voice(), now: 12)
+        #expect(late == DiscordChange.mute(true))
+
+        // Left muted for this press, so its release still has to unmute.
+        var released = pressed(.silence, voice(muted: true))
+        released.continueMute()
+        released.release()
+        let kept = write(&released, voice(muted: true))
+        #expect(kept == DiscordChange.mute(true))
+        #expect(released.end(voice: voice(muted: true), session: .unlocked) == End.restore(.mute(false)))
+
+        var open = pressed(.silence, voice())
+        open.continueMute()
+        open.release()
+        let needless = write(&open, voice())
+        #expect(needless == nil)
+
+        var talk = pressed(.talk, voice(muted: true))
+        talk.continueMute()
+        let stale = write(&talk, voice(muted: true), now: 12)
+        #expect(stale == nil)
     }
 
     // AC-012: stale time, voice or session blocks the write.

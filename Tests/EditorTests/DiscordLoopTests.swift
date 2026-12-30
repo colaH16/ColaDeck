@@ -17,6 +17,7 @@ private final class FakePTB {
     var refusePTT = false
     var delayStart = false
     var delayUnmute = false
+    var refuseMute = false
     var delayedNonce: String?
 
     func resumeStart(_ command: String = "PUSH_TO_TALK") throws {
@@ -162,6 +163,9 @@ private final class FakePTB {
                 commands.append("mode:\(mode)")
             }
             if let value = args["mute"] as? Bool {
+                if refuseMute && value {
+                    return try send(["cmd": cmd, "nonce": nonce, "evt": "ERROR", "data": [:]])
+                }
                 mute = value
                 writes.append(.mute(value))
                 if delayUnmute && !value {
@@ -594,5 +598,422 @@ struct DiscordLoopTests {
         try ptb.resumeStart("SET_VOICE_SETTINGS")
         try await eventually("mic muted") { !client.hasPress && ptb.mute }
         #expect(!client.warning && ptb.commands.filter { $0 == "active:false" }.count == 1)
+    }
+}
+
+// MARK: - Overlapping holds
+
+/// Turns full key snapshots into input exactly as the USB worker does.
+/// Keys 0-2 talk, 3-5 silence, 6 toggles the mute.
+@MainActor
+private final class HoldDeck {
+    private let client: DiscordClient
+    private let ptb: FakePTB
+    private let device: HoldDevice
+    private let entries: [Entry?]
+    private var gate = KeyGate()
+
+    init(_ client: DiscordClient, _ ptb: FakePTB, device: HoldDevice = .mk2(1)) {
+        self.client = client
+        self.ptb = ptb
+        self.device = device
+        let actions = [DiscordAction.talk, .talk, .talk, .silence, .silence, .silence, .mute]
+        entries = actions.map { action in
+            var entry = Entry(tile: Tile(title: "Test", symbol: "mic", colorIndex: 0), visible: true)
+            entry.discord = DiscordBinding(action)
+            return entry
+        }
+    }
+
+    func hold(_ keys: Set<Int>) {
+        let visible = Set(entries.indices)
+        let down = gate.accept(keys, visible: visible)
+        client.input(down: down, held: gate.highlighted.intersection(visible), entries: entries,
+                     screen: ptb.session, time: HIDReport.now, from: device)
+    }
+}
+
+extension DiscordLoopTests {
+    private static let start = ["mode:PUSH_TO_TALK", "active:true", "mute:false"]
+    private static let stop = ["active:false", "mute:true"]
+
+    private func connect(_ ptb: FakePTB, muted: Bool, mode: String = "VOICE_ACTIVITY") async throws -> DiscordClient {
+        ptb.mute = muted
+        ptb.mode = mode
+        let client = ptb.client()
+        client.restore()
+        try await eventually("connection") { client.ready }
+        return client
+    }
+
+    private func talking(_ client: DiscordClient, _ ptb: FakePTB) async throws {
+        try await eventually("talking") { ptb.active && client.voice?.mute == false && client.hasPress }
+        try await settle(ptb)
+    }
+
+    private func silenced(_ client: DiscordClient, _ ptb: FakePTB) async throws {
+        try await eventually("silenced") {
+            !ptb.active && client.hasPress && client.voice?.mute == true && client.voice?.mode == "VOICE_ACTIVITY"
+        }
+        try await settle(ptb)
+    }
+
+    private func ended(_ client: DiscordClient, _ ptb: FakePTB) async throws {
+        try await eventually("ended") { !client.hasPress }
+        try await settle(ptb)
+    }
+
+    @Test(arguments: [DiscordAction.talk, .silence], [[0, 1, 2], [2, 1, 0], [1, 2, 0]])
+    func threeKeysStartAndEndOnce(action: DiscordAction, releases: [Int]) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: action == .talk), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        let base = action == .talk ? 0 : 3
+        // The second key arrives before the first command could be sent.
+        deck.hold([base])
+        deck.hold([base, base + 1])
+        if action == .talk { try await talking(client, ptb) } else { try await silenced(client, ptb) }
+        var held: Set<Int> = [base, base + 1, base + 2]
+        deck.hold(held)
+        let started = action == .talk ? Self.start : ["mute:true"]
+        for key in releases.dropLast() {
+            held.remove(base + key)
+            deck.hold(held)
+            try await settle(ptb)
+            #expect(client.hasPress && ptb.commands == started)
+        }
+        deck.hold([])
+        try await ended(client, ptb)
+        #expect(ptb.commands == started + (action == .talk ? Self.stop : ["mute:false"]))
+        #expect(!client.warning)
+    }
+
+    @Test(arguments: [false, true])
+    func silenceReplacesTalk(oldReleasedFirst: Bool) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0, 1])
+        try await talking(client, ptb)
+        deck.hold([0, 1, 3])
+        try await silenced(client, ptb)
+        let expected = Self.start + Self.stop + ["mode:VOICE_ACTIVITY"]
+        #expect(ptb.commands == expected)
+        deck.hold(oldReleasedFirst ? [3] : [0, 1])
+        if oldReleasedFirst {
+            try await settle(ptb)
+            #expect(client.hasPress)
+        } else {
+            try await ended(client, ptb)
+        }
+        deck.hold([])
+        try await ended(client, ptb)
+        #expect(ptb.commands == expected && ptb.mute && !ptb.active && !client.warning)
+    }
+
+    @Test(arguments: [false, true])
+    func talkReplacesSilence(oldReleasedFirst: Bool) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([3, 4])
+        try await silenced(client, ptb)
+        deck.hold([0, 3, 4])
+        try await talking(client, ptb)
+        #expect(ptb.commands == ["mute:true"] + Self.start)
+        if oldReleasedFirst {
+            deck.hold([0])
+            try await settle(ptb)
+            #expect(client.hasPress && ptb.active)
+        } else {
+            deck.hold([3, 4])
+            try await ended(client, ptb)
+            #expect(ptb.mute)
+        }
+        deck.hold([])
+        try await ended(client, ptb)
+        #expect(ptb.commands == ["mute:true"] + Self.start + Self.stop)
+        #expect(ptb.mute && !ptb.active && !client.warning)
+    }
+
+    @Test func anOldKeyWorksOnlyAfterANewPress() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0])
+        try await talking(client, ptb)
+        deck.hold([0, 3])
+        try await silenced(client, ptb)
+        deck.hold([3])
+        deck.hold([0, 3])
+        try await talking(client, ptb)
+        #expect(ptb.commands.filter { $0 == "active:true" }.count == 2)
+        deck.hold([3])
+        try await ended(client, ptb)
+        #expect(ptb.mute && !ptb.active)
+    }
+
+    @Test(arguments: [false, true])
+    func oppositesInOneReportNeverTalk(muted: Bool) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: muted), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0, 3])
+        try await silenced(client, ptb)
+        deck.hold([0])
+        try await ended(client, ptb)
+        deck.hold([])
+        try await settle(ptb)
+        #expect(ptb.commands == (muted ? [] : ["mute:true"]) && ptb.mute)
+    }
+
+    @Test func releasedRetapDuringOverlapCleanupStaysMuted() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0, 3])
+        try await silenced(client, ptb)
+        deck.hold([3])
+        deck.hold([])
+        deck.hold([3])
+        deck.hold([])
+        try await ended(client, ptb)
+        try await settle(ptb)
+        #expect(ptb.commands == ["mute:true"] && ptb.mute)
+    }
+
+    // All three reports arrive before anything was sent.
+    @Test(arguments: [(0, 3), (3, 0)])
+    func quickOverlapEndsMuted(first: Int, second: Int) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([first])
+        deck.hold([first, second])
+        deck.hold([first])
+        try await ended(client, ptb)
+        deck.hold([])
+        try await settle(ptb)
+        #expect(ptb.commands == ["mute:true"] && ptb.mute && !client.warning)
+    }
+
+    @Test func replacementPreemptsAPendingStart() async throws {
+        let ptb = FakePTB()
+        ptb.delayStart = true
+        let client = try await connect(ptb, muted: false, mode: "PUSH_TO_TALK"), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0])
+        try await eventually("start without a reply") { ptb.active && ptb.delayedNonce != nil }
+        deck.hold([0, 3])
+        try await eventually("release before the reply") { !ptb.active }
+        #expect(ptb.commands == ["active:true", "active:false"])
+        try ptb.resumeStart()
+        try await silenced(client, ptb)
+        deck.hold([])
+        try await ended(client, ptb)
+        #expect(ptb.commands == ["active:true"] + Self.stop + ["mode:VOICE_ACTIVITY"] && !client.warning)
+    }
+
+    @Test func pressDuringTheCleanupStartsAfterIt() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0])
+        try await talking(client, ptb)
+        deck.hold([])
+        deck.hold([1])
+        try await eventually("second start") { ptb.commands.count == 7 }
+        try await talking(client, ptb)
+        deck.hold([])
+        try await ended(client, ptb)
+        #expect(ptb.commands == Self.start + Self.stop + ["active:true", "mute:false"] + Self.stop)
+    }
+
+    // The new mute is known before the old one unmutes, so the microphone never opens in between.
+    @Test(arguments: [[3], [4], [0, 3]] as [Set<Int>])
+    func muteDuringTheCleanupSuppressesTheUnmute(next: Set<Int>) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([3])
+        try await silenced(client, ptb)
+        deck.hold([])
+        deck.hold(next)
+        try await silenced(client, ptb)
+        try await settle(ptb)
+        #expect(client.hasPress && ptb.writes == [.mute(true)])
+        deck.hold([])
+        try await ended(client, ptb)
+        // An overlap ends muted, a plain temporary mute ends open.
+        let overlap = next.contains(0)
+        #expect(ptb.writes == (overlap ? [.mute(true)] : [.mute(true), .mute(false)]))
+        #expect(ptb.mute == overlap && !ptb.commands.contains("active:true") && !client.warning)
+    }
+
+    /// A released temporary mute whose unmute was applied, but not answered yet.
+    private func unmuting(_ client: DiscordClient, _ deck: HoldDeck, _ ptb: FakePTB) async throws {
+        ptb.delayUnmute = true
+        deck.hold([3])
+        try await silenced(client, ptb)
+        deck.hold([])
+        try await eventually("unmute without a reply") { !ptb.mute && ptb.delayedNonce != nil }
+        ptb.delayUnmute = false
+    }
+
+    @Test(arguments: [[3], [0, 3]] as [Set<Int>])
+    func muteDuringASlowUnmuteMutesAgain(next: Set<Int>) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        try await unmuting(client, deck, ptb)
+        deck.hold(next)
+        // Longer than a press may normally wait.
+        try await Task.sleep(for: .milliseconds(600))
+        try ptb.resumeStart("SET_VOICE_SETTINGS")
+        try await eventually("muted again") { ptb.writes.count == 3 }
+        try await silenced(client, ptb)
+        try await settle(ptb)
+        #expect(client.hasPress && ptb.writes == [.mute(true), .mute(false), .mute(true)])
+        deck.hold([])
+        try await ended(client, ptb)
+        let overlap = next.contains(0)
+        #expect(ptb.writes.count == (overlap ? 3 : 4) && ptb.mute == overlap)
+        #expect(!ptb.commands.contains("active:true") && !client.warning)
+    }
+
+    @Test func tapDuringASlowUnmuteEndsOpen() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        try await unmuting(client, deck, ptb)
+        deck.hold([3])
+        deck.hold([])
+        try ptb.resumeStart("SET_VOICE_SETTINGS")
+        try await ended(client, ptb)
+        #expect(ptb.writes == [.mute(true), .mute(false)] && !ptb.mute && !client.warning)
+    }
+
+    @Test(arguments: ["cancel", "lock"])
+    func interruptionDuringASlowUnmuteMutesAgain(reason: String) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        try await unmuting(client, deck, ptb)
+        if reason == "lock" { ptb.session = .locked } else { client.cancelInput() }
+        try ptb.resumeStart("SET_VOICE_SETTINGS")
+        try await ended(client, ptb)
+        #expect(ptb.writes == [.mute(true), .mute(false), .mute(true)] && ptb.mute && !client.warning)
+    }
+
+    @Test func externalChangeDuringASlowUnmuteIsKept() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        try await unmuting(client, deck, ptb)
+        ptb.mode = "PUSH_TO_TALK"
+        try ptb.announceSettings()
+        client.cancelInput()
+        try ptb.resumeStart("SET_VOICE_SETTINGS")
+        try await ended(client, ptb)
+        #expect(ptb.writes == [.mute(true), .mute(false)] && !ptb.mute && ptb.mode == "PUSH_TO_TALK")
+    }
+
+    @Test func refusedMuteAfterASlowUnmuteWarns() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        try await unmuting(client, deck, ptb)
+        ptb.refuseMute = true
+        deck.hold([3])
+        try ptb.resumeStart("SET_VOICE_SETTINGS")
+        try await eventually("warning") { client.warning && !client.hasPress }
+        #expect(!ptb.mute && !client.ready)
+    }
+
+    @Test(arguments: [0, 3])
+    func anotherActionStillCancelsAllHolds(key: Int) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: key == 0), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([key, key + 1])
+        if key == 0 { try await talking(client, ptb) } else { try await silenced(client, ptb) }
+        deck.hold([key, key + 1, 6])
+        try await ended(client, ptb)
+        let commands = ptb.commands
+        deck.hold([key, key + 1])
+        deck.hold([])
+        try await settle(ptb)
+        #expect(ptb.mute && !ptb.active && !client.hasPress && ptb.commands == commands)
+        #expect(commands == (key == 0 ? Self.start + Self.stop : ["mute:true"]))
+    }
+
+    @Test(arguments: ["lock", "cancel", "manual"])
+    func anInterruptionLeavesAllKeysInert(reason: String) async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0, 1])
+        try await talking(client, ptb)
+        switch reason {
+        case "lock": ptb.session = .locked
+        case "cancel": client.cancelInput()
+        default:
+            ptb.mute = true
+            try ptb.announceSettings()
+        }
+        try await eventually("ended") { !client.hasPress && ptb.mute && !ptb.active }
+        ptb.session = .unlocked
+        deck.hold([1])
+        deck.hold([])
+        try await settle(ptb)
+        #expect(!client.hasPress && ptb.mute && !ptb.active)
+        #expect(ptb.commands.filter { $0 == "active:true" || $0 == "mute:false" }.count == 2)
+    }
+
+    // The waiting key must not start on what may be another state after the cancellation.
+    @Test func cancellationDropsAWaitingTalk() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([3])
+        try await silenced(client, ptb)
+        deck.hold([0, 3])
+        client.cancelInput()
+        try await ended(client, ptb)
+        #expect(ptb.commands == ["mute:true"] && ptb.mute)
+    }
+
+    @Test func aLostConnectionReplaysNeitherAction() async throws {
+        let ptb = FakePTB()
+        ptb.delayStart = true
+        let client = try await connect(ptb, muted: false, mode: "PUSH_TO_TALK"), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([0])
+        try await eventually("pending start") { ptb.delayedNonce != nil }
+        deck.hold([0, 3])
+        ptb.quit()
+        try await eventually("loss") { client.voice == nil && client.warning }
+        #expect(client.uncertainHold && !client.hasPress)
+        let commands = ptb.commands
+        ptb.available = true
+        try await eventually("reconnection") { client.voice != nil }
+        deck.hold([3])
+        deck.hold([0, 3])
+        try await settle(ptb)
+        #expect(ptb.commands == commands && !client.hasPress && client.warning)
+    }
+
+    @Test func refusedTalkAfterSilenceStaysMuted() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: false), deck = HoldDeck(client, ptb)
+        defer { client.disconnect(); ptb.stop() }
+        deck.hold([3])
+        try await silenced(client, ptb)
+        ptb.refusePTT = true
+        deck.hold([0, 3])
+        try await eventually("warning") { client.warning && !client.hasPress }
+        deck.hold([3])
+        deck.hold([0, 3])
+        deck.hold([])
+        try await settle(ptb)
+        #expect(ptb.mute && !ptb.active && !client.hasPress && !ptb.commands.contains("mute:false"))
+    }
+
+    @Test func twoDevicesHoldTogether() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true)
+        defer { client.disconnect(); ptb.stop() }
+        let other = HoldDevice(id: "other", connection: 1)
+        let first = HoldDeck(client, ptb), second = HoldDeck(client, ptb, device: other)
+        first.hold([0])
+        try await talking(client, ptb)
+        second.hold([0])
+        first.hold([])
+        try await settle(ptb)
+        #expect(client.hasPress && ptb.commands == Self.start)
+        client.cancelHolds(from: other)
+        try await ended(client, ptb)
+        #expect(ptb.commands == Self.start + Self.stop && ptb.mute)
     }
 }

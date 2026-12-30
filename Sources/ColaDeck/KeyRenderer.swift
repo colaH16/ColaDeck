@@ -358,19 +358,59 @@ enum KeyRenderer {
             border.stroke()
         }
         if let tile {
-            let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
-            let legibleTint = phase == nil && backgroundRGB == nil ? tint : tint.legible(on: background)
-            if let quota, visibleText(state) == nil, visibleText(value) == nil {
-                drawQuota(quota, on: tile, tint: legibleTint, background: background, badge: badge, cg: cg)
-            } else {
-                drawKey(tile, tint: legibleTint, state: state, value: value, badge: badge, cg: cg)
-            }
+            drawContent(tile, state: state, value: value, quota: quota, background: background,
+                        keepsTint: phase == nil && backgroundRGB == nil, badge: badge, cg: cg)
         }
         if let phase, let rect = KeyLayout.badge(badge) {
             drawBadge(phase, in: rect, background: background)
         }
         context.flushGraphics()
         return rep
+    }
+
+    /// An unpressed key without rotation, for panels that are not mounted upside down. The key keeps its
+    /// proportions in the center, and its background fills the rest. RGBA8 in sRGB, fully opaque.
+    @MainActor static func upright(_ face: DeviceFace, width: Int, height: Int) -> CGContext? {
+        guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                                    | CGBitmapInfo.byteOrder32Big.rawValue)
+        else { return nil }
+        // Colored fringes would look wrong on the panel and take up the palette.
+        cg.setShouldSmoothFonts(false)
+
+        let context = NSGraphicsContext(cgContext: cg, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+
+        let background = face.backgroundRGB.map(backgroundColor) ?? idleBackground
+        background.nsColor.setFill()
+        NSRect(x: 0, y: 0, width: width, height: height).fill()
+
+        let scale = CGFloat(min(width, height)) / CGFloat(side)
+        cg.translateBy(x: (CGFloat(width) - scale * CGFloat(side)) / 2,
+                       y: (CGFloat(height) - scale * CGFloat(side)) / 2)
+        cg.scaleBy(x: scale, y: scale)
+        drawContent(face.tile, state: face.drawnState, value: face.drawnValue, quota: face.quota,
+                    background: background, keepsTint: face.backgroundRGB == nil, badge: .none, cg: cg)
+        context.flushGraphics()
+        return cg
+    }
+
+    /// Everything of a key but its background, border and badge.
+    @MainActor private static func drawContent(
+        _ tile: Tile, state: String?, value: String?, quota: QuotaPresentation?, background: KeyColor,
+        keepsTint: Bool, badge: KeyLayout.Badge, cg: CGContext
+    ) {
+        let tint = tints[min(max(tile.colorIndex, 0), tints.count - 1)]
+        let legibleTint = keepsTint ? tint : tint.legible(on: background)
+        if let quota, visibleText(state) == nil, visibleText(value) == nil {
+            drawQuota(quota, on: tile, tint: legibleTint, background: background, badge: badge, cg: cg)
+        } else {
+            drawKey(tile, tint: legibleTint, state: state, value: value, badge: badge, cg: cg)
+        }
     }
 
     @MainActor private static func drawKey(
