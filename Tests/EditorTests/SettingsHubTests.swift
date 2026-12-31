@@ -25,7 +25,7 @@ struct SettingsHubTests {
 
     @Test func sectionsKeepTheirOrder() {
         #expect(SettingsSection.allCases.map(\.title)
-            == ["일반", "Stream Deck", "시작", "연결", "AI 사용량", "권한", "가져오기", "백업 및 복원", "처음 사용"])
+            == ["일반", "기기", "시작","연결", "AI 사용량", "권한", "가져오기", "백업 및 복원", "처음 사용"])
         // Other settings point to these names.
         for name in ["시작 설정", "연결 설정", "AI 사용량 설정"] {
             #expect(SettingsSection.allCases.contains { $0.menuTitle.hasPrefix(name) }, "\(name)")
@@ -93,7 +93,8 @@ struct SettingsHubTests {
         let model = EditorModel(store: store, load: { throw CocoaError(.fileReadCorruptFile) })
         #expect(model.diagnostic != nil)
         let blocked = Self.editors.filter { $0.block(in: model) != nil }
-        #expect(blocked == [.general, .deck, .permissions, .lockPreview, .elgato])
+        // The devices do not depend on the profile being edited.
+        #expect(blocked == [.general, .permissions, .lockPreview, .elgato])
         #expect(!FirstUseGuide.offersBanner(isHidden: false, isProtected: model.isProtected))
     }
 
@@ -118,15 +119,16 @@ struct SettingsHubTests {
         #expect(delete.storage == .keychain && delete.note.contains("자동 연결을 끕니다"))
     }
 
-    @Test func deviceSectionFollowsTheEditedModel() {
+    @Test func deviceSectionExplainsTheChosenModel() {
         for section in SettingsSection.allCases {
-            #expect(section.title(for: .mk2) == section.title && section.menuTitle(for: .mk2) == section.menuTitle)
             #expect(section.facts(for: .mk2) == section.facts)
             guard section != .deck else { continue }
-            #expect(section.title(for: .d200) == section.title && section.facts(for: .d200) == section.facts)
+            #expect(section.facts(for: .d200) == section.facts)
         }
-        #expect(SettingsSection.deck.title(for: .d200) == "D200")
-        #expect(SettingsSection.deck.menuTitle(for: .d200) == "D200 설정…")
+        // One menu item for all models.
+        #expect(SettingsSection.allCases.filter { $0.menuTitle.contains("기기") } == [.deck])
+        #expect(SettingsSection.deck.menuTitle == "기기 설정…")
+        #expect(!SettingsSection.allCases.contains { $0.menuTitle.contains("Stream Deck") || $0.menuTitle.contains("D200") })
         let facts = SettingsSection.deck.facts(for: .d200)
         #expect(facts.map(\.effect) == [.immediate, .onConfirm] && facts.map(\.storage) == [.none, .system])
         #expect(!facts.contains { $0.title.contains("MK.2") || $0.note.contains("MK.2") })
@@ -198,6 +200,13 @@ struct SettingsHubTests {
                 #expect(isEnabled(.connect) == (!stopping && !isBlocked))
             }
         }
+    }
+
+    @Test func withoutAProfileOnlyConnectingIsBlocked() {
+        func isEnabled(_ command: DeckUSBCommand) -> Bool {
+            command.isEnabled(stopping: false, isBoardBlocked: false, isAssigned: false)
+        }
+        #expect(!isEnabled(.connect) && isEnabled(.giveBack) && isEnabled(.stopRecovery))
     }
 
     @Test func outdatedClicksDoNothing() {

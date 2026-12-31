@@ -97,9 +97,12 @@ final class D200Controller: ObservableObject {
         /// macOS refused to open the keyboard. This does not tell who lacks which permission.
         case helperDenied
         case monitoringRequired, monitoringUnavailable, keyboardBusy
+        /// Only refuses to open. Losing the profile ends a connection like the user does.
+        case unassigned
 
         var text: String {
             switch self {
+            case .unassigned: "D200에 지정한 프로필이 없습니다."
             case .user, .quitting: "D200 연결 안 됨"
             case .unready: "D200 편집기를 준비하지 못했습니다."
             case .board: "D200에서 사용하는 프로필의 배치를 확인하세요."
@@ -326,6 +329,26 @@ final class D200Controller: ObservableObject {
         }
     }
 
+    /// Whether this deck has a profile. Without one nothing is opened, and a connection, an attempt or a recovery
+    /// ends at once. None of them comes back when a profile is assigned again.
+    @Published var isAssigned = true {
+        didSet {
+            guard oldValue != isAssigned else { return }
+            guard !isAssigned else {
+                if ownStatus == End.unassigned.text { ownStatus = End.user.text }
+                return
+            }
+            cancelRecovery(showing: End.user.text)
+            guard let connection else { return }
+            if connection.phase == .finished {
+                // Still releasing the guard. A recovery or a permission notice must not follow.
+                connection.end = .user
+            } else {
+                stop(connection, .user)
+            }
+        }
+    }
+
     private let environment: Environment
     private var editor: EditorModel?
     private var faces: (@MainActor () -> [DeviceFace?])?
@@ -537,6 +560,7 @@ final class D200Controller: ObservableObject {
     private func obstacle() -> End? {
         if quitting { return .quitting }
         if unclosed != nil { return .unclosed }
+        guard isAssigned else { return .unassigned }
         guard editor != nil, faces != nil else { return .unready }
         if asleep { return .sleep }
         switch console() {

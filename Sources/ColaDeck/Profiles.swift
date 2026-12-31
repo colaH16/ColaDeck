@@ -48,13 +48,51 @@ struct ProfilePreferences {
 
     func setSelected(_ id: ProfileID) { defaults?.set(id.rawValue, forKey: Self.selectedKey) }
 
+    enum DeckChoice: Equatable {
+        case profile(ProfileID)
+        /// The user took every profile off the deck. Not the same as no choice at all.
+        case unassigned
+    }
+
+    private static let deckPrefix = "profile.deck."
+    private static let unassignedValue = "none"
+    private static let managedKey = "profile.managed"
+
+    /// Nil if nothing usable was ever kept for the deck.
+    func choice(on deck: DeckID) -> DeckChoice? {
+        guard let value = defaults?.string(forKey: Self.deckPrefix + deck.key) else { return nil }
+        return value == Self.unassignedValue ? .unassigned : ProfileID(rawValue: value).map(DeckChoice.profile)
+    }
+
     /// The active profile of a deck.
     func profile(on deck: DeckID) -> ProfileID? {
-        defaults?.string(forKey: "profile.deck.\(deck.key)").flatMap(ProfileID.init)
+        guard case .profile(let id)? = choice(on: deck) else { return nil }
+        return id
     }
 
     func setProfile(_ id: ProfileID, on deck: DeckID) {
-        defaults?.set(id.rawValue, forKey: "profile.deck.\(deck.key)")
+        defaults?.set(id.rawValue, forKey: Self.deckPrefix + deck.key)
+    }
+
+    /// For all decks of the kind. An older choice of a single instance must not return with a later profile.
+    func setUnassigned(_ kind: DeckGrid) {
+        forgetInstances(of: [kind])
+        defaults?.set(Self.unassignedValue, forKey: Self.deckPrefix + kind.rawValue)
+    }
+
+    /// The user assigned all decks at once. From then on, a deck keeps its profile even before that is saved.
+    var isManaged: Bool { defaults?.bool(forKey: Self.managedKey) == true }
+
+    func setManaged() { defaults?.set(true, forKey: Self.managedKey) }
+
+    /// Removes the choices of single instances, so that they follow their kind. False if there were none.
+    @discardableResult
+    func forgetInstances(of kinds: [DeckGrid] = DeckGrid.allCases) -> Bool {
+        guard let defaults else { return false }
+        let prefixes = kinds.map { "\(Self.deckPrefix)\($0.rawValue):" }
+        let keys = defaults.dictionaryRepresentation().keys.filter { key in prefixes.contains { key.hasPrefix($0) } }
+        for key in keys { defaults.removeObject(forKey: key) }
+        return !keys.isEmpty
     }
 }
 

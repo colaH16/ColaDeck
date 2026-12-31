@@ -14,7 +14,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .general: "일반"
-        case .deck: "Stream Deck"
+        case .deck: "기기"
         case .startup: "시작"
         case .connections: "연결"
         case .quota: "AI 사용량"
@@ -29,7 +29,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     var menuTitle: String {
         switch self {
         case .general: "일반 설정…"
-        case .deck: "Stream Deck 설정…"
+        case .deck: "기기 설정…"
         case .startup: "시작 설정…"
         case .connections: "연결 설정…"
         case .quota: "AI 사용량 설정…"
@@ -151,14 +151,6 @@ extension SettingsSection {
 
 /// The device section is about one kind of deck, whichever profile is being edited.
 extension SettingsSection {
-    func title(for grid: DeckGrid) -> String {
-        self == .deck && grid == .d200 ? "D200" : title
-    }
-
-    func menuTitle(for grid: DeckGrid) -> String {
-        self == .deck && grid == .d200 ? "D200 설정…" : menuTitle
-    }
-
     func facts(for grid: DeckGrid) -> [SettingsFact] {
         guard self == .deck, grid == .d200 else { return facts }
         return [SettingsFact(title: "D200 연결과 해제", effect: .immediate, storage: .none,
@@ -209,7 +201,7 @@ enum SettingsEditor: Hashable, Identifiable {
     @MainActor
     func block(in model: EditorModel) -> String? {
         switch self {
-        case .general, .deck:
+        case .general:
             return model.saveAllBlock
         case .elgato:
             if let reason = model.saveAllBlock { return reason }
@@ -217,7 +209,8 @@ enum SettingsEditor: Hashable, Identifiable {
             return model.hasIncompleteInput ? "고르던 동작이 있습니다. 먼저 정하거나 취소한 뒤 가져오세요." : nil
         case .permissions, .lockPreview, .importedKeys:
             return model.diagnostic == nil ? nil : "배치를 열지 못해 지금은 볼 수 없습니다."
-        case .startup, .connections, .quota:
+        // The device settings belong to this Mac, not to the profile being edited.
+        case .deck, .startup, .connections, .quota:
             return nil
         }
     }
@@ -291,9 +284,10 @@ enum DeckUSBCommand: Equatable {
         }
     }
 
-    func isEnabled(stopping: Bool, isBoardBlocked: Bool) -> Bool {
+    /// Without an assigned profile, a device can still be given back.
+    func isEnabled(stopping: Bool, isBoardBlocked: Bool, isAssigned: Bool = true) -> Bool {
         switch self {
-        case .connect: !stopping && !isBoardBlocked
+        case .connect: !stopping && !isBoardBlocked && isAssigned
         case .giveBack: !stopping
         case .stopRecovery: true
         }
@@ -310,23 +304,31 @@ struct DeckUSBButton: View {
     /// The profile that is active on the Stream Deck, which need not be the one being edited.
     @ObservedObject private var model: EditorModel
     @ObservedObject private var device: DeckController
+    @ObservedObject private var workspace: EditorWorkspace
 
     init(device: DeckController) {
         _device = ObservedObject(wrappedValue: device)
+        _workspace = ObservedObject(wrappedValue: device.workspace)
         _model = ObservedObject(wrappedValue: device.editor)
     }
 
     var body: some View {
         let command = DeckUSBCommand(device)
         Button(command.title) {
-            guard command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected) else { return }
+            guard isEnabled(command) else { return }
             command.perform(current: DeckUSBCommand(device), stopRecovery: { device.stopRecovery() },
                             toggle: { device.toggle(editor: model) })
         }
         .fixedSize()
-        .disabled(device.handingOff || !command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected))
-        .help(command.help)
+        .disabled(device.handingOff || !isEnabled(command))
+        .help(command == .connect && !isAssigned ? DeviceSettingsRow.unassignedNote(.mk2) : command.help)
         .accessibilityIdentifier("usb.command")
+    }
+
+    private var isAssigned: Bool { workspace.assignment(on: .mk2) != nil }
+
+    private func isEnabled(_ command: DeckUSBCommand) -> Bool {
+        command.isEnabled(stopping: device.stopping, isBoardBlocked: model.isProtected, isAssigned: isAssigned)
     }
 }
 
@@ -373,7 +375,7 @@ struct FirstUseBanner: View {
             Label("ColaDeck이 처음인가요?", systemImage: "sparkles")
                 .fontWeight(.semibold)
                 .fixedSize()
-            Text("키 만들기, Elgato 가져오기, MK.2 연결 방법을 안내합니다.")
+            Text("키 만들기, Elgato 가져오기, 기기 연결 방법을 안내합니다.")
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -407,14 +409,16 @@ struct SettingsHub: View {
     @ObservedObject private var model: EditorModel
     @ObservedObject private var device: DeckController
     @State private var navigation: SettingsNavigation
-    /// The kind of deck shown in the section about decks. Never decides what is edited.
+    /// The kind of deck shown in the section about decks. Never decides what is edited, and changes only by a
+    /// choice of the user while the hub is open.
     @State private var deckKind: DeckGrid
     @State private var copyResult: EditorStatus?
     @AppStorage(FirstUseGuide.hiddenKey) private var hidesBanner = false
     @Environment(\.dismiss) private var dismiss
 
-    init(model: EditorModel, device: DeckController, section: SettingsSection = .general, deck: DeckGrid = .mk2) {
-        _deckKind = State(initialValue: deck)
+    /// Without a `deck`, the section about decks starts with the one that suits the edited profile.
+    init(model: EditorModel, device: DeckController, section: SettingsSection = .general, deck: DeckGrid? = nil) {
+        _deckKind = State(initialValue: deck ?? DeviceSettingsChoice.initial(for: model.grid, device: device))
         _model = ObservedObject(wrappedValue: model)
         _device = ObservedObject(wrappedValue: device)
         _navigation = State(initialValue: SettingsNavigation(section))
@@ -422,7 +426,8 @@ struct SettingsHub: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Text("설정 · \(model.profileName)")
+            // The devices are the same for every profile.
+            Text(navigation.section == .deck ? "기기 설정" : "설정 · \(model.profileName)")
                 .font(.title2.bold())
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
@@ -438,18 +443,14 @@ struct SettingsHub: View {
                             .id(model.grid)
                     } else if navigation.section == .deck {
                         VStack(spacing: 0) {
-                            Picker("기기", selection: $deckKind) {
-                                ForEach(DeckGrid.allCases, id: \.self) { kind in
-                                    Text(SettingsSection.deck.title(for: kind)).tag(kind)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
+                            DeviceSettingsList(device: device, selection: Binding(get: { deckKind }, set: {
+                                deckKind = $0
+                                DeviceSettingsChoice.remember($0)
+                            }))
                             .padding([.horizontal, .top], 20)
-                            .accessibilityIdentifier("settings.deck")
                             if deckKind == .d200 {
                                 D200Settings(controller: device.d200Controller, together: device.d200Together,
-                                             facts: factsSection)
+                                             workspace: device.workspace, facts: factsSection)
                             } else {
                                 Form {
                                     deck
@@ -502,7 +503,7 @@ struct SettingsHub: View {
             set: { if let section = $0 { navigation.show(section) } }
         )) {
             ForEach(SettingsSection.allCases) { section in
-                Label(section == .deck ? "기기" : section.title, systemImage: section.symbol).tag(section)
+                Label(section.title, systemImage: section.symbol).tag(section)
             }
         }
         .listStyle(.sidebar)
@@ -633,7 +634,7 @@ struct SettingsHub: View {
         }
         Section("화면") {
             SettingsNote("누름 표시 세기와 기기 화면의 밝기를 정합니다.")
-            openButton("Stream Deck 설정 열기…", .deck)
+            openButton("MK.2 화면 설정…", .deck)
         }
     }
 
@@ -755,13 +756,17 @@ struct SettingsHub: View {
         Section("MK.2 연결하기") {
             LabeledContent("현재 상태", value: device.status)
             SettingsNote("Elgato 앱을 종료한 뒤 버튼을 누르세요. 안내를 보는 것만으로는 연결하지 않습니다.")
+            if device.workspace.assignment(on: .mk2) == nil {
+                SettingsNote(DeviceSettingsRow.unassignedNote(.mk2))
+                ProfileManagerButton()
+            }
             HStack {
                 DeckUSBButton(device: device)
                 Button("시작할 때 자동 연결…") { navigation.show(.startup) }
             }
         }
         Section("D200 연결하기") {
-            SettingsNote("같은 프로필을 그대로 씁니다. 15번 키는 D200에 표시하지 않고 격자 옆 보관함에서 편집합니다.")
+            SettingsNote("‘프로필 관리’에서 지정한 프로필을 씁니다. 15번 키는 D200에 표시하지 않고 격자 옆 보관함에서 편집합니다.")
             SettingsNote(D200Notice.modes)
             Button("D200 설정 보기") {
                 deckKind = .d200

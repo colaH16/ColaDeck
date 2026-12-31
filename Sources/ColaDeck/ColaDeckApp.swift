@@ -20,6 +20,7 @@ struct ColaDeckApp: App {
     var body: some Scene {
         // Here instead of in the window, because the menu bar needs it even if the window never appears.
         let _ = device.menuBar.onOpenEditor { [openWindow] in openWindow(id: "editor") }
+        let _ = device.menuBar.onOpenProfiles { [openWindow] in ProfileManagementWindow.open(with: openWindow) }
 
         Window("ColaDeck", id: "editor") {
             EditorWindow(workspace: device.workspace, device: device)
@@ -27,6 +28,12 @@ struct ColaDeckApp: App {
                 .background(EditorWindowAnchor(menuBar: device.menuBar).frame(width: 0, height: 0))
         }
         .defaultSize(width: 1040, height: 690)
+        .windowResizability(.contentMinSize)
+
+        Window("프로필 관리", id: ProfileManagementWindow.id) {
+            ProfileManagementWindow(device: device)
+        }
+        .defaultSize(width: 660, height: 540)
         .windowResizability(.contentMinSize)
     }
 }

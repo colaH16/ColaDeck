@@ -24,10 +24,13 @@ private final class FakeBus: @unchecked Sendable {
     }
 }
 
-/// Everything around the controller. Time passes only in `run`.
+/// Everything around the controller. Time passes only in `run` and `emit(_:after:)`.
 @MainActor
 private final class Rig {
     var now: TimeInterval = 1000
+    private var holdsPauses = false
+    /// The system uptime before an event of `emit(_:after:)` was sent, until the controller handles that event.
+    private var sending: TimeInterval?
     var session = ConsoleSession.unlocked
     var officialApp = false
     var service = SMAppService.Status.enabled
@@ -90,7 +93,7 @@ private final class Rig {
     private func environment() -> D200Controller.Environment {
         let bus = self.bus
         return D200Controller.Environment(
-            now: { self.now },
+            now: { self.readClock() },
             session: { self.session },
             officialApp: { self.officialApp },
             access: D200Monitoring(appStatus: { self.appAccess }, guardStatus: { self.guardAccess },
@@ -142,7 +145,7 @@ private final class Rig {
             archive: { $0.reduce(Data(), +) },
             pause: { seconds in
                 let end = self.now + seconds
-                while self.now < end { try await Task.sleep(for: .milliseconds(1)) }
+                while self.holdsPauses || self.now < end { try await Task.sleep(for: .milliseconds(1)) }
             },
             observe: { handler in
                 self.notify = handler
@@ -153,6 +156,23 @@ private final class Rig {
     static let black = Data(repeating: UInt8(ascii: "-"), count: D200Controller.keyCount)
 
     func emit(_ event: D200Transport.Event, link: Int? = nil) { emits[link ?? emits.count - 1](event) }
+    /// Sends an event no earlier than `seconds` from now, however long its delivery takes. No pause ends from here
+    /// on, so the event always comes before the next poll and renewal.
+    func emit(_ event: D200Transport.Event, after seconds: TimeInterval) {
+        now += seconds
+        holdsPauses = true
+        sending = ProcessInfo.processInfo.systemUptime
+        emit(event)
+    }
+
+    /// The controller subtracts the real delivery time of an event from the clock. The first reading after
+    /// `emit(_:after:)` is the one for that event, so it includes this time. All others stand still.
+    private func readClock() -> TimeInterval {
+        guard let sending else { return now }
+        self.sending = nil
+        return now + (ProcessInfo.processInfo.systemUptime - sending)
+    }
+
     func send(_ notice: D200Controller.Notice) { notify?(notice) }
     func loseHelper() { lose?() }
 
@@ -203,6 +223,13 @@ private final class Rig {
 private final class SharedProfile {
     var token = 1
     var pressed: [Int] = []
+}
+
+@MainActor
+private final class InputLog {
+    var keys: [Bool] = []
+    var cancels = 0
+    var answers: [Bool] = []
 }
 
 @MainActor
@@ -498,6 +525,74 @@ struct D200ControllerTests {
         rig.controller.disconnect()
         await rig.ended()
         #expect(rig.links == 0 && !rig.log.contains("start"))
+    }
+
+    // MARK: Without a profile
+
+    @Test func deckWithoutAProfileOpensNothing() async {
+        let rig = Rig()
+        rig.controller.isAssigned = false
+        rig.controller.connect()
+        rig.controller.connectNormally()
+        await rig.settle()
+        #expect(rig.log.isEmpty && !rig.controller.busy && !rig.controller.isActive)
+        #expect(rig.controller.status == D200Controller.End.unassigned.text)
+        rig.controller.isAssigned = true
+        await rig.settle()
+        #expect(rig.log.isEmpty && rig.controller.status == D200Controller.End.user.text)
+    }
+
+    @Test func losingTheProfileEndsInputAtOnceAndStaysDisconnected() async {
+        let rig = Rig(), input = InputLog()
+        rig.controller.onNormalInput = { _, down, _, time in
+            input.keys.append(down)
+            rig.controller.confirmHeld(key: 2, started: time) { input.answers.append($0) }
+        }
+        rig.controller.onNormalCancel = { input.cancels += 1 }
+        await rig.start(normal: true)
+        rig.emit(.key(2, true))
+        await rig.until { input.keys == [true] }
+        rig.controller.isAssigned = false
+        #expect(input.cancels == 1 && input.answers == [false] && rig.log.last == "stop")
+        #expect(!rig.controller.normalInputReady && !rig.controller.isShowing)
+        // Assigned again while USB is still being returned.
+        rig.controller.isAssigned = true
+        rig.emit(.key(2, false))
+        await rig.ended()
+        await rig.run(2)
+        #expect(input.keys == [true] && input.cancels == 1 && rig.links == 1)
+        #expect(rig.log == ["acquire", "start", "stop", "release"])
+    }
+
+    @Test func attemptDoesNotOutliveTheProfile() async {
+        let rig = Rig()
+        rig.whileAcquiring = {
+            rig.controller.isAssigned = false
+            rig.controller.isAssigned = true
+        }
+        rig.controller.connectNormally()
+        await rig.until { rig.log.contains("release") }
+        await rig.ended()
+        #expect(rig.links == 0 && rig.log == ["acquire", "release"])
+    }
+
+    @Test(arguments: [false, true])
+    func recoveryDoesNotOutliveTheProfile(isWaiting: Bool) async {
+        let rig = Rig()
+        rig.controller.autoRecover = true
+        await rig.start(normal: true)
+        rig.emit(.failed(0x1000_0003))
+        // Either the guard is just being released, or the recovery already waits for the device.
+        await rig.until { rig.log.last == "release" }
+        if isWaiting {
+            await rig.settle()
+            #expect(rig.controller.isActive)
+        }
+        rig.controller.isAssigned = false
+        rig.controller.isAssigned = true
+        await rig.run(4)
+        #expect(!rig.controller.isActive && rig.links == 1)
+        #expect(rig.log.filter { $0 == "acquire" }.count == 1)
     }
 
     @Test func silentDeviceTimesOut() async {
@@ -1174,13 +1269,14 @@ struct D200NormalTests {
     }
 
     @Test func firstEventAfterASilenceDoesNotHideIt() async {
-        for event in [D200Transport.Event.key(2, false), .keepalive(0)] {
+        // Made only when sent. An old release would be cancelled for its age, not for the silence.
+        let events: [() -> D200Transport.Event] = [{ .key(2, false) }, { .keepalive(0) }]
+        for event in events {
             let (rig, owner) = await start()
             rig.emit(.key(2, true))
             await rig.until { owner.keys.count == 1 }
             // Before the next poll, and while the lease is still valid.
-            rig.now += D200Controller.silenceLimit
-            rig.emit(event)
+            rig.emit(event(), after: D200Controller.silenceLimit)
             await rig.until { owner.cancels == 1 }
             await rig.settle()
             #expect(owner.keys == ["2+[2]"] && owner.cancels == 1 && rig.controller.connected)

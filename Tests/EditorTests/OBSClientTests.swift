@@ -163,7 +163,8 @@ struct OBSClientTests {
 
     // Two replay keys, as on boards that had separate buffer and save keys before v4.
     private func input(_ client: OBSClient, key: Int? = nil, screen: ConsoleSession = .unlocked,
-                       time: TimeInterval = HIDReport.now, continuing: Bool = false) {
+                       time: TimeInterval = HIDReport.now, continuing: Bool = false,
+                       from source: DeckSource = .mk2) {
         let actions: [OBSAction] = [.record, .buffer, .buffer]
         let entries: [Entry?] = actions.map { action in
             var entry = Entry(tile: Tile(title: "OBS", symbol: "video", colorIndex: 0), visible: true)
@@ -171,7 +172,8 @@ struct OBSClientTests {
             return entry
         }
         let keys = Set([key].compactMap { $0 })
-        client.input(down: continuing ? [] : keys, held: keys, entries: entries, screen: screen, time: time)
+        client.input(down: continuing ? [] : keys, held: keys, entries: entries, screen: screen, time: time,
+                     from: source)
     }
 
     private func waitForOutputs(_ client: OBSClient) async throws {
@@ -789,6 +791,123 @@ struct OBSClientTests {
         #expect(third)
         try await waitUntil { host.first.controls.count == 2 && !client.state.recordBusy }
         #expect(sent == [Sent(key: 4, started: pressed)])
+    }
+
+    // MARK: Two decks
+
+    /// Holds back the answer to the status check of the command that `start` asks for, and returns it.
+    private func pend(_ status: OBSRequest, on host: ClientTestHost, _ start: () -> Void) async throws -> OBSMessage {
+        host.first.deferredResponse = nil
+        host.first.deferredStatus = status
+        start()
+        try await waitUntil { host.first.deferredResponse != nil }
+        host.first.deferredStatus = nil
+        return try #require(host.first.deferredResponse)
+    }
+
+    // The MK.2 waits for the recording and the D200, which was used last, for the replay buffer.
+    @Test(arguments: [false, true], [false, true])
+    func cancellingOneDeckKeepsTheCommandOfTheOther(cancelsLast: Bool, resettingFrame: Bool) async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        var sent: [Sent] = []
+        client.onRequestSent = { sent.append(Sent(key: $0, started: $1)) }
+        let start = HIDReport.now
+        let record = try await pend(.recordStatus, on: host) {
+            input(client, key: 0, time: start)
+            input(client, time: start + 0.1)
+        }
+        let buffer = try await pend(.bufferStatus, on: host) {
+            input(client, key: 1, time: start + 0.2, from: .d200(0))
+            input(client, time: start + 0.3, from: .d200(0))
+        }
+        #expect(client.state.recordBusy && client.state.bufferBusy)
+
+        let source: DeckSource = cancelsLast ? .d200(0) : .mk2
+        if resettingFrame { client.resetFrame(from: source) } else { client.cancelInput(from: source) }
+        #expect(client.state.recordBusy == cancelsLast && client.state.bufferBusy == !cancelsLast)
+
+        host.first.emit(record)
+        host.first.emit(buffer)
+        try await waitUntil { !sent.isEmpty && !client.state.recordBusy && !client.state.bufferBusy }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(host.first.controls == [cancelsLast ? .split : .saveReplay])
+        #expect(sent == [cancelsLast ? Sent(key: 0, started: start) : Sent(key: 1, started: start + 0.2)])
+    }
+
+    @Test func cancellingADeckEndsAllItsPendingCommands() async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        let targets = client.targets(at: HIDReport.now, screen: .unlocked)
+        let recordTarget = try #require(targets.record), bufferTarget = try #require(targets.buffer)
+        let record = try await pend(.recordStatus, on: host) {
+            _ = client.runShort(.record, expecting: recordTarget, screen: .unlocked, from: .d200(1))
+        }
+        let buffer = try await pend(.bufferStatus, on: host) {
+            _ = client.runShort(.buffer, expecting: bufferTarget, screen: .unlocked, from: .d200(1))
+        }
+        // Neither the other D200 nor the MK.2 has started anything.
+        client.cancelInput(from: .d200(0))
+        client.cancelInput(from: .mk2)
+        #expect(client.state.recordBusy && client.state.bufferBusy)
+        client.cancelInput(from: .d200(1))
+        #expect(!client.state.recordBusy && !client.state.bufferBusy)
+        host.first.emit(record)
+        host.first.emit(buffer)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(host.first.controls.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func pendingCommandAndHeldKeyOfTwoDecksEndSeparately(cancelsPress: Bool) async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        let start = HIDReport.now
+        let buffer = try await pend(.bufferStatus, on: host) {
+            input(client, key: 1, time: start)
+            input(client, time: start + 0.1)
+        }
+        input(client, key: 0, time: start + 0.2, from: .d200(0))
+        #expect(client.hasPress && client.state.bufferBusy)
+
+        client.resetFrame(from: cancelsPress ? .d200(0) : .mk2)
+        #expect(client.hasPress == !cancelsPress && client.state.bufferBusy == cancelsPress)
+        host.first.emit(buffer)
+        input(client, time: start + 0.3, from: .d200(0))
+        try await waitUntil {
+            !host.first.controls.isEmpty && !client.state.recordBusy && !client.state.bufferBusy
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(host.first.controls == [cancelsPress ? .saveReplay : .split])
+    }
+
+    // One deck can still show its locked frame after the console was unlocked.
+    @Test func lockedFrameOfOneDeckKeepsTheCommandOfTheOther() async throws {
+        let host = ClientTestHost()
+        let client = host.client()
+        defer { client.disconnect() }
+        connect(client)
+        try await waitForOutputs(client)
+        let start = HIDReport.now
+        let buffer = try await pend(.bufferStatus, on: host) {
+            input(client, key: 1, time: start, from: .d200(0))
+            input(client, time: start + 0.1, from: .d200(0))
+        }
+        input(client, key: 0, screen: .locked, time: start + 0.2)
+        input(client, screen: .locked, time: start + 0.3)
+        #expect(!client.hasPress && client.state.bufferBusy)
+        host.first.emit(buffer)
+        try await waitUntil { !host.first.controls.isEmpty && !client.state.bufferBusy }
+        #expect(host.first.controls == [.saveReplay])
     }
 
     enum HoldEnd: CaseIterable, Sendable { case timeout, cancelled, externalChange }

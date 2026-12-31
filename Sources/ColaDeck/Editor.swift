@@ -119,13 +119,7 @@ struct Editor: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            EditorHeader(model: model, device: device)
-            if device.brightnessFailed {
-                BrightnessWarning()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 10)
-            }
+            EditorHeader(model: model, device: device, workspace: device.workspace)
             if let diagnostic = model.diagnostic {
                 Divider()
                 BoardFailureView(model: model, diagnostic: diagnostic, device: device)
@@ -265,8 +259,8 @@ struct TimingComparisonSheet: View {
 // MARK: - Header
 
 private enum SettingsSheet: Hashable, Identifiable {
-    /// The deck matters only to the section about decks.
-    case hub(SettingsSection, deck: DeckGrid = .mk2)
+    /// The deck matters only to the section about decks. Nil leaves the choice to the hub.
+    case hub(SettingsSection, deck: DeckGrid? = nil)
     case lockPreview, permissions
     var id: Self { self }
 }
@@ -278,8 +272,17 @@ private struct EditorHeader: View {
     @AppStorage(FirstUseGuide.hiddenKey) private var hidesFirstUse = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
+    @ObservedObject var workspace: EditorWorkspace
 
-    private var needsAccessibility: Bool { AccessibilitySettings.isNeeded(for: device.status) }
+    /// Only of the devices that use this profile. Those of another one are in the device settings.
+    private var deviceControls: EditorDeviceControls {
+        EditorDeviceControls(assigned: workspace.assignedKinds(to: model.grid))
+    }
+
+    /// `device.status` is that of the MK.2.
+    private var needsAccessibility: Bool {
+        deviceControls.showsMK2 && AccessibilitySettings.isNeeded(for: device.status)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -293,10 +296,18 @@ private struct EditorHeader: View {
                 .padding(.horizontal, 18)
                 .padding(.bottom, 10)
             }
-            D200HeaderRow(controller: device.d200Controller) { settings = .hub(.deck, deck: .d200) }
+            D200HeaderRow(controller: device.d200Controller, controls: deviceControls) {
+                settings = .hub(.deck, deck: .d200)
+            }
             // The examples are in this profile only.
             if model.grid == .mk2, FirstUseGuide.offersBanner(isHidden: hidesFirstUse, isProtected: model.isProtected) {
                 FirstUseBanner(onOpen: { settings = .hub(.firstUse) }, onSkip: { hidesFirstUse = true })
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 10)
+            }
+            if deviceControls.showsMK2, device.brightnessFailed {
+                BrightnessWarning()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18)
                     .padding(.bottom, 10)
             }
@@ -336,12 +347,17 @@ private struct EditorHeader: View {
             .font(.system(size: 16, weight: .semibold))
             .lineLimit(1)
             .fixedSize()
-            ProfileMenu(workspace: device.workspace, model: model)
-            if !needsAccessibility { statusText }
-            if let key = device.pressed.min() {
-                Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
+            ProfileMenu(workspace: workspace, model: model)
+            if deviceControls.showsMK2 {
+                if !needsAccessibility { statusText }
+                if let key = device.pressed.min() {
+                    Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
+                }
+                DeckUSBButton(device: device)
+            } else if deviceControls.isEmpty {
+                Text("사용하는 기기 없음").foregroundStyle(.secondary).lineLimit(1)
+                ProfileManagerButton(title: "기기 지정…").fixedSize()
             }
-            DeckUSBButton(device: device)
             Spacer()
             settingsMenu
             // Keep the inspector mounted so even a partially chosen action survives a preview.
@@ -364,11 +380,9 @@ private struct EditorHeader: View {
         Menu {
             ForEach(SettingsSection.allCases) { section in
                 Button(section.menuTitle) { settings = .hub(section) }
-                if section == .deck {
-                    Button(section.menuTitle(for: .d200)) { settings = .hub(section, deck: .d200) }
-                }
             }
             Divider()
+            ProfileManagerButton()
             Button(AccessibilitySettings.title) { accessibilityFailed = !AccessibilitySettings.open() }
         } label: {
             Label("설정", systemImage: "gearshape")

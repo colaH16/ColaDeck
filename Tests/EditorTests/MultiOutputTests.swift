@@ -372,6 +372,10 @@ struct MultiOutputTests {
         try await host.waitUntil { !host.wire.heldReads.isEmpty }
         host.client.resetFrame()
         host.client.cancelInput()
+        for source in [DeckSource.mk2, .d200(0)] {
+            host.client.resetFrame(from: source)
+            host.client.cancelInput(from: source)
+        }
         host.wire.releaseReads()
         let result = await task.value
         #expect(result == .done && host.wire.controls == [.startRecord])

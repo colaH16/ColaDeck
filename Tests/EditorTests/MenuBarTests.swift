@@ -14,6 +14,7 @@ private final class Calls {
     var pairs = MenuBarController.Pairs()
     var result = MenuBarController.D200Result(profile: .d200, isUsable: true)
     var accepts = true
+    var isD200Assigned = false
     var whileAsking: () -> Void = {}
 
     func controller() -> MenuBarController {
@@ -363,6 +364,76 @@ struct MenuBarTests {
         menuBar.refresh()
         menuBar.toggleDevice()
         #expect(calls.log == ["stop recovery"])
+    }
+
+    // MARK: Decks without a profile
+
+    @Test func unassignedStreamDeckCannotBeConnected() {
+        let calls = Calls(), menuBar = calls.controller(), items = menuBar.menu.items
+        menuBar.followPairs({ calls.pairs }, connectMK2: { calls.log.append("both MK.2") }, connectD200: {},
+                            disconnectD200: {})
+        calls.d200.isHelperReady = true
+        calls.device.isAssigned = false
+        // Even before the menu has been redrawn.
+        menuBar.toggleDevice()
+        menuBar.connectBothMK2()
+        menuBar.refresh()
+        menuBar.toggleDevice()
+        menuBar.connectBothMK2()
+        #expect(calls.log.isEmpty && !items[2].isEnabled && !menuBar.bothMK2Line.isEnabled)
+        #expect(items[1].title == "USB 연결 안 됨 · 지정한 프로필 없음")
+        // The D200 has its own profile.
+        #expect(items[7].isEnabled && menuBar.d200DiagnosticLine.isEnabled)
+
+        calls.device.isAssigned = true
+        menuBar.refresh()
+        menuBar.toggleDevice()
+        #expect(calls.log == ["toggle"] && items[1].title == "USB 연결 안 됨")
+    }
+
+    @Test func unassignedD200CanOnlyBeDisconnected() {
+        let calls = Calls(), menuBar = calls.controller(), items = menuBar.menu.items
+        calls.d200.isHelperReady = true
+        menuBar.followD200Assignment { calls.isD200Assigned }
+        menuBar.toggleD200()
+        menuBar.diagnoseD200()
+        // Not even the warning appears.
+        #expect(calls.log.isEmpty && !items[7].isEnabled && !menuBar.d200DiagnosticLine.isEnabled)
+        #expect(items[6].title == "D200 · 연결 안 됨 · 지정한 프로필 없음" && items[2].isEnabled)
+
+        calls.isD200Assigned = true
+        menuBar.refresh()
+        #expect(items[7].isEnabled && items[6].title == "D200 · 연결 안 됨")
+        calls.whileAsking = { calls.isD200Assigned = false }
+        menuBar.toggleD200()
+        #expect(calls.log == ["activate", "confirm D200"])
+
+        calls.log = []
+        calls.d200.isConnected = true
+        menuBar.refresh()
+        menuBar.toggleD200()
+        #expect(calls.log == ["disconnect D200"])
+    }
+
+    @Test func profilesHaveOneCommandOfTheirOwn() {
+        let calls = Calls(), menuBar = calls.controller()
+        // The scene can pass its window more than once.
+        menuBar.onOpenProfiles { calls.log.append("old window") }
+        menuBar.onOpenProfiles { calls.log.append("profiles") }
+        #expect(menuBar.menu.items.filter { $0.title == "프로필 관리…" }.count == 1)
+        #expect(menuBar.menu.index(of: menuBar.profilesLine) == 1 && menuBar.profilesLine.isEnabled)
+        menuBar.openProfiles()
+        #expect(calls.log == ["activate", "profiles"])
+        calls.mayShow = false
+        menuBar.openProfiles()
+        #expect(calls.log == ["activate", "profiles", "activate"])
+    }
+
+    @Test func decksWithoutAProfileShareNothing() {
+        #expect(!DeckAssignments().isShared)
+        #expect(!DeckAssignments(mk2: .mk2).isShared && !DeckAssignments(d200: .mk2).isShared)
+        #expect(!DeckAssignments(mk2: .mk2, d200: .d200).isShared)
+        #expect(DeckAssignments(mk2: .d200, d200: .d200).isShared)
     }
 
     @Test func menuDoesNotKeepItsOwnerAlive() {

@@ -126,7 +126,7 @@ struct StreamDeckSettings: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Text("Stream Deck 설정")
+            Text("MK.2 화면 설정")
                 .font(.title2.bold())
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding([.horizontal, .top], 20)

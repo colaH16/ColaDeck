@@ -105,6 +105,16 @@ final class D200Together: ObservableObject {
     func use(_ editor: EditorModel) { [first, second].forEach { $0.use(editor) } }
     func refresh() { [first, second].forEach { $0.refresh() } }
 
+    /// Both share one assignment. Without a profile, both are returned and a search on its way is worthless,
+    /// even if a profile is assigned again before it ends.
+    func setAssigned(_ isAssigned: Bool) {
+        if !isAssigned {
+            phase = .idle
+            notice = nil
+        }
+        [first, second].forEach { $0.isAssigned = isAssigned }
+    }
+
     /// At least one of them.
     var isConnected: Bool { first.isOwnConnected || second.isOwnConnected }
     /// Sends the new value before it is stored, starting with the current one.
@@ -116,7 +126,8 @@ final class D200Together: ObservableObject {
 
     var isActive: Bool { phase != .idle || second.isActive }
     var canConnect: Bool {
-        phase == .idle && [first, second].allSatisfy { !$0.isActive && !$0.busy } && first.serviceStatus == .enabled
+        phase == .idle && [first, second].allSatisfy { $0.isAssigned && !$0.isActive && !$0.busy }
+            && first.serviceStatus == .enabled
     }
     /// For the menu, next to the status of the first device.
     var status: String? { second.isActive ? second.status : notice }

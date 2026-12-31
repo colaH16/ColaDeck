@@ -173,13 +173,15 @@ enum D200Helper {
 
 // MARK: - Editor header
 
-/// Takes no space for users without a D200.
+/// Takes no space for profiles without a D200.
 struct D200HeaderRow: View {
     @ObservedObject var controller: D200Controller
+    let controls: EditorDeviceControls
     let onOpenSettings: () -> Void
 
     var body: some View {
-        if controller.connected || controller.busy || D200Helper.isRegistered(controller.serviceStatus) {
+        if controls.showsD200Row(isInUse: controller.connected || controller.busy
+                                     || D200Helper.isRegistered(controller.serviceStatus)) {
             HStack(spacing: 12) {
                 D200HeaderStatus(controller: controller, onOpenSettings: onOpenSettings)
                 Spacer(minLength: 0)
@@ -208,8 +210,9 @@ struct D200HeaderStatus: View {
             .accessibilityLabel("D200 연결 상태")
             .accessibilityValue(link.menuTitle)
             .accessibilityIdentifier("d200.status")
-        Button("D200 설정…", action: onOpenSettings)
+        Button("기기 설정…", action: onOpenSettings)
             .fixedSize()
+            .accessibilityLabel("D200 기기 설정")
             .help("D200 헬퍼, 연결과 진단을 엽니다. 창을 열어도 연결하지 않습니다.")
             .accessibilityIdentifier("d200.settings")
     }
@@ -217,18 +220,21 @@ struct D200HeaderStatus: View {
 
 // MARK: - Settings
 
-/// The device section of the settings hub while the D200 is being edited. Opening it only reads the helper status.
+/// The device section of the settings hub while the D200 is chosen there. Opening it only reads the helper status.
 @MainActor
 struct D200Settings<Facts: View>: View {
     @ObservedObject private var controller: D200Controller
+    /// Without an assigned profile, nothing here connects. Everything else stays available.
+    @ObservedObject private var workspace: EditorWorkspace
     private let facts: Facts
     let together: D200Together
     @State private var confirmsRegistration = false
     @State private var confirmsRemoval = false
 
     /// `controller` is the first one of `together`.
-    init(controller: D200Controller, together: D200Together, facts: Facts) {
+    init(controller: D200Controller, together: D200Together, workspace: EditorWorkspace, facts: Facts) {
         _controller = ObservedObject(wrappedValue: controller)
+        _workspace = ObservedObject(wrappedValue: workspace)
         self.together = together
         self.facts = facts
     }
@@ -236,7 +242,7 @@ struct D200Settings<Facts: View>: View {
     var body: some View {
         Form {
             connection
-            D200PairSection(together: together, controller: controller)
+            D200PairSection(together: together, controller: controller, workspace: workspace)
             helper
             recovery
             D200DiagnosticsView(diagnostics: controller.diagnostics)
@@ -274,10 +280,12 @@ struct D200Settings<Facts: View>: View {
                 .accessibilityIdentifier("d200.command")
                 SettingsNote(D200LinkMode.changeNote)
             }
-            D200ModeButtons(isPair: false, isEnabled: link.canConnect,
+            let isAssigned = workspace.assignment(on: .d200) != nil
+            D200ModeButtons(isPair: false, isEnabled: link.canConnect && isAssigned,
                             hint: link.isConnected ? D200LinkMode.changeNote
+                                : !isAssigned ? DeviceSettingsRow.unassignedNote(.d200)
                                 : link.isHelperReady ? "" : "먼저 헬퍼를 등록하고 승인하세요.") { mode in
-                guard D200Link(controller).canConnect else { return }
+                guard D200Link(controller).canConnect, workspace.assignment(on: .d200) != nil else { return }
                 switch mode {
                 case .normal: controller.connectNormally()
                 case .diagnostic: controller.connect()
@@ -388,8 +396,10 @@ private struct D200PairSection: View {
     @ObservedObject var together: D200Together
     /// The first one. Also tells about changes of the second one.
     @ObservedObject var controller: D200Controller
+    @ObservedObject var workspace: EditorWorkspace
 
     var body: some View {
+        let isAssigned = workspace.assignment(on: .d200) != nil
         Section("D200 두 대") {
             if let status = together.status { LabeledContent("두 번째 D200", value: status) }
             if together.isActive {
@@ -398,15 +408,16 @@ private struct D200PairSection: View {
                 }
                 .accessibilityIdentifier("d200.pair.disconnect")
             }
-            D200ModeButtons(isPair: true, isEnabled: together.canConnect,
-                            hint: together.isActive || controller.canDisconnect ? D200LinkMode.changeNote : "") { mode in
-                guard together.canConnect else { return }
+            D200ModeButtons(isPair: true, isEnabled: together.canConnect && isAssigned,
+                            hint: together.isActive || controller.canDisconnect ? D200LinkMode.changeNote
+                                : isAssigned ? "" : DeviceSettingsRow.unassignedNote(.d200)) { mode in
+                guard together.canConnect, workspace.assignment(on: .d200) != nil else { return }
                 switch mode {
                 case .normal: together.connectNormally()
                 case .diagnostic: together.connect()
                 }
             }
-            SettingsNote("두 대는 같은 방식으로 함께 연결합니다. 끊겨도 자동으로 다시 연결하지 않습니다.")
+            SettingsNote("두 대는 같은 프로필을 쓰며 같은 방식으로 함께 연결합니다. 끊겨도 자동으로 다시 연결하지 않습니다.")
         }
     }
 }

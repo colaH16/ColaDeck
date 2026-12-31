@@ -43,6 +43,10 @@ final class OBSClient: ObservableObject {
     }
     /// Presses whose command still waits for its status check. An output has one action at a time.
     private var origins: [OBSRequest: Origin] = [:]
+    /// The deck whose key asked for the pending command of an output. Two decks can wait at the same time.
+    private var pendingSources: [OBSAction: DeckSource] = [:]
+    /// The deck of the current press, or of the last one, which any hint left belongs to.
+    private var inputSource: DeckSource?
     /// Called once per press after its command was written to the socket, never for a status read.
     /// Two outputs may report out of order, so compare the time with the current press.
     var onRequestSent: ((Int, TimeInterval) -> Void)?
@@ -340,28 +344,68 @@ final class OBSClient: ObservableObject {
         cancelInput()
     }
 
-    func cancelInput() {
-        let pending = state.recordBusy || state.bufferBusy || keys.hasPress || keys.hint != nil
-        hold?.cancel()
-        hold = nil
-        pendingStops.removeAll()
-        origins.removeAll()
-        keys.cancel()
-        onFeedback?(nil)
-        state.cancelPendingActions()
+    /// Like `resetFrame`, but only for this deck. A key held on another one keeps its press.
+    func resetFrame(from source: DeckSource) {
+        if !hasPress || inputSource == source {
+            physicalDown = false
+            waitForRelease = false
+        }
+        cancelInput(from: source)
+    }
+
+    func cancelInput() { cancel(record: true, buffer: true, press: true) }
+
+    /// Like `cancelInput`, but only for what this deck has started.
+    func cancelInput(from source: DeckSource) {
+        let isIdle = !hasPress && !state.recordBusy && !state.bufferBusy
+        cancel(record: pendingSources[.record] == source, buffer: pendingSources[.buffer] == source,
+               press: isIdle || inputSource == nil || inputSource == source)
+    }
+
+    private func cancel(record: Bool, buffer: Bool, press: Bool) {
+        let pending = (record && state.recordBusy) || (buffer && state.bufferBusy)
+            || (press && (keys.hasPress || keys.hint != nil))
+        if record { forgetPending(.record) }
+        if buffer { forgetPending(.buffer) }
+        if press {
+            hold?.cancel()
+            hold = nil
+            keys.cancel()
+            onFeedback?(nil)
+        }
+        state.cancelPendingActions(record: record, buffer: buffer)
         if pending { scheduleDisplay() }
     }
 
+    private static func requests(of output: OBSAction) -> [OBSRequest] {
+        switch output {
+        case .launch: []
+        case .record: [.startRecord, .stopRecord, .split]
+        case .buffer: [.startBuffer, .stopBuffer, .saveReplay]
+        }
+    }
+
+    /// Drops what is known about the key behind the command of this output.
+    private func forgetPending(_ output: OBSAction) {
+        pendingSources[output] = nil
+        for request in Self.requests(of: output) {
+            pendingStops[request] = nil
+            origins[request] = nil
+        }
+    }
+
     /// `commonTiming` and `settings` belong to the board and apply to a press that starts here.
+    /// While a press is held, only reports of its own deck may arrive here.
     func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], screen: ConsoleSession, time: TimeInterval,
                wasClear: Bool = false, commonTiming: Bool = false,
-               settings: LongPressSettings = LongPressSettings()) {
+               settings: LongPressSettings = LongPressSettings(), from source: DeckSource = .mk2) {
         physicalDown = !held.isEmpty
         // A key-up may have arrived during a frame repaint and been consumed by the worker.
         if !physicalDown || wasClear { waitForRelease = false }
         guard screen == .unlocked, ready, let wire = connection, !waitForRelease, unlocked else {
             waitForRelease = physicalDown
-            cancelInput()
+            // The frame of one deck can lag behind the console, which says nothing about the others.
+            if ready, unlocked { cancelInput(from: source) } else { cancelInput() }
             return
         }
         // The HID event may already have been queued when an external output changed.
@@ -373,7 +417,10 @@ final class OBSClient: ObservableObject {
         let previousHint = keys.hint
         let request = keys.input(down: down, held: held, entries: entries, state: state,
                                  commonTiming: commonTiming, settings: settings, now: time)
-        if !wasHeld, let timing = keys.pressTiming { scheduleHold(time, timing: timing, through: wire) }
+        if !wasHeld, let timing = keys.pressTiming {
+            inputSource = source
+            scheduleHold(time, timing: timing, through: wire)
+        }
         if let origin, previousHint != keys.hint || !hasPress {
             updateFeedback(origin.key)
         }
@@ -392,6 +439,8 @@ final class OBSClient: ObservableObject {
         let queries = state.perform(request, now: now)
         // Without a query the request was refused here and nothing will be sent.
         if !queries.isEmpty {
+            // The deck may lose `inputSource` to another one before the status check ends.
+            pendingSources[Self.requests(of: .record).contains(request) ? .record : .buffer] = inputSource
             origins[request] = origin
             if request == .stopRecord || request == .stopBuffer { pendingStops[request] = origin?.key }
         }
@@ -496,9 +545,10 @@ final class OBSClient: ObservableObject {
     /// Refused unless both the frame's session `screen` and the console are unlocked.
     @discardableResult
     func runShort(_ action: OBSAction, expecting target: OBSKeys.Target, screen: ConsoleSession,
-                  key: Int? = nil, started: TimeInterval? = nil) -> Bool {
+                  key: Int? = nil, started: TimeInterval? = nil, from source: DeckSource = .mk2) -> Bool {
         guard screen == .unlocked, ready, unlocked, !hasPress, let wire = connection,
               OBSKeys.target(of: action, in: OBSKeys.Snapshot(state)) == target else { return false }
+        inputSource = source
         guard let request = target.output.shortRequest else {
             keys.showPaused()
             scheduleDisplay()
@@ -586,14 +636,8 @@ final class OBSClient: ObservableObject {
             if keys.hasPress { onFeedback?(nil) }
             keys.cancel()
         }
-        if !state.recordBusy {
-            pendingStops[.stopRecord] = nil
-            for request in [OBSRequest.startRecord, .stopRecord, .split] { origins[request] = nil }
-        }
-        if !state.bufferBusy {
-            pendingStops[.stopBuffer] = nil
-            for request in [OBSRequest.startBuffer, .stopBuffer, .saveReplay] { origins[request] = nil }
-        }
+        if !state.recordBusy { forgetPending(.record) }
+        if !state.bufferBusy { forgetPending(.buffer) }
         let badgeChanged = previous.recordBadge != state.recordBadge || previous.bufferBadge != state.bufferBadge
         guard badgeChanged || previous.ready != ready || recordChanged || bufferChanged ||
               previous.recordNotice != state.recordNotice ||

@@ -619,9 +619,9 @@ struct OBSState {
         }
     }
 
-    mutating func cancelPendingActions() {
-        recordLane.cancelUnsent()
-        bufferLane.cancelUnsent()
+    mutating func cancelPendingActions(record: Bool = true, buffer: Bool = true) {
+        if record { recordLane.cancelUnsent() }
+        if buffer { bufferLane.cancelUnsent() }
     }
 
     private mutating func receiveVersion(

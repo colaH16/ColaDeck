@@ -19,8 +19,17 @@ final class EditorWorkspace: ObservableObject {
     let savedDates: [ProfileID: Date]
     /// Everything saved on this Mac, even if it is damaged, and what the user has opened since the launch.
     @Published private(set) var profiles: [ProfileID]
-    @Published private var decks: [DeckID: ProfileID] = [:]
-    /// Called after another profile became active on a deck.
+    private struct Decks: Equatable {
+        /// Has both kinds after the launch. An unassigned deck keeps its last profile here as the fallback.
+        var profiles: [DeckID: ProfileID] = [:]
+        var unassigned: Set<DeckGrid> = []
+    }
+
+    /// Always replaced as a whole, so that nobody sees a part of a change.
+    @Published private var decks = Decks()
+    /// The decks last reported to `showGeometry`.
+    private var connected: [DeckID] = []
+    /// Called after another profile became active on a deck, or a deck was left without one.
     var onActivation: (() -> Void)?
     private let preferences: ProfilePreferences
     /// An editor was on screen since the launch.
@@ -49,13 +58,25 @@ final class EditorWorkspace: ObservableObject {
         mk2 = EditorModel(store: stores[.mk2]!, confirmPageExposure: confirmPageExposure)
         d200 = EditorModel(store: stores[.d200]!, confirmPageExposure: confirmPageExposure)
         // Two saved profiles stay with the deck each was made for. A single one is used everywhere.
+        var launched = Decks()
         for deck in [DeckID.mk2, .d200] {
-            let active = usable(preferences.profile(on: deck)) ?? usable(deck.kind) ?? first
-            decks[deck] = active
+            let choice = preferences.choice(on: deck)
+            guard choice != .unassigned else {
+                launched.unassigned.insert(deck.kind)
+                launched.profiles[deck] = usable(deck.kind) ?? first
+                continue
+            }
+            let kept = preferences.profile(on: deck)
+            let active = (preferences.isManaged ? kept : usable(kept)) ?? usable(deck.kind) ?? first
+            launched.profiles[deck] = active
+            // An assigned profile that was never saved still exists.
+            reveal(active)
             // Kept from now on, so that a second profile saved later does not take over a deck by itself.
             // Nothing is kept before the first choice.
             if !saved.isEmpty, !isOpen { preferences.setProfile(active, on: deck) }
         }
+        decks = launched
+        showGeometry(of: [])
         mk2.linkClipboard(with: d200)
         for model in models {
             model.profileName = preferences.name(model.grid)
@@ -81,8 +102,8 @@ final class EditorWorkspace: ObservableObject {
     /// the same session must not take over a deck at the next launch either.
     private func keepDecks() {
         guard !needsChoice else { return }
-        for deck in [DeckID.mk2, .d200] where preferences.profile(on: deck) == nil {
-            preferences.setProfile(profile(on: deck), on: deck)
+        for deck in [DeckID.mk2, .d200] where preferences.choice(on: deck) == nil {
+            if let active = assignment(on: deck) { preferences.setProfile(active, on: deck) }
         }
     }
 
@@ -146,40 +167,117 @@ final class EditorWorkspace: ObservableObject {
 
     // MARK: Decks
 
-    /// The active profile of a deck. An unknown instance uses that of its kind.
+    /// The profile that a deck may run, or nil if the user took every profile off its kind.
+    func assignment(on deck: DeckID) -> ProfileID? {
+        decks.unassigned.contains(deck.kind) ? nil : profile(on: deck)
+    }
+
+    /// The kinds of decks that use the profile, connected or not.
+    func assignedKinds(to id: ProfileID) -> [DeckGrid] {
+        DeckGrid.allCases.filter { assignment(on: DeckID(kind: $0)) == id }
+    }
+
+    /// The active profile of a deck. An unknown instance uses that of its kind. An unassigned deck still has a
+    /// fallback here, so ask `assignment` before anything runs.
     func profile(on deck: DeckID) -> ProfileID {
-        if let active = decks[deck] { return active }
-        // Instances are not known at launch, so their choice is looked up here.
-        if deck.instance != nil, let kept = preferences.profile(on: deck), profiles.contains(kept) { return kept }
-        return decks[DeckID(kind: deck.kind)] ?? selected
+        if deck.instance != nil, !decks.unassigned.contains(deck.kind) {
+            if let active = decks.profiles[deck] { return active }
+            // Instances are not known at launch, so their choice is looked up here.
+            if let kept = preferences.profile(on: deck), profiles.contains(kept) { return kept }
+        }
+        return decks.profiles[DeckID(kind: deck.kind)] ?? selected
     }
 
     func model(on deck: DeckID) -> EditorModel { model(profile(on: deck)) }
 
+    private func canActivate(_ id: ProfileID) -> Bool { !model(id).isProtected && model(id).diagnostic == nil }
+
     /// Shows the profile on these decks from now on, connected or not. Never connects one.
     @discardableResult
     func activate(_ id: ProfileID, on targets: [DeckID]) -> Bool {
-        guard !model(id).isProtected, model(id).diagnostic == nil else { return false }
-        let changed = targets.filter { profile(on: $0) != id }
+        guard canActivate(id) else { return false }
+        // An instance cannot be in use while its kind is not, so that gets the profile instead.
+        let changed = targets.map { decks.unassigned.contains($0.kind) ? DeckID(kind: $0.kind) : $0 }
+            .filter { assignment(on: $0) != id }
+        guard !changed.isEmpty else { return true }
+        var next = decks
         for deck in changed {
-            decks[deck] = id
+            next.profiles[deck] = id
+            next.unassigned.remove(deck.kind)
             preferences.setProfile(id, on: deck)
         }
-        if !changed.isEmpty { onActivation?() }
+        replaceDecks(with: next)
+        onActivation?()
         return true
     }
 
     @discardableResult
     func activate(_ id: ProfileID, on deck: DeckID) -> Bool { activate(id, on: [deck]) }
 
-    /// Draws each profile like the connected decks that use it. The one with all fifteen keys wins, and a
-    /// profile keeps its last look once no deck is left.
-    func showGeometry(of connected: [DeckID]) {
-        for model in models {
-            let kinds = connected.filter { profile(on: $0) == model.grid }.map(\.kind)
-            guard let kind = kinds.contains(.mk2) ? DeckGrid.mk2 : kinds.first else { continue }
-            if model.geometry != kind { model.geometry = kind }
+    /// Applies the names of all visible profiles and the profiles of all decks at once. A kind that is missing
+    /// in `assignments` is left without a profile, and all decks of a kind share one. Never connects a deck,
+    /// writes a board or touches unsaved input.
+    ///
+    /// Returns false, with everything as it was, if `names` is not about exactly the visible profiles, a name
+    /// is empty or used twice, or a deck would newly get a profile that is unknown or has no usable board.
+    @discardableResult
+    func applyManagement(names: [ProfileID: String], assignments: [DeckID: ProfileID]) -> Bool {
+        let cleaned = names.compactMapValues(ProfilePreferences.cleaned)
+        guard Set(names.keys) == Set(profiles), cleaned.count == names.count else { return false }
+        // Like `rename`, also compares with a profile that is not visible yet.
+        guard Set(models.map { cleaned[$0.grid] ?? $0.profileName }).count == models.count else { return false }
+        guard assignments.allSatisfy({ deck, id in
+            deck.instance == nil && profiles.contains(id) && (assignment(on: deck) == id || canActivate(id))
+        }) else { return false }
+
+        let hadInstances = preferences.forgetInstances()
+        var next = Decks()
+        for deck in [DeckID.mk2, .d200] {
+            next.profiles[deck] = assignments[deck] ?? profile(on: deck)
+            if let id = assignments[deck] {
+                preferences.setProfile(id, on: deck)
+            } else {
+                next.unassigned.insert(deck.kind)
+                preferences.setUnassigned(deck.kind)
+            }
         }
+        preferences.setManaged()
+        for (id, name) in cleaned where model(id).profileName != name {
+            model(id).profileName = name
+            preferences.setName(name, for: id)
+        }
+        guard next != decks || hadInstances else { return true }
+        replaceDecks(with: next)
+        onActivation?()
+        return true
+    }
+
+    private func replaceDecks(with next: Decks) {
+        let before = models.map { assignedKinds(to: $0.grid) }
+        decks = next
+        for (model, kinds) in zip(models, before) {
+            // Without a single answer, a changed profile looks as it will after a restart.
+            let fallback = assignedKinds(to: model.grid) == kinds ? model.geometry : model.grid
+            arrange(model, as: deckGeometry(of: model.grid) ?? fallback)
+        }
+    }
+
+    /// Draws each profile like the connected decks that use it. The one with all fifteen keys wins. While none
+    /// is connected, the only kind it is assigned to decides, and otherwise it keeps its last look.
+    func showGeometry(of connected: [DeckID]) {
+        self.connected = connected
+        for model in models { arrange(model, as: deckGeometry(of: model.grid) ?? model.geometry) }
+    }
+
+    private func deckGeometry(of id: ProfileID) -> DeckGrid? {
+        let active = connected.filter { assignment(on: $0) == id }.map(\.kind)
+        if let first = active.first { return active.contains(.mk2) ? .mk2 : first }
+        let assigned = assignedKinds(to: id)
+        return assigned.count == 1 ? assigned.first : nil
+    }
+
+    private func arrange(_ model: EditorModel, as kind: DeckGrid) {
+        if model.geometry != kind { model.geometry = kind }
     }
 }
 
@@ -221,12 +319,11 @@ struct EditorWindow: View {
 
 // MARK: - Choosing a profile
 
-/// Chooses the profile to edit and the decks that use it. Neither depends on what is connected.
+/// Chooses the profile to edit. Names and the decks that use a profile are managed in a window of their own.
 struct ProfileMenu: View {
     @ObservedObject var workspace: EditorWorkspace
     @ObservedObject var model: EditorModel
-    @State private var renaming = false
-    @State private var name = ""
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Menu {
@@ -236,61 +333,28 @@ struct ProfileMenu: View {
                 }))
             }
             Divider()
-            Button("이 프로필을 모든 기기에서 사용") { activate([.mk2, .d200]) }
-                .disabled(model.isProtected || (isActive(on: .mk2) && isActive(on: .d200)))
-            Menu("기기마다 따로 지정") {
-                use("Stream Deck에서 사용", on: .mk2)
-                use("D200에서 사용", on: .d200)
-            }
-            Divider()
-            Button("프로필 이름 바꾸기…") {
-                name = model.profileName
-                renaming = true
-            }
             if let hidden = ProfileID.allCases.first(where: { !workspace.profiles.contains($0) }) {
                 Button("프로필 추가") { select(hidden) }
             }
+            Button("프로필 관리…") { ProfileManagementWindow.open(with: openWindow) }
         } label: {
             Label(model.profileName, systemImage: "square.stack.3d.up")
         }
         .frame(width: 140)
-        .help("\(model.profileName) · \(usage)\n편집할 프로필과 그 프로필을 쓸 기기를 고릅니다. 고르는 것만으로는 기기에 연결하지 않습니다.")
+        .help("\(model.profileName) · \(usage)\n편집할 프로필을 고릅니다. 이름과 사용할 기기는 ‘프로필 관리’에서 바꿉니다.")
         .accessibilityLabel("프로필")
         .accessibilityValue("\(model.profileName), \(usage)")
         .accessibilityIdentifier("editor.profile")
-        .alert("프로필 이름", isPresented: $renaming) {
-            TextField("이름", text: $name)
-            Button("저장") {
-                if !workspace.rename(model.grid, to: name) {
-                    GridVoice.refuse("이름이 비어 있거나 다른 프로필과 같아 바꾸지 않았습니다.")
-                }
-            }
-            Button("취소", role: .cancel) {}
-        }
     }
 
     private var usage: String {
-        let decks = [(DeckID.mk2, "Stream Deck"), (.d200, "D200")].filter { isActive(on: $0.0) }.map(\.1)
-        if decks.count == 2 { return "모든 기기에서 사용" }
-        return decks.first.map { "\($0)에서 사용" } ?? "사용하는 기기 없음"
-    }
-
-    private func isActive(on deck: DeckID) -> Bool { workspace.profile(on: deck) == model.grid }
-
-    /// Only switches on. Another profile takes its place there in the same way.
-    private func use(_ title: String, on deck: DeckID) -> some View {
-        Toggle(title, isOn: Binding(get: { isActive(on: deck) }, set: { if $0 { activate([deck]) } }))
-            .disabled(model.isProtected || isActive(on: deck))
+        let decks = ProfileManagementDraft.decks.filter { workspace.assignment(on: $0) == model.grid }
+        if decks.count == ProfileManagementDraft.decks.count { return "모든 기기에서 사용" }
+        return decks.first.map { "\($0.kind.managedTitle)에서 사용" } ?? "사용하는 기기 없음"
     }
 
     private func select(_ id: ProfileID) {
         guard !workspace.select(id) else { return }
         GridVoice.refuse("입력 중인 내용이나 열린 확인을 마친 뒤 프로필을 바꾸세요.")
-    }
-
-    private func activate(_ decks: [DeckID]) {
-        if !workspace.activate(model.grid, on: decks) {
-            GridVoice.refuse("이 프로필의 배치를 먼저 불러오세요.")
-        }
     }
 }

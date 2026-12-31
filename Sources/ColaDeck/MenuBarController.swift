@@ -29,8 +29,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         /// Lost the device and trying to get it back. Goes before the other two, which can change with every attempt.
         var recovering = false
         var isBoardBlocked = false
+        /// Some profile is used on it. Without one it cannot be connected, only returned.
+        var isAssigned = true
         var command: DeckUSBCommand { DeckUSBCommand(isConnected: isConnected, recovering: recovering) }
-        var canPerform: Bool { !handingOff && command.isEnabled(stopping: stopping, isBoardBlocked: isBoardBlocked) }
+        var canPerform: Bool {
+            !handingOff && (isAssigned || command != .connect)
+                && command.isEnabled(stopping: stopping, isBoardBlocked: isBoardBlocked)
+        }
     }
 
     /// Two devices of the same model that are used together.
@@ -100,6 +105,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     let bothD200Line = NSMenuItem(title: "", action: #selector(MenuBarController.toggleBothD200), keyEquivalent: "")
     let secondD200Line = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     let d200ResultLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let profilesLine = NSMenuItem(title: "프로필 관리…", action: #selector(MenuBarController.openProfiles), keyEquivalent: "")
+    private static let unassignedNote = "지정한 프로필 없음"
+    private static let assignHint = "‘프로필 관리’에서 이 기기에 사용할 프로필을 지정하세요."
+    private var showProfiles: @MainActor () -> Void = {}
+    private var isD200Assigned: @MainActor () -> Bool = { true }
     private var d200Result: @MainActor () -> D200Result = { D200Result() }
     private var d200ResultFilter = D200ResultFilter()
     private var pairs: @MainActor () -> Pairs = { Pairs() }
@@ -150,6 +160,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// The scene passes its `openWindow` here, which also works while the window is closed.
     func onOpenEditor(_ showWindow: @escaping @MainActor () -> Void) {
         self.showWindow = showWindow
+    }
+
+    /// Like `onOpenEditor`, for the window that assigns profiles to the decks. Adds its command below the editor's.
+    func onOpenProfiles(_ showProfiles: @escaping @MainActor () -> Void) {
+        self.showProfiles = showProfiles
+        guard profilesLine.menu == nil else { return }
+        profilesLine.target = self
+        menu.insertItem(profilesLine, at: 1)
+    }
+
+    /// Without a profile, a D200 cannot be connected.
+    func followD200Assignment(_ isAssigned: @escaping @MainActor () -> Bool) {
+        isD200Assigned = isAssigned
+        refresh()
     }
 
     func follow(_ device: @escaping @MainActor () -> Device, toggle: @escaping @MainActor () -> Void,
@@ -241,17 +265,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             guard let controller else { return Device() }
             return Device(status: controller.status, isConnected: controller.isConnected,
                           stopping: controller.stopping, handingOff: controller.handingOff, recovering: controller.recovering,
-                          isBoardBlocked: controller.editor.isProtected)
+                          isBoardBlocked: controller.editor.isProtected,
+                          isAssigned: controller.workspace.assignment(on: .mk2) != nil)
         }, toggle: { [weak controller] in
             guard let controller else { return }
             controller.toggle(editor: controller.editor)
         }, stopRecovery: { [weak controller] in
             controller?.stopRecovery()
         }, handoff: { [weak controller] in controller?.openElgato() })
+        followD200Assignment { [weak controller] in controller?.workspace.assignment(on: .d200) != nil }
         followD200Result { [weak controller] in
             guard let controller else { return D200Result() }
             let devices = [controller.d200Controller, controller.d200Together.second]
-            return D200Result(notice: controller.d200Notice, profile: controller.workspace.profile(on: .d200),
+            return D200Result(notice: controller.d200Notice, profile: controller.workspace.assignment(on: .d200),
                               isUsable: ConsoleSession.current() == .unlocked
                                   && devices.contains { $0.isOwnConnected && $0.normalMode && $0.isShowing })
         }
@@ -305,6 +331,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         showWindow()
     }
 
+    @objc func openProfiles() {
+        guard activate() else { return }
+        showProfiles()
+    }
+
     @objc func openElgato() {
         let current = device()
         guard !current.stopping, !current.handingOff, displayedCommand == current.command else { return }
@@ -332,14 +363,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     /// Only shows the page and recognizes keys. Never replaces a connection.
     @objc func diagnoseD200() {
-        guard displayedD200Command == .connect, d200().canConnect else { return }
+        guard displayedD200Command == .connect else { return }
         askToConnectD200(.diagnostic)
     }
 
+    private var canConnectD200: Bool { isD200Assigned() && d200().canConnect }
+
     private func askToConnectD200(_ mode: D200LinkMode) {
-        guard activate(), confirmD200(mode) else { return }
-        // The device or the helper may have changed while the question was open.
-        if d200().canConnect { connectD200(mode) }
+        guard canConnectD200, activate(), confirmD200(mode) else { return }
+        // The device, its profile or the helper may have changed while the question was open.
+        if canConnectD200 { connectD200(mode) }
     }
 
     /// Two devices are never connected without this command. Returning them works like returning one.
@@ -386,23 +419,26 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func refresh() {
         let current = device()
         displayedCommand = current.command
-        statusLine.title = current.status
+        // The status stays, because it can tell that USB was not returned.
+        statusLine.title = current.isAssigned ? current.status : "\(current.status) · \(Self.unassignedNote)"
         toggleLine.title = displayedCommand.title
         toggleLine.isEnabled = current.canPerform
+        toggleLine.toolTip = current.isAssigned ? nil : Self.assignHint
         elgatoLine.title = ElgatoHandoff.title(connected: current.isConnected || current.recovering)
         elgatoLine.isEnabled = !current.stopping && !current.handingOff
         let link = d200()
         displayedD200Command = link.command
-        d200StatusLine.title = link.menuTitle
+        let hasD200Profile = isD200Assigned()
+        d200StatusLine.title = hasD200Profile ? link.menuTitle : "\(link.menuTitle) · \(Self.unassignedNote)"
         let result = d200ResultFilter.text(d200Result())
         d200ResultLine.title = result.map { "D200 최근 동작 · \($0)" } ?? ""
         d200ResultLine.isHidden = result == nil
         d200ToggleLine.title = link.command.title
-        d200ToggleLine.isEnabled = link.canPerform
-        d200ToggleLine.toolTip = link.isConnected || link.isHelperReady
-            ? nil : "편집 화면의 ‘D200 설정’에서 헬퍼를 먼저 등록하고 승인하세요."
+        d200ToggleLine.isEnabled = link.canPerform && (link.isConnected || hasD200Profile)
+        d200ToggleLine.toolTip = !hasD200Profile ? Self.assignHint : link.isConnected || link.isHelperReady
+            ? nil : "‘기기 설정’의 D200에서 헬퍼를 먼저 등록하고 승인하세요."
         d200DiagnosticLine.title = D200LinkMode.diagnostic.command()
-        d200DiagnosticLine.isEnabled = link.canConnect
+        d200DiagnosticLine.isEnabled = hasD200Profile && link.canConnect
         d200DiagnosticLine.state = link.mode == .diagnostic ? .on : .off
         d200DiagnosticLine.toolTip = link.isConnected ? D200LinkMode.changeNote
             : d200ToggleLine.toolTip ?? D200LinkMode.diagnostic.note

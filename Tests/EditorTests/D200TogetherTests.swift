@@ -182,7 +182,9 @@ struct D200TogetherTests {
 
     @Test func settingsUseThePairTheyAreGiven() {
         let together = make()
-        let settings = D200Settings(controller: one.controller, together: together, facts: EmptyView())
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let settings = D200Settings(controller: one.controller, together: together,
+                                    workspace: EditorWorkspace(root: root), facts: EmptyView())
         #expect(settings.together === together)
         // Showing the settings connects nothing.
         #expect(isIdle && !together.isActive && one.log.isEmpty && two.log.isEmpty)
@@ -214,6 +216,40 @@ struct D200TogetherTests {
         await until { isIdle && !together.isActive }
         #expect(!one.controller.connected && !two.log.contains { $0.hasPrefix("open") })
         if one.log.contains("acquire 11") { #expect(one.log.last == "release") }
+    }
+
+    // MARK: Without a profile
+
+    @Test func losingTheProfileReturnsBothForGood() async {
+        let together = make()
+        await start(together)
+        together.setAssigned(false)
+        // Too early for a new connection, and no reason to start one.
+        together.setAssigned(true)
+        await until { isIdle && !together.isActive }
+        await settle()
+        #expect(isIdle && one.log == ["acquire 11", "open 111", "release"])
+        #expect(two.log == ["acquire 22", "open 122", "release"])
+
+        together.setAssigned(false)
+        #expect(!together.canConnect)
+        together.connectNormally()
+        one.controller.connectNormally()
+        two.controller.connectNormally()
+        await settle()
+        #expect(isIdle && !together.isActive && one.log.count == 3 && two.log.count == 3)
+        together.setAssigned(true)
+        #expect(together.canConnect)
+    }
+
+    @Test func searchDoesNotOutliveTheProfile() async {
+        let together = make()
+        together.connect()
+        #expect(together.isActive)
+        together.setAssigned(false)
+        together.setAssigned(true)
+        await settle()
+        #expect(isIdle && !together.isActive && together.notice == nil && one.log.isEmpty && two.log.isEmpty)
     }
 
     // MARK: Permission before the leases
@@ -276,6 +312,23 @@ struct D200TogetherTests {
         #expect(one.log == ["acquire 11", "open 111"] && two.log == ["acquire 22", "open 122"])
         together.disconnect()
         await until { isIdle }
+    }
+
+    @Test(arguments: [true, false])
+    func losingTheProfileEndsTheWaitForTheOtherQuery(_ firstIsSlow: Bool) async {
+        let gate = delayAnswer(to: firstIsSlow ? one : two)
+        let together = make()
+        together.connectNormally()
+        await until { one.queries == 1 && two.queries == 1 }
+        await settle()
+        together.setAssigned(false)
+        // The late answer belongs to the old attempt, even if there is a profile again.
+        together.setAssigned(true)
+        gate.isOpen = true
+        await until { isIdle && !together.isActive }
+        await settle()
+        #expect(isIdle && one.log.isEmpty && two.log.isEmpty && together.notice == nil)
+        #expect(one.queries == 1 && two.queries == 1)
     }
 
     @Test func losingOneKeepsTheOther() async {
