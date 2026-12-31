@@ -2,7 +2,7 @@
 
 # ColaDeck
 
-macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편집합니다. 일반 설치용 미리보기는 [0.27.0(빌드 35)](https://github.com/colaH16/ColaDeck/releases/tag/v0.27.0-dev.35)입니다. MK.2는 15키 USB 모델(VID 0x0FD9, PID 0x0080)을 지원합니다. Homebrew 개발판은 [0.28.0(빌드 36)](https://github.com/colaH16/ColaDeck/releases/tag/v0.28.0-dev.36)입니다. D200 일반 연결은 빌드 33부터 제공하며 실기 검증 전입니다.
+macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편집합니다. 일반 설치와 개발판 모두 [0.28.0(빌드 36) 미리보기](https://github.com/colaH16/ColaDeck/releases/tag/v0.28.0-dev.36)를 제공합니다. MK.2는 15키 USB 모델(VID 0x0FD9, PID 0x0080)을 지원합니다. D200 일반 연결은 빌드 33부터 제공하며 실기 검증 전입니다.
 
 기기별 시작 자동 연결과 D200 자동 복구 선택 기억은 빌드 35부터 지원합니다. 빌드 33 이하에서는 **기기 설정…** 대신 **Stream Deck 설정…**과 **D200 설정…**을 사용하며, **프로필 관리…** 창은 없습니다.
 
@@ -129,7 +129,7 @@ macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편�
 
 **Apple Silicon Mac · macOS 14 이상**에서 사용할 수 있습니다. 현재 일반 설치 명령도 미리보기 버전을 설치합니다. 실제 기기 검증을 진행 중입니다.
 
-[미리보기 ZIP 다운로드](https://github.com/colaH16/ColaDeck/releases/download/v0.27.0-dev.35/ColaDeck-0.27.0-dev.35-arm64.zip) 후 압축을 풀어 ColaDeck.app을 응용 프로그램 폴더로 옮기세요. Homebrew를 사용한다면 다음 명령으로 설치할 수 있습니다.
+[미리보기 ZIP 다운로드](https://github.com/colaH16/ColaDeck/releases/download/v0.28.0-dev.36/ColaDeck-0.28.0-dev.36-arm64.zip) 후 압축을 풀어 ColaDeck.app을 응용 프로그램 폴더로 옮기세요. Homebrew를 사용한다면 다음 명령으로 설치할 수 있습니다.
 
 ```bash
 brew install --cask colah16/tap/coladeck
