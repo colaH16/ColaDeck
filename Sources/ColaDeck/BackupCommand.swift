@@ -6,7 +6,8 @@ import Security
 
 /// AC-089. What the command line asks for. Nil means that this is an ordinary app launch.
 enum BackupCommand: Equatable, Sendable {
-    /// Nil is every device with a saved board.
+    /// Nil is every profile with a saved board and a backup folder. The values of `--device` are the
+    /// fixed identifiers of the profiles, whichever deck shows them.
     case backup(DeckGrid?)
     case help
     case invalid
@@ -39,13 +40,15 @@ enum BackupCommand: Equatable, Sendable {
 
 
         마지막으로 저장된 배치와 설정을 이 Mac에 백업하고, 앱에서 지정한 백업 폴더로 보냅니다.
-        --device를 생략하면 저장된 배치와 백업 폴더가 있는 모든 기기를 백업합니다.
+        --device를 생략하면 저장된 배치와 백업 폴더가 있는 모든 프로필을 백업합니다.
+        mk2는 프로필 1, d200은 프로필 2의 고정 식별자입니다. 연결한 기기와 관계없습니다.
+        앱에서 바꾼 프로필 이름은 출력하지 않습니다.
 
         - 로그인한 사용자가 Mac의 잠금을 해제한 상태에서만 실행됩니다. root로는 실행할 수 없습니다.
         - 암호화 백업은 앱에서 암호를 키체인에 저장한 경우에만 가능합니다. 암호는 인수로 받지 않습니다.
         - ColaDeck 앱을 종료할 필요가 없습니다. 앱에서 저장하지 않은 편집은 포함되지 않습니다.
 
-        종료 코드: 0 성공, 1 실패 또는 백업할 기기 없음, 64 잘못된 사용법
+        종료 코드: 0 성공, 1 실패 또는 백업할 프로필 없음, 64 잘못된 사용법
         """
 
     // MARK: - Running
@@ -195,7 +198,7 @@ struct BackupCommandRunner {
         for grid in grids {
             do {
                 switch try inspect(grid) {
-                case .skip(let reason): environment.output("\(grid.backupName): 건너뜀 · \(reason)")
+                case .skip(let reason): environment.output("\(label(grid)): 건너뜀 · \(reason)")
                 case .ready: ready.append(grid)
                 }
             } catch {
@@ -204,7 +207,7 @@ struct BackupCommandRunner {
             }
         }
         guard !ready.isEmpty else {
-            if succeeded { environment.failure("백업할 수 있는 기기가 없습니다.") }
+            if succeeded { environment.failure("백업할 수 있는 프로필이 없습니다.") }
             return Self.failed
         }
 
@@ -298,7 +301,7 @@ struct BackupCommandRunner {
             report(grid, "이 Mac에 백업함, 지정 폴더 전송은 확인하지 못함", error)
             return false
         }
-        environment.output("\(grid.backupName): 이 Mac에 백업함, 지정 폴더 전송 확인됨")
+        environment.output("\(label(grid)): 이 Mac에 백업함, 지정 폴더 전송 확인됨")
         return true
     }
 
@@ -309,8 +312,11 @@ struct BackupCommandRunner {
         return password
     }
 
+    /// Output often ends up in logs, so this never contains a name chosen by the user.
+    private func label(_ grid: DeckGrid) -> String { "\(grid.backupSlotName) (\(grid.rawValue))" }
+
     private func report(_ grid: DeckGrid, _ outcome: String, _ error: any Error) {
-        environment.failure("\(grid.backupName): \(outcome) · \(BackupCommandProblem.text(for: error))")
+        environment.failure("\(label(grid)): \(outcome) · \(BackupCommandProblem.text(for: error))")
     }
 
     /// Stops waiting at the limit. The work itself may be stuck in the file system and cannot be cancelled.

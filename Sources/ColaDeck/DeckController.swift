@@ -339,12 +339,14 @@ final class QuotaFollower {
         self.pause = pause
     }
 
-    /// Takes the saved board, or nil while there is no valid one.
-    func follow(_ board: Board?, d200: Board? = nil) {
-        // A D200 never contributes accounts to the lock screen.
+    /// Takes the saved board, or nil while there is no valid one. Only a D200 that `d200ShowsLocked` contributes
+    /// accounts to the lock screen.
+    func follow(_ board: Board?, d200: Board? = nil, d200ShowsLocked: Bool = false) {
         accounts = board == nil && d200 == nil ? nil : (
-            unlocked: (board?.quotaAccounts(locked: false) ?? []).union(d200?.quotaAccounts(locked: false) ?? []),
-            locked: board?.quotaAccounts(locked: true) ?? []
+            unlocked: (board?.deckBoard(locked: false).quotaAccounts(locked: false) ?? [])
+                .union(d200?.deckBoard(locked: false).quotaAccounts(locked: false) ?? []),
+            locked: (board?.quotaAccounts(locked: true) ?? [])
+                .union(d200ShowsLocked ? d200?.quotaAccounts(locked: true) ?? [] : [])
         )
         check()
     }
@@ -484,17 +486,37 @@ struct MultiProgress {
 @MainActor
 final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     let d200Controller = D200Controller()
+    private(set) lazy var d200Together = D200Together(first: d200Controller)
     private let restart = AppRestart(effects: .live())
     private lazy var d200PermissionNotice = D200PermissionNotice(effects: .live(restart: { [restart] in
         restart.request()
     }))
-    private var d200Screen = DeviceScreen()
+    /// The screen of the D200. The same as `screen` while both decks use one profile.
+    private var follower = DeckFollower()
+    /// One for each D200, used only in normal mode.
+    private lazy var d200Routers = [0, 1].map { makeD200Router($0) }
+    private let d200Launchers = [ServiceLauncher(), ServiceLauncher()]
+    /// The key of a D200 has no colors of its own, so this never gets a press and marks nothing.
+    private let d200Feedback = FeedbackLifecycle()
+    /// Counts up whenever everything that a D200 has started must end.
+    private var d200Generation: UInt64 = 0
+    /// The faces last given to the D200, for the token they were made for.
+    private var d200Shown: (token: Int, faces: [DeviceFace?])?
+    private var d200Changes: AnyCancellable?
+    private var d200Activity: NSObjectProtocol?
+    @Published private var d200Line = StatusLine("")
+    /// The result of the latest action of a D200, or empty.
+    var d200Notice: String { d200Line.text }
+    /// The profiles that the decks were last set up for.
+    private var active: (mk2: ProfileID, d200: ProfileID)?
     @Published private var line = StatusLine("USB 연결 안 됨")
     private(set) var status: String {
         get { line.text }
         set { line.text = newValue }
     }
     @Published private(set) var isConnected = false
+    /// Two MK.2 are in use as one. False again once one of them is lost.
+    @Published private(set) var isPaired = false
     @Published private(set) var stopping = false
     @Published private(set) var handingOff = false
     private var handoffTask: Task<Void, Never>?
@@ -511,8 +533,11 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     /// The latest diagnostic lines, newest first. They identify no device, board or account.
     @Published private(set) var recoveryHistory: [String] = []
     lazy var workspace = EditorWorkspace(root: URL.applicationSupportDirectory.appending(path: "ColaDeck"),
+                                         preferences: .standard,
                                          confirmPageExposure: { DeckController.confirmPageExposure($0) })
-    var editor: EditorModel { workspace.mk2 }
+    /// The profile that is active on the Stream Deck, whichever one is being edited.
+    var editor: EditorModel { workspace.model(on: .mk2) }
+    private var d200Editor: EditorModel { workspace.model(on: .d200) }
 
     /// Test models have no alert and deny exposure by default.
     private static func confirmPageExposure(_ labels: [String]) -> Bool {
@@ -527,8 +552,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         return alert.runModal() == .alertSecondButtonReturn && ConsoleSession.current() == .unlocked
     }
 
-    /// Kept here with the model, so that closing the window loses nothing.
-    var editorSession: EditorSession { workspace.mk2Session }
+    /// Each coordinator belongs to one stored profile, not to the deck that uses it.
+    func backups(for id: ProfileID) -> BackupCoordinator { id == .mk2 ? backups : d200Backups }
     let backups = BackupCoordinator(archive: BackupArchive(root:
         URL.applicationSupportDirectory.appending(path: "ColaDeck/Backups", directoryHint: .isDirectory)))
 
@@ -542,7 +567,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         // Recover shared preferences before either peer snapshots them at launch.
         let d200First = BackupTransaction.pending(.standard, grid: .d200)
         if d200First { start(d200Backups, for: workspace.d200, session: workspace.d200Session) }
-        start(backups, for: editor, session: editorSession)
+        start(backups, for: workspace.mk2, session: workspace.mk2Session)
         if !d200First { start(d200Backups, for: workspace.d200, session: workspace.d200Session) }
         recoveryEnabled = USBRecovery.isEnabled(in: .standard)
     }
@@ -554,6 +579,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             return !isTerminating && !stopping && multiRunner.key == nil && pressed.isEmpty
                 && keys.press == nil && !discord.hasPress && !obs.hasPress && !home.hasPendingAction
                 && !obs.state.recordBusy && !obs.state.bufferBusy && !launcher.hasPendingAction
+                && d200Routers.allSatisfy { $0.held.isEmpty && !$0.isTiming }
+                && !d200Launchers.contains { $0.hasPendingAction }
                 && !session.isUnfinished(in: model)
         }
         coordinator.didRestore = { [weak self, weak model] old, new in
@@ -585,6 +612,10 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private lazy var multiKeys = MultiKeys(focus: shortcutFocus)
     private let multiRunner = MultiRunner()
     private var multi = MultiProgress()
+    /// The deck whose key started the latest list. A test has none.
+    private var multiOwner: DeckSource?
+    /// The deck that last used OBS, which works on one press at a time.
+    private var obsOwner: DeckSource?
     /// Runs unsaved lists of the editor with the same runner. Works without a device, too.
     private(set) lazy var multiTest = MultiTester(runner: multiRunner, host: multiTestHost)
     private var isTerminating = false
@@ -613,16 +644,21 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private var returnPlace: DeviceScreen.Place?
     private var sessionWatch = SessionWatch()
     private lazy var recovery: USBRecovery = makeRecovery()
-    private var worker: DeckWorker?
+    private var worker: (any DeckDevice)?
+    /// Keys held on the second of two devices that share a hold. `pressed` has those of the first one.
+    private var sharedHeld = Set<Int>()
     /// Identifies the current worker, so that late events of an earlier one are ignored.
     private var connection: UInt64 = 0
     private var screen = DeviceScreen()
+    /// The saved board, and what the deck runs of it in the current session.
+    private var saved = Board(first: [])
     private var board = Board(first: [])
     private var observation: AnyCancellable?
     private var protection: AnyCancellable?
     private var conflict: AnyCancellable?
-    private var navigationSetting: AnyCancellable?
+    private var navigationSettings: [AnyCancellable] = []
     private var editorSelection: AnyCancellable?
+    private var d200Connection: AnyCancellable?
     private var asleep = false
     /// Kept apart from the board, so that neither a backup nor undo changes it.
     private static let navigationLinkedKey = "navigationLinked"
@@ -640,30 +676,24 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         menuBar.install(for: self)
         // Load the board before anything else can start.
         startBackups()
-        d200Controller.onHidden = { BatteryMonitor.shared.setD200Panel(false) }
-        // Both the settings and the menu bar connect through this controller.
-        d200Controller.onPermissionDenied = { [weak self] in
+        d200Together.onHidden = { BatteryMonitor.shared.setD200Panel(false) }
+        // Both D200 share one page. A denial can end either one first. In diagnostic mode a key runs nothing.
+        d200Together.configure(editor: d200Editor, faces: { [weak self] in
+            self?.d200Faces() ?? Array(repeating: nil, count: D200Page.keyCount)
+        }, token: { [weak self] in
+            self?.updateFollower()
+            return self?.follower.token ?? 0
+        }, press: { _, _, _ in }, onPermissionDenied: { [weak self] in
             guard let self, !isTerminating else { return }
             d200PermissionNotice.present()
-        }
-        d200Controller.configure(editor: workspace.d200) { [weak self] in
-            self?.d200Faces() ?? Array(repeating: nil, count: D200Page.keyCount)
-        }
+        })
+        d200Routers.indices.forEach { bindD200($0) }
+        for launcher in d200Launchers { launcher.notice = { [weak self] in self?.d200Line.text = $0 } }
+        followD200Layout()
+        active = (workspace.profile(on: .mk2), workspace.profile(on: .d200))
+        workspace.onActivation = { [weak self] in self?.activationChanged() }
         followNavigation()
-        protection = editor.$diagnostic.sink { [weak self] failure in
-            guard let self else { return }
-            if failure != nil {
-                self.blockKeys()
-            } else if self.worker == nil, self.status == Self.blockedStatus {
-                self.status = "배치를 불러왔습니다. MK.2를 다시 연결하세요."
-            }
-        }
-        // Also set while the file only conflicts, and always before `diagnostic`.
-        conflict = editor.$isProtected.sink { [weak self] isProtected in
-            guard isProtected, let self else { return }
-            editor.receiveDevicePlace(nil)
-            recovery.stop(.protected)
-        }
+        followProtection()
         feedback.onChange = { [weak self] in self?.presentFrame() }
         batteryChanges = BatteryMonitor.shared.$devices.dropFirst().receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -679,7 +709,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                                                name: FeedbackStrength.changed, object: nil)
         obs.onFeedback = { [weak self] value in
             // A held custom key owns the hint around it.
-            guard let self, self.keys.press == nil else { return }
+            guard let self, self.keys.press == nil, self.obsOwner == nil || self.obsOwner == .mk2 else { return }
             self.feedback.followOBS(value)
         }
         obs.onRequestSent = { [weak self] key, started in
@@ -689,7 +719,13 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             self?.feedback.mark(.stopRequested, key: key, started: started, service: .discord)
         }
         obs.confirmHold = { [weak self] key, started, confirmed in
-            self?.confirmHold(key, started: started, then: confirmed)
+            guard let self else { return }
+            guard case .d200(let index) = self.obsOwner else {
+                return self.confirmHold(key, started: started, then: confirmed)
+            }
+            self.d200(index).confirmHeld(key: key, started: started) { [weak self] isHeld in
+                if isHeld, self?.d200Session(index) == .unlocked { confirmed() }
+            }
         }
         obs.onDisplayChange = { [weak self] in self?.serviceChanged() }
         discord.onDisplayChange = { [weak self] in self?.serviceChanged() }
@@ -722,11 +758,384 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         policy.restoreServices(home: home, discord: discord, obs: obs)
     }
 
+    // MARK: Active profiles
+
+    /// Of the profile on the Stream Deck.
+    private func followProtection() {
+        protection = editor.$diagnostic.sink { [weak self] failure in
+            guard let self else { return }
+            if failure != nil {
+                self.blockKeys()
+            } else if self.worker == nil, self.status == Self.blockedStatus {
+                self.status = "배치를 불러왔습니다. MK.2를 다시 연결하세요."
+            }
+        }
+        // Also set while the file only conflicts, and always before `diagnostic`.
+        conflict = editor.$isProtected.sink { [weak self] isProtected in
+            guard isProtected, let self else { return }
+            editor.receiveDevicePlace(nil)
+            recovery.stop(.protected)
+        }
+    }
+
+    /// Connected decks go on with their new profile at once. No deck is connected or given back.
+    private func activationChanged() {
+        let old = active
+        let new = (mk2: workspace.profile(on: .mk2), d200: workspace.profile(on: .d200))
+        active = new
+        objectWillChange.send()
+        for model in workspace.models { model.receiveDevicePlace(nil) }
+        if old?.d200 != new.d200 {
+            cancelD200Input()
+            follower.reset()
+            followD200Layout()
+        }
+        if old?.mk2 != new.mk2 {
+            // Belongs to the first page of the old profile, which can have the same ID.
+            returnPlace = nil
+            followProtection()
+            if worker != nil {
+                abandonInput()
+                feedback.clear()
+                pressed = []
+                followLayout()
+                let session = screen.session
+                run(editor.layout, in: session)
+                screen = DeviceScreen()
+                screen.transition(to: session, board: board)
+                joinSharedPlace()
+                batch { render() }
+            }
+        }
+        followQuotaBoards()
+        updateGeometry()
+        d200Together.use(d200Editor)
+        refreshEditorLocation()
+    }
+
+    private func run(_ layout: Board, in session: ConsoleSession) {
+        saved = layout
+        board = layout.deckBoard(locked: session != .unlocked)
+    }
+
+    private func updateGeometry() {
+        var connected: [DeckID] = []
+        if worker != nil, generation != 0 { connected.append(.mk2) }
+        if d200Together.isConnected { connected.append(.d200) }
+        workspace.showGeometry(of: connected)
+    }
+
+    // MARK: Navigation shared by the decks
+
+    private var usesOneProfile: Bool { workspace.profile(on: .mk2) == workspace.profile(on: .d200) }
+
+    /// Whether the Stream Deck shows its page of the current session and takes keys right now.
+    private var isStreamDeckLive: Bool {
+        worker?.acceptingInput == true && generation != 0 && !stopping && !recovering && !handingOff
+            && screen.session != .unknown && screen.session == ConsoleSession.current()
+            && !editor.isProtected && editor.diagnostic == nil && saved == editor.layout
+    }
+
+    /// In a known session. While locked, only a D200 in normal mode shows anything.
+    private var isD200Usable: Bool {
+        !isTerminating && !asleep && !d200Editor.isProtected && d200Editor.diagnostic == nil
+    }
+
+    private var sharesScreen: Bool { usesOneProfile && isStreamDeckLive }
+
+    /// Never refreshes a D200, because drawing one leads here.
+    private func updateFollower() {
+        let session = ConsoleSession.current()
+        guard isD200Usable, session == .unlocked || (session == .locked && usesD200Normally) else { return }
+        let token = follower.token
+        follower.update(d200Editor.grid, board: d200Board(in: session), session: session,
+                        shared: sharesScreen ? screen : nil)
+        guard follower.token != token else { return }
+        // Keys held now belong to the page before.
+        for index in d200Routers.indices {
+            d200Launchers[index].cancel()
+            d200Routers[index].interrupt()
+        }
+        if let owner = multiOwner, owner != .mk2, let run = multi.run, run.place != multiPlace(of: owner) {
+            cancelMulti(on: owner)
+        }
+    }
+
+    /// The Stream Deck goes where a D200 with the same profile already is.
+    private func joinSharedPlace() {
+        guard usesOneProfile, d200Together.isConnected, screen.session == .unlocked,
+              follower.screen.session == screen.session,
+              let place = follower.screen.place, place != screen.place else { return }
+        _ = screen.browse(to: place, board: board)
+    }
+
+    /// Call after every change of `screen`.
+    private func passScreenOn() {
+        guard sharesScreen, d200Together.isConnected, follower.screen.place != screen.place else { return }
+        d200Together.refresh()
+    }
+
+    /// Moves all decks of a profile once. No key action runs.
+    private func moveDecks(to next: DeviceScreen, throughStreamDeck: Bool) {
+        guard throughStreamDeck else {
+            follower.move(to: next)
+            updateFollower()
+            d200Together.refresh()
+            return
+        }
+        batch {
+            abandonInput()
+            feedback.clear()
+            pressed = []
+            screen = next
+            // A new revision, even for identical keys, so that a key held now counts only after its release.
+            render()
+        }
+    }
+
+    // MARK: D200 in normal mode
+
+    private func d200(_ index: Int) -> D200Controller { index == 0 ? d200Controller : d200Together.second }
+
+    private var usesD200Normally: Bool {
+        d200Routers.indices.contains { d200($0).isOwnConnected && d200($0).normalMode }
+    }
+
+    private func d200Board(in session: ConsoleSession) -> Board {
+        session == .unlocked ? d200Editor.deckLayout : d200Editor.layout.deckBoard(locked: true)
+    }
+
+    /// The session in which this device may act, or nil. The device and the system have to agree on it.
+    private func d200Session(_ index: Int) -> ConsoleSession? {
+        let device = d200(index), session = ConsoleSession.current()
+        guard isD200Usable, !handingOff, device.isOwnConnected, device.normalMode, session != .unknown,
+              device.normalIsLocked == (session == .locked) else { return nil }
+        return session
+    }
+
+    private func d200Scene(_ index: Int) -> D200KeyRouter.Scene? {
+        // First, so that the device compares its frame with the page of this moment.
+        updateFollower()
+        guard let session = d200Session(index), d200(index).normalInputReady,
+              follower.screen.session == session else { return nil }
+        return D200KeyRouter.Scene(screen: follower.screen, board: d200Board(in: session), token: follower.token)
+    }
+
+    private func bindD200(_ index: Int) {
+        let device = d200(index)
+        device.onNormalInput = { [weak self] key, down, held, time in
+            guard let self else { return }
+            batch { self.d200Routers[index].receive(key, down: down, held: held, at: time) }
+        }
+        device.onNormalCancel = { [weak self] in
+            guard let self else { return }
+            d200Routers[index].interrupt()
+            // The device may tell only after this call that it is locked or gone.
+            Task { @MainActor [weak self] in
+                guard let self, d200Session(index) == nil else { return }
+                d200Routers[index].cancel()
+            }
+        }
+        device.normalLockedFaces = { [weak self] in
+            self?.d200Faces(in: .locked) ?? Array(repeating: nil, count: D200Page.keyCount)
+        }
+        device.normalLockedToken = { [weak self] in
+            self?.updateFollower()
+            return self?.follower.token ?? 0
+        }
+    }
+
+    private func makeD200Router(_ index: Int) -> D200KeyRouter {
+        let source = DeckSource.d200(index)
+        return D200KeyRouter(host: D200KeyRouter.Host(
+            scene: { [weak self] in self?.d200Scene(index) },
+            confirm: { [weak self] key, started, answer in
+                self?.d200(index).confirmHeld(key: key, started: started, answer)
+            },
+            stopList: { [weak self] key in self?.stopMulti([key], on: source) != nil },
+            shortcuts: { [weak self] report, scene in
+                self?.shortcuts.recipients(down: report.down, physical: report.physical, entries: scene.screen.entries,
+                                           screen: scene.screen.session, pressed: report.time) ?? HAKeys.Shortcuts()
+            },
+            lists: { [weak self] report, scene in
+                self?.multiKeys.lists(down: report.down, physical: report.physical, entries: scene.screen.entries,
+                                      screen: scene.screen.session, board: scene.board,
+                                      pressed: report.time) ?? HAKeys.Multis()
+            },
+            isBusy: { [weak self] in self.map { $0.hasDiscordPress(on: source) || $0.hasOBSPress(on: source) } ?? true },
+            launch: { [weak self] entry, session in
+                self?.d200Launchers[index].consume(entry, screen: session) ?? true
+            },
+            services: { [weak self] report, scene in
+                guard let self else { return }
+                if !hasDiscordPress(on: source) {
+                    sendOBS(down: report.down, held: report.physical, screen: scene.screen, board: scene.board,
+                            time: report.time, wasClear: report.wasClear, from: source)
+                }
+                discord.input(down: report.down, held: report.held, overlapping: heldActions(besides: source),
+                              entries: scene.screen.entries, screen: scene.screen.session, time: report.time,
+                              from: .d200(index, 0))
+            },
+            outputs: { [weak self] time, session in
+                self?.obs.targets(at: time, screen: session) ?? OBSKeys.Targets()
+            },
+            homeGeneration: { [weak self] in self?.home.generation ?? 0 },
+            navigate: { [weak self] next in self?.navigateD200(to: next) },
+            run: { [weak self] press, longPress, time in
+                self?.perform(press, longPress: longPress, time: time, from: source)
+            },
+            interrupt: { [weak self] in self?.interruptD200(index) },
+            cancel: { [weak self] in self?.cancelD200(index) },
+            settled: { [weak self] in self?.refreshD200() }
+        ))
+    }
+
+    /// Ends only what waits for a key-up of this device. If it may not act anymore, everything ends.
+    private func interruptD200(_ index: Int) {
+        guard d200Session(index) != nil else { return cancelD200(index) }
+        let source = DeckSource.d200(index)
+        cancelDiscord(on: source)
+        // A command that waits for OBS goes on, because its own progress is a new frame.
+        if hasOBSPress(on: source) { obs.resetFrame() }
+    }
+
+    private func cancelD200(_ index: Int) {
+        let source = DeckSource.d200(index)
+        d200Launchers[index].cancel()
+        cancelOBS(on: source)
+        cancelDiscord(on: source)
+        cancelMulti(on: source)
+    }
+
+    private func cancelD200Input() {
+        d200Generation &+= 1
+        d200Routers.forEach { $0.cancel() }
+    }
+
+    private func refreshD200() {
+        if usesD200Normally { d200Together.refresh() }
+    }
+
+    /// The key of a D200 opened this page. An MK.2 with the same profile goes there, too.
+    private func navigateD200(to next: DeviceScreen) {
+        for index in d200Routers.indices { cancelMulti(on: .d200(index)) }
+        moveDecks(to: next, throughStreamDeck: sharesScreen)
+        deckDidMove(workspace.profile(on: .d200))
+    }
+
+    /// New keys, new timing or a blocked board end every press. Published before the new value is stored.
+    private func followD200Layout() {
+        let model = d200Editor
+        d200Changes = model.$layout.dropFirst().map { _ in () }
+            .merge(with: model.$isProtected.filter { $0 }.map { _ in () },
+                   model.$diagnostic.filter { $0 != nil }.map { _ in () })
+            .sink { [weak self] in self?.cancelD200Input() }
+    }
+
+    /// Without an MK.2, nothing else watches the front app or keeps App Nap away.
+    private func followD200Use() {
+        if usesD200Normally {
+            shortcutFocus.start()
+            if d200Activity == nil {
+                d200Activity = ProcessInfo.processInfo.beginActivity(
+                    options: .userInitiatedAllowingIdleSystemSleep, reason: "D200 USB input")
+            }
+        } else {
+            cancelD200Input()
+            d200Line.text = ""
+            if worker == nil { shortcutFocus.stop() }
+            if let d200Activity { ProcessInfo.processInfo.endActivity(d200Activity) }
+            d200Activity = nil
+        }
+        // The lock screen needs other accounts now.
+        followQuotaBoards()
+    }
+
+    // MARK: Services shared by the decks
+
+    private static func holdIDs(of source: DeckSource) -> Set<String> {
+        switch source {
+        case .mk2: [HoldDevice.mk2(0).id, HoldDevice.mk2Shared(0).id]
+        case .d200(let index): [HoldDevice.d200(index, 0).id]
+        }
+    }
+
+    private func hasDiscordPress(on source: DeckSource) -> Bool { discord.isPressed(by: Self.holdIDs(of: source)) }
+    private func hasOBSPress(on source: DeckSource) -> Bool { obs.hasPress && obsOwner == source }
+
+    private func cancelDiscord(on source: DeckSource = .mk2) { discord.cancelInput(from: Self.holdIDs(of: source)) }
+
+    /// Leaves alone what another deck has started.
+    private func cancelOBS(on source: DeckSource = .mk2, resettingFrame: Bool = false) {
+        let isBusy = obs.hasPress || obs.state.recordBusy || obs.state.bufferBusy
+        guard !isBusy || obsOwner == nil || obsOwner == source else { return }
+        if resettingFrame { obs.resetFrame() } else { obs.cancelInput() }
+    }
+
+    /// While a key of one deck is timed by OBS, reports of the others would end it.
+    private func sendOBS(down: Set<Int>, held: Set<Int>, screen: DeviceScreen, board: Board, time: TimeInterval,
+                         wasClear: Bool, from source: DeckSource) {
+        guard !obs.hasPress || obsOwner == source else { return }
+        if !obs.hasPress, down.contains(where: {
+            screen.entries.indices.contains($0) && screen.entries[$0]?.integratedOBS != nil
+        }) { obsOwner = source }
+        obs.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time,
+                  wasClear: wasClear, commonTiming: board.usesCommonTiming, settings: board.timing)
+    }
+
+    /// The temporary Discord actions of the keys held on all other decks, each read from its own page.
+    private func heldActions(besides source: DeckSource) -> Set<DiscordAction> {
+        func actions(_ keys: Set<Int>, in entries: [Entry?]) -> [DiscordAction] {
+            keys.compactMap { entries.indices.contains($0) ? DiscordClient.heldAction(of: entries[$0]) : nil }
+        }
+        var result = source == .mk2 ? [] : actions(pressed.union(sharedHeld), in: screen.entries)
+        for (index, router) in d200Routers.enumerated() where source != .d200(index) {
+            result += actions(router.held, in: follower.screen.entries)
+        }
+        return Set(result)
+    }
+
+    // MARK: What an action needs to know about its deck
+
+    private func deckScreen(of source: DeckSource) -> DeviceScreen { source == .mk2 ? screen : follower.screen }
+
+    private func deckBoard(of source: DeckSource) -> Board {
+        source == .mk2 ? board : d200Board(in: follower.screen.session)
+    }
+
+    private func serviceLauncher(of source: DeckSource) -> ServiceLauncher {
+        if case .d200(let index) = source { return d200Launchers[index] }
+        return launcher
+    }
+
+    private func pressFeedback(of source: DeckSource) -> FeedbackLifecycle { source == .mk2 ? feedback : d200Feedback }
+
+    /// A timer or a late answer may ask after the device is gone.
+    private func mayRun(on source: DeckSource) -> Bool {
+        if case .d200(let index) = source { return d200Session(index) != nil }
+        return worker?.acceptingInput == true && !stopping && editor.diagnostic == nil
+    }
+
+    private func tell(_ text: String, for request: UUID = UUID(), on source: DeckSource) {
+        if source == .mk2 { line.show(text, for: request) } else { d200Line.show(text, for: request) }
+    }
+
+    /// Replaces only the text that the same request left there.
+    private func amend(_ request: UUID, with text: String, on source: DeckSource) {
+        if source == .mk2 { line.update(request, with: text) } else { d200Line.update(request, with: text) }
+    }
+
+    private func deckDidMove(_ profile: ProfileID) {
+        guard workspace.selected == profile else { return }
+        workspace.current.deviceDidBrowse(refreshDevice: refreshEditorLocation)
+    }
+
     // MARK: Navigation shared with the editor
 
     private func followNavigation() {
-        editor.navigationLinked = UserDefaults.standard.object(forKey: Self.navigationLinkedKey) as? Bool ?? true
-        for model in [editor, workspace.d200] {
+        let linked = UserDefaults.standard.object(forKey: Self.navigationLinkedKey) as? Bool ?? true
+        for model in workspace.models {
+            model.navigationLinked = linked
             model.isEditingNavigationTarget = { [weak self, weak model] in
                 guard let self, let model, workspace.current === model else { return true }
                 let window = menuBar.editorAnchor?.window
@@ -745,48 +1154,57 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                       NavigationInput(window.firstResponder) == .text else { return false }
                 return window.makeFirstResponder(nil) && NavigationInput(window.firstResponder) == .idle
             }
+            model.onBrowse = { [weak self, weak model] place in
+                if let self, let model { browseDecks(place, from: model) }
+            }
         }
-        editor.onBrowse = { [weak self] place in self?.browseDevice(place) }
-        // The device may have moved while D200 was shown. Also published before the new value is stored.
+        // The decks may have moved while another profile was shown. Also published before the new value is stored.
         editorSelection = workspace.$selected.dropFirst().receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshEditorLocation() }
-        // Published before the new value is stored, so this has to run a moment later.
-        navigationSetting = editor.$navigationLinked.dropFirst().removeDuplicates().receive(on: DispatchQueue.main)
-            .sink { [weak self] linked in
-                UserDefaults.standard.set(linked, forKey: Self.navigationLinkedKey)
-                // Unlinking already cancelled the old request synchronously. A new local click may follow it.
-                if linked, self?.editor.navigationLinked == true { self?.refreshEditorLocation() }
+        d200Connection = d200Together.connectedChanges.dropFirst().removeDuplicates().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.followD200Use()
+                self?.updateGeometry()
+                self?.refreshEditorLocation()
             }
+        // Published before the new value is stored, so this has to run a moment later. One choice for all profiles.
+        navigationSettings = workspace.models.map { model in
+            model.$navigationLinked.dropFirst().removeDuplicates().receive(on: DispatchQueue.main)
+                .sink { [weak self, weak model] linked in
+                    guard let self, let model, model.navigationLinked == linked else { return }
+                    UserDefaults.standard.set(linked, forKey: Self.navigationLinkedKey)
+                    for other in workspace.models where other.navigationLinked != linked { other.navigationLinked = linked }
+                    // Unlinking already cancelled the old request synchronously. A new local click may follow it.
+                    if linked, workspace.current === model { refreshEditorLocation() }
+                }
+        }
     }
 
-    /// Whether the device and the editor may move each other right now.
-    private var canLinkNavigation: Bool {
-        workspace.selected == .mk2 && editor.navigationLinked && worker?.acceptingInput == true && generation != 0
-            && !asleep && !stopping && !recovering && !handingOff && !isTerminating
-            && !editor.isProtected && editor.diagnostic == nil && board == editor.layout
-            && screen.session == .unlocked && ConsoleSession.current() == .unlocked
+    /// Where the decks with the edited profile are, or nil while the editor may not follow or move them.
+    private var linkedPlace: DeviceScreen.Place? {
+        let model = workspace.current
+        guard model.navigationLinked, !asleep, !isTerminating, !model.isProtected, model.diagnostic == nil,
+              ConsoleSession.current() == .unlocked else { return nil }
+        if editor === model, isStreamDeckLive { return screen.place }
+        guard d200Editor === model, d200Together.isConnected else { return nil }
+        updateFollower()
+        return follower.screen.place
     }
 
     /// Gives the editor the place of the device, or nil to drop one that it has not shown yet.
     func refreshEditorLocation() {
-        editor.receiveDevicePlace(canLinkNavigation ? screen.place : nil)
+        workspace.current.receiveDevicePlace(linkedPlace)
     }
 
-    /// The user has opened a page or folder in the editor. The device follows without running any key.
-    private func browseDevice(_ place: DeviceScreen.Place) {
+    /// The user has opened a page or folder in the editor. The decks follow without running any key.
+    private func browseDecks(_ place: DeviceScreen.Place, from model: EditorModel) {
         // This is newer than any movement of the device that the editor has yet to show.
-        editor.receiveDevicePlace(nil)
-        var next = screen
-        guard editor.canSendBrowse, canLinkNavigation, place != screen.place,
-              next.browse(to: place, board: board) else { return }
-        batch {
-            abandonInput()
-            feedback.clear()
-            pressed = []
-            screen = next
-            // A new revision, even for identical keys, so that a key held now counts only after its release.
-            render()
-        }
+        model.receiveDevicePlace(nil)
+        guard workspace.current === model, model.canSendBrowse, let current = linkedPlace, place != current else { return }
+        let throughStreamDeck = editor === model && isStreamDeckLive
+        var next = throughStreamDeck ? screen : follower.screen
+        guard next.browse(to: place, board: model.deckLayout) else { return }
+        moveDecks(to: next, throughStreamDeck: throughStreamDeck)
     }
 
     /// Independent of USB: saved keys keep their usage current even before a device connects.
@@ -800,12 +1218,18 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                 self.quota.stop()
             }
         }
-        let d200 = workspace.d200
+        followQuotaBoards()
+    }
+
+    private func followQuotaBoards() {
+        let d200 = d200Editor
         quotaBoard = editor.$layout.combineLatest(editor.$diagnostic)
-            .combineLatest(d200.$layout.combineLatest(d200.$diagnostic, d200.$isProtected), d200Controller.$connected)
+            .combineLatest(d200.$layout.combineLatest(d200.$diagnostic, d200.$isProtected),
+                           d200Together.connectedChanges)
             .sink { [weak self] mk2, other, connected in
-                self?.quotaFollower.follow(mk2.1 == nil ? mk2.0 : nil,
-                    d200: connected && other.1 == nil && !other.2 ? other.0 : nil)
+                guard let self else { return }
+                quotaFollower.follow(mk2.1 == nil ? mk2.0 : nil,
+                    d200: connected && other.1 == nil && !other.2 ? other.0 : nil, d200ShowsLocked: usesD200Normally)
             }
     }
 
@@ -814,6 +1238,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             checkConnections()
             render(onlyIfChanged: true)
         }
+        refreshD200()
     }
 
     /// Also called before a key-down is recorded, so that a change from before it cannot affect it.
@@ -837,8 +1262,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard let worker, !stopping else { return }
         cancelMulti()
         launcher.cancel()
-        obs.cancelInput()
-        discord.cancelInput()
+        cancelOBS()
+        cancelDiscord()
         stopping = true
         editor.receiveDevicePlace(nil)
         returnNotice = StartupPolicy.elgatoNotice
@@ -847,27 +1272,41 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     }
 
     @objc private func screenLocked() { leave(.locked) }
-    @objc private func screenUnlocked() { sessionWatch.observe(.unlocked); backups.notify(); d200Backups.notify() }
+    @objc private func screenUnlocked() {
+        sessionWatch.observe(.unlocked)
+        backups.notify()
+        d200Backups.notify()
+        if usesD200Normally { quotaFollower.check() }
+    }
     @objc private func leavingSession() { leave(.unknown) }
 
     private func leave(_ session: ConsoleSession) {
         handoffTask?.cancel()
-        editor.receiveDevicePlace(nil)
-        editor.invalidateTargetPicks()
-        workspace.d200.receiveDevicePlace(nil)
-        workspace.d200.invalidateTargetPicks()
+        leaveEditors()
         backups.locked()
         d200Backups.locked()
         sessionWatch.observe(session)
+        cancelD200Input()
+        // Like an MK.2, it starts at its first page again, even if the lock ends before the next frame.
+        if usesD200Normally {
+            follower.reset()
+            quotaFollower.check()
+        }
+    }
+
+    private func leaveEditors() {
+        for model in workspace.models {
+            model.receiveDevicePlace(nil)
+            model.invalidateTargetPicks()
+        }
+        // The Stream Deck returns to its first page after a lock, and so does a deck that shares it.
+        if usesOneProfile, worker != nil { follower.reset() }
     }
 
     @objc private func sleeping() {
         asleep = true
-        editor.receiveDevicePlace(nil)
         handoffTask?.cancel()
-        editor.invalidateTargetPicks()
-        workspace.d200.receiveDevicePlace(nil)
-        workspace.d200.invalidateTargetPicks()
+        leaveEditors()
         backups.locked()
         d200Backups.locked()
         worker?.suspend(true)
@@ -877,6 +1316,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         feedback.clear()
         resetKeys()
         launcher.cancel()
+        cancelD200Input()
         obs.sleep(true)
         discord.sleep(true)
         home.systemWillSleep()
@@ -914,13 +1354,14 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         BatteryMonitor.shared.setPanel(false)
         recovery.stop(.quitting)
         cancelMulti()
+        cancelD200Input()
         d200Controller.diagnostics.stop()
         quotaBoard = nil
         quotaFollower.follow(nil)
         backups.preferencesChanged()
         d200Backups.preferencesChanged()
         guard discord.needsShutdown || backups.writing || d200Backups.writing
-                || d200Controller.connected || d200Controller.busy else { return .terminateNow }
+                || d200Controller.connected || d200Controller.busy || d200Together.isActive else { return .terminateNow }
         discord.disconnect()
         Task { @MainActor in
             await d200Controller.shutdown()
@@ -951,6 +1392,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         BatteryMonitor.shared.setPanel(false)
         recovery.stop(.quitting)
         cancelMulti()
+        cancelD200Input()
         launcher.cancel()
         quota.stop()
         discord.disconnect()
@@ -969,13 +1411,13 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         if worker != nil { stopping = true }
         editor.receiveDevicePlace(nil)
         launcher.cancel()
-        obs.cancelInput()
-        discord.cancelInput()
+        cancelOBS()
+        cancelDiscord()
         resetKeys()
         baseFrame = nil
         feedback.clear()
         pressed = []
-        board = Board(first: [])
+        run(Board(first: []), in: screen.session)
         screen.refresh(board)
         status = Self.blockedStatus
         worker?.stop()
@@ -991,6 +1433,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         // Freeze presses now, including a hold whose confirmation is already queued.
         // Keep an existing connection until the official target has been verified.
         abandonInput()
+        cancelD200Input()
         feedback.clear()
         pressed = []
         handoffTask = Task { [weak self] in
@@ -1041,8 +1484,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         if let worker {
             cancelMulti()
             launcher.cancel()
-            obs.cancelInput()
-            discord.cancelInput()
+            cancelOBS()
+            cancelDiscord()
             stopping = true
             self.editor.receiveDevicePlace(nil)
             status = "반납 중…"
@@ -1062,47 +1505,113 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         connect()
     }
 
+    /// Connects two MK.2 that act as one. Only on request, and only if exactly two are attached.
+    func connectBoth() {
+        guard mayConnectBoth() else { return }
+        recovery.stop(.user)
+        status = "MK.2 두 대를 찾는 중…"
+        Task { [weak self] in
+            let ids = await Task.detached { SameModel.mk2() }.value
+            // Anything may have happened during the search.
+            guard let self, mayConnectBoth() else { return }
+            guard let ids else {
+                status = SameModel.mk2Missing
+                return
+            }
+            status = "MK.2 두 대 연결 중…"
+            returnPlace = nil
+            connect(both: ids)
+        }
+    }
+
+    private func mayConnectBoth() -> Bool {
+        guard worker == nil, !stopping, !handingOff, !recovering, !asleep, !isTerminating else { return false }
+        guard !editor.isProtected else {
+            status = editor.diagnostic == nil ? "배치 파일을 확인하세요." : Self.blockedStatus
+            return false
+        }
+        guard !officialAppRunning else {
+            status = StartupPolicy.elgatoNotice
+            return false
+        }
+        return true
+    }
+
+    /// One of two devices is gone. Whatever it had started was already cancelled.
+    private func deviceDetached(from id: UInt64) {
+        guard worker != nil, id == connection, !stopping else { return }
+        isPaired = false
+        line.show("MK.2 한 대의 연결이 끊겨 나머지 한 대만 사용합니다.", for: UUID())
+    }
+
     /// Starts the only worker. With `expected`, it opens no other device and reports when all keys are released.
-    private func connect(recovering expected: DeckIdentity? = nil) {
+    /// With `both`, two workers open exactly these devices and act as one.
+    private func connect(recovering expected: DeckIdentity? = nil, both ids: [UInt64]? = nil) {
         guard worker == nil else { return }
         isConnected = true
-        board = editor.layout
+        isPaired = ids != nil
+        run(editor.layout, in: screen.session)
+        followLayout()
+        stayActive(true)
+        connection &+= 1
+        brightnessFailed = false
+        let id = connection
+        let interrupted: @Sendable () -> Void = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connection == id, let worker = self.worker else { return }
+                self.editor.receiveDevicePlace(nil)
+                self.abandonInput()
+                self.feedback.clear()
+                self.pressed = []
+                worker.settle()
+                // Only the other one of two devices can still accept input.
+                guard worker.acceptingInput, !self.stopping else { return }
+                self.batch { self.render(onlyIfChanged: true) }
+                self.refreshEditorLocation()
+            }
+        }
+        let notify: @Sendable (DeckEvent) -> Void = { [weak self] event in
+            DispatchQueue.main.async { [weak self] in self?.receive(event, from: id) }
+        }
+        let device: any DeckDevice
+        if let ids {
+            guard let pair = DeckWorkerPair(deviceIDs: ids, interrupted: interrupted, detached: { [weak self] in
+                DispatchQueue.main.async { [weak self] in self?.deviceDetached(from: id) }
+            }, shared: { [weak self] hold in
+                DispatchQueue.main.async { [weak self] in self?.receive(hold, from: id) }
+            }, notify: notify) else {
+                finish()
+                status = SameModel.mk2Missing
+                return
+            }
+            device = pair
+        } else {
+            device = DeckWorker(recovering: expected, ready: { [weak self] isReady in
+                DispatchQueue.main.async { [weak self] in self?.workerReady(isReady, from: id) }
+            }, interrupted: interrupted, notify: notify)
+        }
+        worker = device
+        shortcutFocus.start()
+        device.setBrightness(BrightnessSettings.load(from: .standard))
+        device.start()
+    }
+
+    private func followLayout() {
         observation = editor.$layout.dropFirst().sink { [weak self] layout in
             guard let self else { return }
             // Keep a deferred request across a save. It will read the refreshed route on dismissal.
-            let wasRunning = self.multiRunner.key != nil
-            self.obs.cancelInput()
-            self.discord.cancelInput()
+            let wasRunning = self.multiRunner.key != nil && (self.multiOwner == nil || self.multiOwner == .mk2)
+            self.cancelOBS()
+            self.cancelDiscord()
             self.resetKeys()
             // New timing applies only to presses that start after this.
-            self.board = layout
-            self.screen.refresh(layout)
+            self.run(layout, in: self.screen.session)
+            self.screen.refresh(self.board)
             self.baseFrame = nil
             self.feedback.clear()
             self.render()
             if wasRunning { self.line.show("배치가 바뀌어 다중 동작 중지함", for: UUID()) }
         }
-        stayActive(true)
-        connection &+= 1
-        brightnessFailed = false
-        let id = connection
-        let device = DeckWorker(recovering: expected, ready: { [weak self] isReady in
-            DispatchQueue.main.async { [weak self] in self?.workerReady(isReady, from: id) }
-        }, interrupted: { [weak self] in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.connection == id, self.worker != nil else { return }
-                self.editor.receiveDevicePlace(nil)
-                self.abandonInput()
-                self.feedback.clear()
-                self.pressed = []
-            }
-        }, notify: { [weak self] event in
-            DispatchQueue.main.async { [weak self] in self?.receive(event, from: id) }
-        })
-        worker = device
-        shortcutFocus.start()
-        device.setBrightness(BrightnessSettings.load(from: .standard))
-        device.start()
     }
 
     /// Passes on settings the user has just applied. Returns false if no device will get them now;
@@ -1185,12 +1694,16 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         guard worker != nil, id == connection, !stopping, recovering else { return }
         recovery.ready(isReady)
         if !recovering {
+            // Another deck with this profile may have moved on in the meantime.
+            let place = screen.place
+            joinSharedPlace()
+            if screen.place != place { batch { render() } }
             showPageStatus()
             refreshEditorLocation()
         }
     }
 
-    private func connectionEnded(_ error: USBError?, of worker: DeckWorker) {
+    private func connectionEnded(_ error: USBError?, of worker: any DeckDevice) {
         let wasStopping = stopping
         usbRelease.ended(error, didConnect: worker.didConnect)
         if handingOff, let error { handoffFailure = error }
@@ -1213,8 +1726,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     /// Drops everything that a key has started or may still start.
     private func abandonInput() {
         launcher.cancel()
-        obs.cancelInput()
-        discord.cancelInput()
+        cancelOBS()
+        cancelDiscord()
         resetKeys()
     }
 
@@ -1229,6 +1742,23 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         if case .session(let state, _) = event, state != .unlocked { handoffTask?.cancel() }
         guard !stopping, editor.diagnostic == nil else { return }
         batch { handle(event) }
+    }
+
+    /// Input of the second device during a shared hold. It reaches Discord only, so it can run nothing else.
+    private func receive(_ hold: SharedHold, from id: UInt64) {
+        guard let worker, id == connection, !stopping, editor.diagnostic == nil else { return }
+        batch {
+            guard case .input(let session, let version, let down, let held, let time) = hold else {
+                return cancelDiscord()
+            }
+            guard !handingOff, time > ignoreInputThrough else { return }
+            guard worker.acceptingInput, !recovering else { return abandonInput() }
+            guard session == generation, version == revision else { return }
+            guard HIDReport.now - time < 0.5 else { return abandonInput() }
+            sharedHeld = held
+            discord.input(down: down, held: held, others: pressed, overlapping: heldActions(besides: .mk2),
+                          entries: screen.entries, screen: screen.session, time: time, from: .mk2Shared(connection))
+        }
     }
 
     private func handle(_ event: DeckEvent) {
@@ -1249,18 +1779,22 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         case .session(let state, let id):
             resetKeys()
             launcher.cancel()
-            obs.cancelInput()
-            discord.cancelInput()
+            cancelOBS()
+            cancelDiscord()
             feedback.clear()
             // Images drawn for the previous session may contain values that this one must not show.
             images.removeAll()
             overlays.removeAll()
             generation = id
             quotaFollower.check()
+            run(saved, in: state)
             screen.transition(to: state, board: board)
             if let place = returnPlace, sessionWatch.isUnbroken { screen.restore(place, board: board) }
             returnPlace = nil
+            if state != .unlocked, usesOneProfile { follower.reset() }
+            joinSharedPlace()
             sessionWatch.begin(state)
+            updateGeometry()
             render()
             refreshEditorLocation()
         case .physical(let physical, let time):
@@ -1281,11 +1815,11 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             }
             guard HIDReport.now - time < 0.5 else {
                 let interrupted = keys.press != nil
-                if let key = multiRunner.key { _ = stopMulti([key]) }
+                if multiOwner == .mk2, let key = multiRunner.key { _ = stopMulti([key]) }
                 resetKeys()
                 launcher.cancel()
-                obs.cancelInput()
-                discord.cancelInput()
+                cancelOBS()
+                cancelDiscord()
                 if interrupted { follow(.interrupted, time: time) }
                 return
             }
@@ -1302,16 +1836,16 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
                                             screen: screen.session, board: board, pressed: time)
                 }
                 // Nothing may start until a key with a long press has been decided.
-                if !discord.hasPress, !obs.hasPress, down.count == 1, physical == held, down == held, let index = down.first,
+                if !hasDiscordPress(on: .mk2), !hasOBSPress(on: .mk2),
+                   down.count == 1, physical == held, down == held, let index = down.first,
                    screen.entries.indices.contains(index), let entry = screen.entries[index], entry.longAction == nil,
                    launcher.consume(entry, screen: screen.session) { return }
-                if !discord.hasPress {
-                    obs.input(down: down, held: physical, entries: screen.entries, screen: screen.session,
-                              time: time, wasClear: wasClear, commonTiming: board.usesCommonTiming,
-                              settings: board.timing)
+                if !hasDiscordPress(on: .mk2) {
+                    sendOBS(down: down, held: physical, screen: screen, board: board, time: time,
+                            wasClear: wasClear, from: .mk2)
                 }
-                discord.input(down: down, held: held, entries: screen.entries, screen: screen.session, time: time,
-                              from: .mk2(connection))
+                discord.input(down: down, held: held, others: sharedHeld, overlapping: heldActions(besides: .mk2),
+                              entries: screen.entries, screen: screen.session, time: time, from: .mk2(connection))
                 let depth = screen.path.count
                 if let key = down.first, screen.press(down, physical: physical, board: board) {
                     cancelMulti()
@@ -1384,18 +1918,31 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         holdTimer = nil
         holdCheck = nil
         keys = HAKeys()
+        sharedHeld = []
     }
 
     // MARK: Lists
 
-    private var multiPlace: MultiProgress.Place {
-        MultiProgress.Place(generation: generation, page: screen.page, path: screen.path)
+    private func multiPlace(of source: DeckSource) -> MultiProgress.Place {
+        multiPlace(of: source, on: deckScreen(of: source))
     }
 
-    private func startMulti(_ press: HAKeys.Press, longPress: Bool) {
-        guard screen.session == .unlocked, ConsoleSession.current() == .unlocked else { return }
+    private func multiPlace(of source: DeckSource, on screen: DeviceScreen) -> MultiProgress.Place {
+        MultiProgress.Place(generation: source == .mk2 ? generation : d200Generation,
+                            page: screen.page, path: screen.path)
+    }
+
+    /// Whether the keys of this deck show and stop the running list. Decks on one page act as one.
+    private func followsMulti(_ source: DeckSource) -> Bool {
+        guard let multiOwner else { return false }
+        return multiOwner.isSameModel(as: source) || sharesScreen
+    }
+
+    private func startMulti(_ press: HAKeys.Press, longPress: Bool, from source: DeckSource) {
+        guard deckScreen(of: source).session == .unlocked, ConsoleSession.current() == .unlocked else { return }
+        let board = deckBoard(of: source), feedback = pressFeedback(of: source)
         func refuse(_ reason: String) {
-            line.show(reason, for: UUID())
+            tell(reason, on: source)
             feedback.mark(.cancelled, key: press.key, started: press.started)
         }
         guard multiRunner.key == nil else { return refuse("다른 다중 동작이 실행 중입니다.") }
@@ -1403,9 +1950,13 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
               press.action(longPress: longPress) == .multi(start.list.id),
               board.multi(start.list.id) == start.list
         else { return refuse("다중 동작을 확인하지 못했습니다. 다시 누르세요.") }
-        let id = multi.begin(start.list, key: press.key, longPress: longPress, started: press.started, at: multiPlace)
+        let id = multi.begin(start.list, key: press.key, longPress: longPress, started: press.started,
+                             at: multiPlace(of: source))
+        multiOwner = source
+        // Its OBS commands end with the list. No other deck may drop them.
+        if !obs.hasPress { obsOwner = source }
         multiRunner.start(start.list, key: press.key, captured: start.captured, local: start.local,
-                          home: home, obs: obs, discord: discord, launcher: launcher,
+                          home: home, obs: obs, discord: discord, launcher: serviceLauncher(of: source),
                           isValid: { [weak self] in self?.allowsMulti(id) ?? false },
                           navigate: { [weak self] command in self?.finishMulti(id, with: command) ?? false },
                           update: { [weak self] text, step in self?.updateMulti(id, text, step: step) })
@@ -1418,45 +1969,65 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     /// Asked directly before each step and after each wait.
     private func allowsMulti(_ id: UUID) -> Bool {
-        worker?.acceptingInput == true && !stopping && editor.diagnostic == nil && screen.session == .unlocked
-            && multi.allows(id, at: multiPlace, board: board) && ConsoleSession.current() == .unlocked
+        guard let source = multiOwner, mayRun(on: source) else { return false }
+        if case .d200(let index) = source, !d200(index).isShowing { return false }
+        return deckScreen(of: source).session == .unlocked
+            && multi.allows(id, at: multiPlace(of: source), board: deckBoard(of: source))
+            && ConsoleSession.current() == .unlocked
     }
 
     private func finishMulti(_ id: UUID, with command: MultiCommand) -> Bool {
-        guard allowsMulti(id), let run = multi.run else { return false }
+        guard allowsMulti(id), let run = multi.run, let source = multiOwner else { return false }
+        guard source == .mk2 else {
+            var next = follower.screen
+            guard next.finish(command, from: run.key, longPress: run.longPress, board: deckBoard(of: source))
+            else { return false }
+            // First, so that the new page does not end the list that opened it.
+            multi.moved(to: multiPlace(of: source, on: next))
+            moveDecks(to: next, throughStreamDeck: sharesScreen)
+            deckDidMove(workspace.profile(on: .d200))
+            return true
+        }
         let depth = screen.path.count
         guard screen.finish(command, from: run.key, longPress: run.longPress, board: board) else { return false }
-        multi.moved(to: multiPlace)
+        multi.moved(to: multiPlace(of: source))
         batch { showPage(openedBy: run.key, started: run.started, from: depth) }
         return true
     }
 
     private func updateMulti(_ id: UUID, _ text: String, step: String?) {
+        let source = multiOwner ?? .mk2
         switch multi.update(id, status: text, step: step) {
         case .ignored: break
-        case .late: line.update(id, with: text)
+        case .late: amend(id, with: text, on: source)
         case .shown:
             // The redraw can replace the text, so it goes first.
             batch { render(onlyIfChanged: true) }
-            line.show(text, for: id)
+            refreshD200()
+            tell(text, for: id, on: source)
         }
     }
 
     /// Returns the key of the list if it is among those that went down, after stopping it.
-    private func stopMulti(_ down: Set<Int>) -> Int? {
-        guard let key = multiRunner.key, down.contains(key) else { return nil }
-        cancelMulti()
-        render(onlyIfChanged: true)
-        line.show("다중 동작 중지함", for: UUID())
+    private func stopMulti(_ down: Set<Int>, on source: DeckSource = .mk2) -> Int? {
+        guard let key = multiRunner.key, down.contains(key), let owner = multiOwner, followsMulti(source)
+        else { return nil }
+        cancelMulti(on: owner)
+        // The redraw of a D200 waits for the release of this key.
+        batch { render(onlyIfChanged: true) }
+        tell("다중 동작 중지함", on: owner)
         return key
     }
 
     /// Does not redraw. Forgets the run first, so nothing it still reports can reach the screen.
-    /// Also ends a test, because it uses the same runner.
-    private func cancelMulti() {
+    /// Also ends a test, because it uses the same runner. The list of another deck goes on.
+    private func cancelMulti(on source: DeckSource = .mk2) {
+        let reason = "기기 조작이나 연결·배치 상태가 바뀌어 테스트를 중지했습니다."
+        guard multiOwner == nil || multiOwner == source else { return multiTest.stop(reason) }
         multi.cancel()
-        multiTest.stop("기기 조작이나 연결·배치 상태가 바뀌어 테스트를 중지했습니다.")
+        multiTest.stop(reason)
         multiRunner.cancel()
+        multiOwner = nil
     }
 
     // MARK: Test of a list
@@ -1480,7 +2051,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     private func testInterruption() -> String? {
         if isTerminating { return "ColaDeck을 종료하는 중입니다." }
-        if editor.diagnostic != nil { return "배치 파일을 확인하세요." }
+        if workspace.current.diagnostic != nil { return "배치 파일을 확인하세요." }
         return ConsoleSession.current() == .unlocked ? nil : "Mac 잠금 해제를 확인하지 못했습니다."
     }
 
@@ -1491,7 +2062,9 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         // The first session of a new connection ends every list.
         if worker != nil, generation == 0 { return "MK.2 연결이 끝난 뒤 다시 실행하세요." }
         if multiRunner.key != nil { return "키로 시작한 다중 동작이 끝난 뒤 다시 실행하세요." }
-        if keys.press != nil || obs.hasPress || discord.hasPress { return "누르고 있는 키를 뗀 뒤 다시 실행하세요." }
+        if keys.press != nil || obs.hasPress || discord.hasPress || d200Routers.contains(where: \.isTiming) {
+            return "누르고 있는 키를 뗀 뒤 다시 실행하세요."
+        }
         return nil
     }
 
@@ -1521,18 +2094,23 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
     private func showPage(openedBy key: Int, started: TimeInterval, from depth: Int) {
         feedback.carry(key, started: started, as: screen.path.count > depth ? .folderOpened : .pressed)
         render()
-        editor.deviceDidBrowse(refreshDevice: refreshEditorLocation)
+        deckDidMove(workspace.profile(on: .mk2))
     }
 
     /// Carries out only the chosen action. The other one never launches or changes anything.
-    private func perform(_ press: HAKeys.Press, longPress: Bool, time: TimeInterval) {
-        // A timer may get here after the device is gone.
-        guard worker?.acceptingInput == true, !stopping, editor.diagnostic == nil,
-              let action = press.action(longPress: longPress) else { return }
+    private func perform(_ press: HAKeys.Press, longPress: Bool, time: TimeInterval, from source: DeckSource = .mk2) {
+        guard mayRun(on: source), let action = press.action(longPress: longPress) else { return }
+        let screen = deckScreen(of: source), board = deckBoard(of: source)
+        let feedback = pressFeedback(of: source), launcher = serviceLauncher(of: source)
         switch action {
         case .folder, .previousPage, .nextPage:
+            guard source == .mk2 else {
+                var next = screen
+                if next.open(press.key, longPress: longPress, board: board) { navigateD200(to: next) }
+                return
+            }
             let depth = screen.path.count
-            guard screen.open(press.key, longPress: longPress, board: board) else { return }
+            guard self.screen.open(press.key, longPress: longPress, board: board) else { return }
             cancelMulti()
             showPage(openedBy: press.key, started: press.started, from: depth)
         case .ha, .preset:
@@ -1540,6 +2118,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         case .obs(let output):
             if let target = press.outputs[output] {
                 // The client reports the request once it is really sent.
+                if !obs.hasPress { obsOwner = source }
                 _ = obs.runShort(output, expecting: target, screen: screen.session, key: press.key,
                                  started: press.started)
             } else {
@@ -1548,49 +2127,50 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             }
         case .discord(let binding):
             guard !launcher.consume(action, screen: screen.session) else { return }
+            let device: HoldDevice = if case .d200(let index) = source { .d200(index, 0) } else { .mk2(connection) }
             discord.run(binding, key: press.key, visible: press.entry.visible, screen: screen.session,
-                        pressed: press.started, time: time)
+                        pressed: press.started, time: time, from: device)
         case .local(.shortcut(let binding)):
             switch shortcuts.run(binding, for: press, longPress: longPress, screen: screen.session) {
             case .sent:
-                line.show("단축키 요청함", for: UUID())
+                tell("단축키 요청함", on: source)
                 feedback.mark(.stopRequested, key: press.key, started: press.started)
             case .failed(let reason):
-                line.show(reason, for: UUID())
+                tell(reason, on: source)
                 feedback.mark(.cancelled, key: press.key, started: press.started)
             case .ignored: break
             }
         case .local(.quit(let target)):
             let request = UUID()
             let outcome = quitApp.run(target, screen: screen.session, isCurrent: {
-                self.worker?.acceptingInput == true && !self.stopping && !self.handingOff && !self.isTerminating && self.editor.diagnostic == nil
+                self.mayRun(on: source) && !self.handingOff && !self.isTerminating
             }) { [weak self] result in
-                self?.line.update(request, with: result.rawValue)
+                self?.amend(request, with: result.rawValue, on: source)
             }
             switch outcome {
             case .requested:
-                line.show("앱 종료 요청함", for: request)
+                tell("앱 종료 요청함", for: request, on: source)
                 feedback.mark(.stopRequested, key: press.key, started: press.started)
             case .failed(let reason):
-                line.show(reason.rawValue, for: request)
+                tell(reason.rawValue, for: request, on: source)
                 feedback.mark(.cancelled, key: press.key, started: press.started)
             case .ignored: break
             }
         case .local(let action):
             let request = UUID()
             let outcome = local.run(action, screen: screen.session) { [weak self] in
-                self?.line.update(request, with: action.failureNotice)
+                self?.amend(request, with: action.failureNotice, on: source)
             }
             switch outcome {
             case .sent:
-                line.show("\(action.label) 요청함", for: request)
+                tell("\(action.label) 요청함", for: request, on: source)
                 feedback.mark(.stopRequested, key: press.key, started: press.started)
             case .failed:
-                line.show(action.failureNotice, for: request)
+                tell(action.failureNotice, for: request, on: source)
                 feedback.mark(.cancelled, key: press.key, started: press.started)
             case .ignored: break
             }
-        case .multi: startMulti(press, longPress: longPress)
+        case .multi: startMulti(press, longPress: longPress, from: source)
         case .quota:
             // Also moves the coordinator to a session that changed since the key-down.
             guard let console = quotaFollower.check()?.session else { return }
@@ -1599,16 +2179,16 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             guard let binding = screen.quotaBinding(for: press, longPress: longPress, console: console,
                                                     board: board) else {
                 if screen.refusesQuota(for: press, longPress: longPress, console: console, board: board) {
-                    line.show(refusal, for: UUID())
+                    tell(refusal, on: source)
                     feedback.mark(.cancelled, key: press.key, started: press.started)
                 }
                 return
             }
             if quota.request(binding.target, session: console) {
-                line.show("사용량 확인 요청함", for: UUID())
+                tell("사용량 확인 요청함", on: source)
                 feedback.mark(.stopRequested, key: press.key, started: press.started)
             } else {
-                line.show(refusal, for: UUID())
+                tell(refusal, on: source)
             }
         }
     }
@@ -1622,7 +2202,8 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             faces[index]?.isolated = NeighborFeedback(key: index, phase: .pressed)
                 .positions(session: screen.session, visible: visible).isEmpty
         }
-        return faces
+        // A locked board can have fewer keys than the deck. The rest stays black.
+        return faces + Array(repeating: nil, count: max(0, DeckSpec.slotCount - faces.count))
     }
 
     private func bitmaps(_ tiles: [DeviceFace?]) -> [KeyBitmaps?] {
@@ -1647,31 +2228,45 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         return result
     }
 
-    private func d200Faces() -> [DeviceFace?] {
-        let model = workspace.d200
-        guard !isTerminating, !asleep, !model.isProtected, model.diagnostic == nil,
-              ConsoleSession.current() == .unlocked else {
+    /// What a D200 shows in this session. All black unless the Mac really is in it.
+    private func d200Faces(in session: ConsoleSession = .unlocked) -> [DeviceFace?] {
+        let black = [DeviceFace?](repeating: nil, count: D200Page.keyCount)
+        guard isD200Usable, ConsoleSession.current() == session else {
             BatteryMonitor.shared.setD200Panel(false)
-            return Array(repeating: nil, count: D200Page.keyCount)
+            return black
         }
-        let board = model.layout
-        if d200Screen.session != .unlocked { d200Screen.transition(to: .unlocked, board: board) }
-        d200Screen.refresh(board)
-        if workspace.current === model, let place = model.savedDisplayPlace {
-            _ = d200Screen.browse(to: place, board: board)
+        updateFollower()
+        let screen = follower.screen
+        guard screen.session == session else { return black }
+        // A new frame would swallow the key-up. It follows once the press is decided.
+        if let d200Shown, d200Shown.token == follower.token, isD200Holding { return d200Shown.faces }
+        let board = d200Board(in: session)
+        // The last stored key has no place on this deck.
+        let entries = screen.entries.prefix(D200Page.keyCount)
+        BatteryMonitor.shared.setD200Panel(entries.indices.contains { screen.battery(at: $0, board: board) != nil })
+        let showsProgress = followsMulti(.d200(0))
+        let faces = entries.enumerated().map { index, entry in
+            entry.map { face($0, at: index, screen: screen, board: board, showsProgress: showsProgress) }
         }
-        let screen = d200Screen
-        BatteryMonitor.shared.setD200Panel(screen.entries.indices.contains { screen.battery(at: $0, board: board) != nil })
-        return screen.entries.enumerated().map { index, entry in
-            entry.map { face($0, at: index, screen: screen, board: board) }
+        let shown = faces + black.dropFirst(faces.count)
+        d200Shown = (follower.token, shown)
+        return shown
+    }
+
+    /// Whether a D200 waits for a key-up that decides something.
+    private var isD200Holding: Bool {
+        d200Routers.enumerated().contains { index, router in
+            router.isTiming || hasDiscordPress(on: .d200(index)) || hasOBSPress(on: .d200(index))
         }
     }
 
     private func face(_ entry: Entry, at index: Int) -> DeviceFace {
-        face(entry, at: index, screen: screen, board: board)
+        face(entry, at: index, screen: screen, board: board, showsProgress: followsMulti(.mk2))
     }
 
-    private func face(_ entry: Entry, at index: Int, screen: DeviceScreen, board: Board) -> DeviceFace {
+    /// `showsProgress` only for the profile that runs the list. Pages of another one can have the same ID.
+    private func face(_ entry: Entry, at index: Int, screen: DeviceScreen, board: Board,
+                      showsProgress: Bool) -> DeviceFace {
         let services = ServiceReader(discord: discord, obs: obs, quota: { [quota] target, now in
             quota.presentation(target, at: now)
         })
@@ -1680,7 +2275,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         if let battery = screen.battery(at: index, board: board) {
             face.applyBattery(BatteryFace(battery, percent: BatteryMonitor.shared.percent(battery)))
         }
-        if board.grid == .mk2, let step = multi.shownStep(at: index, on: screen.page) {
+        if showsProgress, let step = multi.shownStep(at: index, on: screen.page) {
             face.show(progress: step, of: entry, at: index, screen: screen, board: board, home: home,
                       services: services)
         }
@@ -1689,10 +2284,11 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
 
     private func render(onlyIfChanged: Bool = false) {
         guard worker != nil, generation != 0, !stopping, editor.diagnostic == nil else { return }
+        passScreenOn()
         if !onlyIfChanged { baseFrame = nil }
         BatteryMonitor.shared.setPanel(screen.entries.indices.contains { screen.battery(at: $0, board: board) != nil })
         let tiles = displayTiles()
-        let holding = discord.hasPress || obs.hasPress || keys.press != nil
+        let holding = hasDiscordPress(on: .mk2) || hasOBSPress(on: .mk2) || keys.press != nil
         // Avoid dropping a physical release while a temporary action owns the key.
         // Once released, require a fully painted frame before accepting another down.
         let plan = RepaintPlan(from: visibleTiles, to: tiles, onlyIfChanged: onlyIfChanged, holding: holding,
@@ -1706,17 +2302,19 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
             tiles[$0]?.quota != nil || (tiles[$0]?.value != nil && screen.entries[$0]?.battery?.icon != true)
         })
         if !plan.keepsInput {
-            if !onlyIfChanged { launcher.cancel(); obs.resetFrame() }
-            discord.cancelInput()
+            if !onlyIfChanged { launcher.cancel(); cancelOBS(resettingFrame: true) }
+            cancelDiscord()
             keys.cancel()
             holdTimer?.cancel()
             pressed = []
+            sharedHeld = []
             revision &+= 1
             // The cancelled press can no longer run its long action.
             feedback.disarm()
         }
         let keys = bitmaps(tiles)
-        baseFrame = DeckFrame(generation: generation, revision: revision, keys: keys)
+        let holds = screen.entries.indices.filter { DiscordClient.heldAction(of: screen.entries[$0]) != nil }
+        baseFrame = DeckFrame(generation: generation, revision: revision, keys: keys, holds: Set(holds))
         presentFrame()
         showPageStatus(onlyIfChanged: onlyIfChanged, valuesOnly: plan.displayOnly)
     }
@@ -1733,7 +2331,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         let imageFailed = zip(frame.keys, visibleTiles).contains { $0.0 == nil && $0.1 != nil }
         // The changes a list makes to the keys must not hide how far it is or how it ended.
         if onlyIfChanged, !imageFailed, multi.owns(line.text) { return }
-        line.showPage("MK.2 · \(mode) · \(name)", valuesOnly: valuesOnly, imageFailed: imageFailed)
+        line.showPage("\(isPaired ? "MK.2 두 대" : "MK.2") · \(mode) · \(name)", valuesOnly: valuesOnly, imageFailed: imageFailed)
     }
 
     // Keep feedback out of render(): changing a decoration must not replace
@@ -1793,22 +2391,24 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         images.removeAll()
         overlays.removeAll()
         guard let frame = baseFrame else { return }
-        baseFrame = DeckFrame(generation: frame.generation, revision: frame.revision, keys: bitmaps(visibleTiles))
+        baseFrame = DeckFrame(generation: frame.generation, revision: frame.revision, keys: bitmaps(visibleTiles),
+                              holds: frame.holds)
         presentFrame()
     }
 
     private func finish() {
         baseFrame = nil
-        shortcutFocus.stop()
+        if !usesD200Normally { shortcutFocus.stop() }
         displays.stop()
         feedback.clear()
         overlays.removeAll()
         lastDown = 0
         launcher.cancel()
-        obs.cancelInput()
-        discord.cancelInput()
+        cancelOBS()
+        cancelDiscord()
         resetKeys()
-        multi = MultiProgress()
+        // The list of a D200 goes on without an MK.2.
+        if multiOwner == nil { multi = MultiProgress() } else { _ = multi.observe([]) }
         visibleTiles = []
         deferredRevision = false
         observation = nil
@@ -1822,5 +2422,7 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         stayActive(false)
         stopping = false
         isConnected = false
+        isPaired = false
+        updateGeometry()
     }
 }

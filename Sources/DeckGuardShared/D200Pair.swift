@@ -1,7 +1,7 @@
 import Foundation
 import IOKit
 
-/// The two HID interfaces of the only attached D200, found without opening anything.
+/// The two HID interfaces of one attached D200, found without opening anything.
 public struct D200Pair: Equatable, Sendable {
     /// Registry ID of the USB device. A replugged device gets a new one.
     public let parentID: UInt64
@@ -9,12 +9,30 @@ public struct D200Pair: Equatable, Sendable {
     package let keyboardID: UInt64
     public let serial: String?
 
+    /// The only attached D200. Refuses to choose between several.
     public static func discover() throws -> D200Pair {
-        try validate(parents: Registry.usbParents(), devices: Registry.hidDevices())
+        let found = try attached()
+        return try validate(parents: found.parents, devices: found.devices)
+    }
+
+    /// The D200 with this USB registry ID, also if others are attached.
+    public static func discover(parentID: UInt64) throws -> D200Pair {
+        let found = try attached()
+        return try select(parentID: parentID, parents: found.parents, devices: found.devices)
+    }
+
+    /// Every attached D200 by `parentID`, or an error if any of them is incomplete or unclear.
+    public static func discoverAll() throws -> [D200Pair] {
+        let found = try attached()
+        return try validateAll(parents: found.parents, devices: found.devices)
+    }
+
+    private static func attached() throws -> (parents: [USBParentRecord], devices: [HIDRecord]) {
+        try snapshot(parents: Registry.usbParents, devices: Registry.hidDevices)
     }
 }
 
-package struct USBParentRecord: Sendable {
+package struct USBParentRecord: Equatable, Sendable {
     package var id: UInt64
     package var location: UInt32?
 
@@ -65,6 +83,23 @@ extension D200Pair {
     package static let vendor = 0x2207
     package static let product = 0x0019
 
+    /// Both lists are read one after the other. Another D200 plugged in or out in between would make a healthy one
+    /// look doubtful, so they are read again. The last reading is returned as it is, for validation to refuse.
+    package static func snapshot(attempts: Int = 3, parents: () throws -> [USBParentRecord],
+                                 devices: () throws -> [HIDRecord]) throws
+        -> (parents: [USBParentRecord], devices: [HIDRecord]) {
+        var before = try parents()
+        var left = attempts
+        while true {
+            left -= 1
+            let found = try devices()
+            guard left > 0 else { return (before, found) }
+            let after = try parents()
+            if after == before { return (before, found) }
+            before = after
+        }
+    }
+
     /// `parents` and `devices` hold everything with the D200 vendor and product ID.
     package static func validate(parents: [USBParentRecord], devices: [HIDRecord]) throws -> D200Pair {
         guard let parent = parents.first else { throw DeckGuardError.deviceNotFound }
@@ -81,6 +116,29 @@ extension D200Pair {
         let serial = consumers[0].serial.flatMap { $0.isEmpty ? nil : $0 }
         return D200Pair(parentID: parent.id, consumerID: consumers[0].id,
                         keyboardID: keyboards[0].id, serial: serial)
+    }
+
+    /// Applies the rules of `validate` to one device. Takes the same complete lists.
+    package static func select(parentID: UInt64, parents: [USBParentRecord],
+                               devices: [HIDRecord]) throws -> D200Pair {
+        guard !parents.isEmpty else { throw DeckGuardError.deviceNotFound }
+        guard let parent = parents.first(where: { $0.id == parentID }) else { throw DeckGuardError.deviceChanged }
+        let known = Set(parents.map(\.id))
+        guard known.count == parents.count, Set(parents.map(\.location)).count == parents.count
+        else { throw DeckGuardError.deviceAmbiguous }
+        // An interface that belongs to none of the devices makes every pairing doubtful.
+        guard devices.allSatisfy({ $0.parentID.map(known.contains) == true })
+        else { throw DeckGuardError.deviceMismatch }
+        // Keeps interfaces that only claim the same port, so that `validate` refuses them.
+        let own = devices.filter { $0.parentID == parentID || $0.location == parent.location }
+        return try validate(parents: [parent], devices: own)
+    }
+
+    package static func validateAll(parents: [USBParentRecord], devices: [HIDRecord]) throws -> [D200Pair] {
+        guard !parents.isEmpty || devices.isEmpty else { throw DeckGuardError.deviceMismatch }
+        return try parents.map(\.id).sorted().map {
+            try select(parentID: $0, parents: parents, devices: devices)
+        }
     }
 }
 

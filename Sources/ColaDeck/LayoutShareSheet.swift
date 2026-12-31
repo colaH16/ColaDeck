@@ -134,8 +134,8 @@ struct LayoutShareSheet: View {
         Section {
             if mode.importing, preview.layout.board.grid != before.grid {
                 Text(before.grid == .mk2
-                     ? "D200 보관함에 있는 15번은 MK.2에서 실제로 누를 수 있는 키가 됩니다."
-                     : "MK.2의 15번은 D200의 보관함에 들어가고 14번은 넓은 키 하나가 됩니다.")
+                     ? "15번 키도 저장한 잠금 권한에 따라 잠금 중에 표시할 수 있게 됩니다. 가져온 뒤 권한을 확인하세요."
+                     : "이 프로필은 15번 키를 잠금 중에 표시하지 않습니다. 잠금 해제 중에는 15키 기기에서 그대로 쓸 수 있습니다.")
                     .foregroundStyle(.orange)
             }
             if let address = preview.layout.address {

@@ -13,6 +13,14 @@ typedef struct CDHID CDHID;
 
 // Finds the only connected device without opening it. Release it with cd_close.
 CDHID *cd_find(int *status);
+// Lists the USB devices of all connected decks without opening anything, by registry
+// ID. An ID is valid only until the device is unplugged. Returns the number of IDs
+// (0 without a device) or -1 with a status if the list would be incomplete or unclear.
+// Safe on any thread.
+int cd_parents(uint64_t *ids, int capacity, int *status);
+// Like cd_find, but only for the deck on this USB device; others are ignored.
+// cd_start then checks the USB device again after opening.
+CDHID *cd_find_parent(uint64_t parentID, int *status);
 // Length of the serial copied to bytes, or 0 if it is missing, not plain ASCII or
 // longer than capacity. Not terminated. Never print, log or store it.
 int cd_serial(CDHID *d, uint8_t *bytes, int capacity);

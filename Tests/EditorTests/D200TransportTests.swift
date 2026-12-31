@@ -23,6 +23,16 @@ struct D200TransportTests {
         #expect(link.discardPending())
     }
 
+    @Test func onlyTheLatestQuestionIsTakenAndOnlyOnce() {
+        let link = D200Transport(consumerID: 0, event: { _ in })
+        #expect(link.takeHold() == nil)
+        link.confirm(1)
+        link.confirm(2)
+        #expect(!link.discardPending())
+        #expect(link.takeHold() == 2)
+        #expect(link.takeHold() == nil)
+    }
+
     @Test func fixedReports() {
         #expect(D200Wire.infoRequest == packet(0, 3, length: 0))
         #expect(D200Wire.background == packet(0, 6, length: 10, Array("2|||||24H|".utf8)))

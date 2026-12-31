@@ -134,6 +134,18 @@ final class DeckWorkerTests: XCTestCase {
         XCTAssertTrue(log.generations.isEmpty)
     }
 
+    func testStopBeforeTheThreadRunsOpensNothing() {
+        let device = FakeTransport(), log = EventLog()
+        device.openError = USBError.occupied // Would be returned by any attempt to open.
+        let worker = DeckWorker(notify: log.append)
+        worker.present(frame(1, 1))
+        worker.stop()
+        XCTAssertNil(run(worker, device))
+        XCTAssertTrue(device.writes.isEmpty && log.generations.isEmpty)
+        XCTAssertEqual(device.closeCount, 0)
+        XCTAssertFalse(worker.didConnect)
+    }
+
     func testErrorsAreReturnedAndDeviceIsReleased() {
         let resetBytes = reset.bytes, wipeBytes = wipe.bytes
         let cases: [(USBError?, (FakeTransport) -> Void)] = [

@@ -33,16 +33,23 @@ struct AppAppearanceEditorTests {
             model.draft.visible = true
             model.draft.selectBackground(other)
             model.draft.appBackground?.showLocked = true
+            model.draft.appBackground?.running = 0xFA40AB
+            model.draft.appBackground?.stopped = 0x001122
             try #require(model.canSave)
             model.saveDraft()
             try #require(!model.isDirty, "\(model.status)")
             let original = model.draft
             #expect(original.appBackground?.showLocked == true)
-            let suggestion = try #require(AppFaceChange(in: model, action: action, longPress: true, icon: icon))
+            let suggestion = try #require(AppFaceChange(in: model, action: action, longPress: true, icon: icon,
+                                                        background: target))
             #expect(suggestion.apply(part, in: model))
             var expected = original
-            if part != .name { expected.chooseAppIcon(icon, isNew: false) }
-            if part != .icon { expected.title = "Paint 종료" }
+            if [.icon, .both, .all].contains(part) { expected.chooseAppIcon(icon, isNew: false) }
+            if [.name, .both, .all].contains(part) { expected.title = "Paint 종료" }
+            if [.background, .all].contains(part) {
+                // Custom colors stay, but the new app is not shown on the lock screen.
+                expected.appBackground = AppBackground(target: target, running: 0xFA40AB, stopped: 0x001122)
+            }
             #expect(model.draft == expected)
             model.undo()
             #expect(model.draft == original)
@@ -53,6 +60,97 @@ struct AppAppearanceEditorTests {
             try #require(!model.isDirty, "\(model.status)")
             #expect(EditorModel(store: store).draft == expected)
         }
+    }
+
+    @Test func fourButtonsAreOfferedInOrder() {
+        #expect(AppFacePart.offered.map(\.button) == ["이름만", "앱 아이콘만", "동적 배경 적용", "전부 적용"])
+    }
+
+    @Test func anyTwoRecommendationsCombineInEitherOrder() throws {
+        try withModel { model, _, icon in
+            let action = LocalAction.openApp(target)
+            model.draft.setLocal(action, longPress: false)
+            model.draft.title = "내 키"
+            model.draft.subtitle = "둘째"
+            model.draft.chooseIcon("heart.fill", isNew: true)
+            try #require(model.canSave)
+            model.saveDraft()
+            try #require(!model.isDirty, "\(model.status)")
+            let original = model.draft
+            let parts: [AppFacePart] = [.name, .icon, .background]
+            for first in parts {
+                for second in parts where second != first {
+                    for part in [first, second] {
+                        let change = try #require(AppFaceChange(in: model, action: action, longPress: false,
+                                                                icon: icon, background: target))
+                        #expect(change.apply(part, in: model))
+                    }
+                    var expected = original
+                    if first == .name || second == .name { expected.title = "Paint" }
+                    if first == .icon || second == .icon { expected.chooseAppIcon(icon, isNew: false) }
+                    if first == .background || second == .background {
+                        expected.appBackground = AppBackground(target: target)
+                    }
+                    #expect(model.draft == expected, "\(first), \(second)")
+                    model.revertDraft()
+                    try #require(model.draft == original)
+                }
+            }
+        }
+    }
+
+    @Test func backgroundWorksWithoutAnIconAndReplacesOnlyTheBatteryBackground() throws {
+        try withModel { model, _, _ in
+            let action = LocalAction.openApp(target)
+            let keyboard = BatteryTarget(kind: .keyboard, id: String(repeating: "a", count: 64))
+            model.draft.setLocal(action, longPress: false)
+            model.draft.title = "내 키"
+            model.draft.useBatteryIcon()
+            model.draft.useBatteryBackground()
+            model.draft.battery?.target = keyboard
+            let before = model.draft
+            let change = try #require(AppFaceChange(in: model, action: action, longPress: false, icon: nil,
+                                                    background: target))
+            #expect(change.replacesBattery)
+            #expect(!change.allows(.icon) && !change.allows(.all))
+            #expect(!change.apply(.all, in: model) && model.draft == before) // Never applies only some of it.
+            #expect(change.apply(.background, in: model))
+            #expect(model.draft.appBackground == AppBackground(target: target))
+            #expect(model.draft.battery == BatteryRule(target: keyboard, icon: true))
+            #expect(model.draft.title == "내 키" && model.draft.action == before.action)
+            #expect(!change.apply(.background, in: model)) // Stale.
+            let next = try #require(AppFaceChange(in: model, action: action, longPress: false, icon: nil))
+            #expect(!next.replacesBattery && !next.allows(.background) && next.allows(.name))
+        }
+    }
+
+    @Test func backgroundOfTheSameAppKeepsItsPermission() throws {
+        try withModel { model, _, _ in
+            let action = LocalAction.openApp(target)
+            model.draft.setLocal(action, longPress: false)
+            model.draft.visible = true
+            model.draft.selectBackground(target)
+            model.draft.appBackground?.showLocked = true
+            let before = model.draft
+            #expect(before.appBackground?.showLocked == true)
+            let change = try #require(AppFaceChange(in: model, action: action, longPress: false, icon: nil,
+                                                    background: target))
+            #expect(change.apply(.background, in: model) && model.draft == before)
+        }
+    }
+
+    @Test func suggestedTargetInspectsLegacyPathsAndRejectsReplacedApps() async {
+        let app = target
+        let invalid = AppTarget(path: app.path, bundleID: app.bundleID, identity: "")
+        let legacy = LocalAction.app(app.path)
+        #expect(await legacy.suggestedTarget(inspect: { $0 == app.path ? app : nil }, matches: { _ in false }) == app)
+        #expect(await legacy.suggestedTarget(inspect: { _ in nil }, matches: { _ in true }) == nil)
+        #expect(await legacy.suggestedTarget(inspect: { _ in invalid }, matches: { _ in true }) == nil)
+        for action in [LocalAction.openApp(app), .quit(app)] {
+            #expect(await action.suggestedTarget(inspect: { _ in nil }, matches: { $0 == app }) == app)
+            #expect(await action.suggestedTarget(inspect: { _ in app }, matches: { _ in false }) == nil)
+        }
+        #expect(await LocalAction.media(.mute).suggestedTarget(inspect: { _ in app }, matches: { _ in true }) == nil)
     }
 
     // The icon that was loaded for one key must not be offered for, or applied to, another one.

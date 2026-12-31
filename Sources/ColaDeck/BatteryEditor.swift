@@ -44,6 +44,16 @@ extension TileDraft {
     }
 }
 
+extension EditorModel {
+    /// Works for every key, whether or not the drawn deck has it. A late choice, or one that is not listed, is dropped.
+    func chooseBattery(_ target: BatteryTarget?, replacing old: BatteryTarget?, scope: TargetPickScope,
+                       among devices: [BatteryDevice]) {
+        guard !readOnly, pickScope == scope, draft.battery?.target == old,
+              let target, devices.contains(where: { $0.target == target }) else { return }
+        draft.battery?.target = target
+    }
+}
+
 /// Icon and background edit the same target and lock permission. A disconnected
 /// choice stays selected; joining or leaving the list never selects a device.
 @MainActor
@@ -98,11 +108,7 @@ struct BatteryEditor: View {
         let scope = model.pickScope
         return Picker("기기", selection: Binding(
             get: { model.draft.battery?.target },
-            set: { target in
-                guard !model.readOnly, model.pickScope == scope, model.draft.battery?.target == rule.target,
-                      let target, monitor.devices.contains(where: { $0.target == target }) else { return }
-                model.draft.battery?.target = target
-            }
+            set: { model.chooseBattery($0, replacing: rule.target, scope: scope, among: monitor.devices) }
         )) {
             Text("기기 선택").tag(nil as BatteryTarget?).disabled(true)
             if let target = rule.target, !monitor.devices.contains(where: { $0.target == target }) {
@@ -114,10 +120,8 @@ struct BatteryEditor: View {
         }
         .pickerStyle(.menu)
         .background {
-            // Keep the retained target editable from the known catalog without starting a poll.
-            if !model.isStorage(model.selection) {
-                Color.clear.onAppear { monitor.beginPicking() }.onDisappear { monitor.endPicking() }
-            }
+            // Also for a key in the storage. Nothing else may read the devices, which would leave none to choose.
+            Color.clear.onAppear { monitor.beginPicking() }.onDisappear { monitor.endPicking() }
         }
     }
 

@@ -101,6 +101,19 @@ struct HIDCalls {
         let device: OpaquePointer? = cd_find(&status)
         return (device, status)
     }
+    /// Finds only the device with this USB registry ID.
+    var findSelected: (UInt64) -> (device: OpaquePointer?, status: Int32) = { id in
+        var status: Int32 = 0
+        let device: OpaquePointer? = cd_find_parent(id, &status)
+        return (device, status)
+    }
+    /// USB registry IDs of all connected devices.
+    var list: () -> (ids: [UInt64], status: Int32) = {
+        var ids = [UInt64](repeating: 0, count: 32)
+        var status: Int32 = 0
+        let count = cd_parents(&ids, 32, &status)
+        return (Array(ids.prefix(max(0, Int(count)))), status)
+    }
     var serial: (OpaquePointer) -> String? = { device in
         var bytes = [UInt8](repeating: 0, count: 64)
         let length = cd_serial(device, &bytes, 64)
@@ -121,14 +134,34 @@ struct HIDCalls {
 /// Created and used exclusively inside a single worker thread.
 final class USBTransport: DeckTransport {
     private let calls: HIDCalls
+    /// Nil opens only a device that is the only one.
+    private let deviceID: UInt64?
     private var handle: OpaquePointer?
     private var buffer = [UInt8](repeating: 0, count: 1024)
     private var wasRemoved = false
     /// Both this and `removed` stay available after `close()`, until the next open.
     private(set) var identity: DeckIdentity?
 
-    init(calls: HIDCalls) { self.calls = calls }
+    init(calls: HIDCalls) {
+        self.calls = calls
+        deviceID = nil
+    }
+
     convenience init() { self.init(calls: HIDCalls()) }
+
+    /// Opens only the device with this ID from `deviceIDs()`, never another one in its place.
+    init(deviceID: UInt64, calls: HIDCalls = HIDCalls()) {
+        self.calls = calls
+        self.deviceID = deviceID
+    }
+
+    /// USB registry IDs of all connected devices, without opening any. Safe on any thread.
+    /// An ID is valid until the device is unplugged and says nothing about its identity.
+    static func deviceIDs(calls: HIDCalls = HIDCalls()) throws -> [UInt64] {
+        let found = calls.list()
+        guard found.status == 0 else { throw failure(found.status) }
+        return found.ids.sorted()
+    }
 
     /// Checks whether the expected device is back, without opening it. Safe on any thread, and
     /// independent of any open transport. `open(matching:)` checks again.
@@ -137,13 +170,22 @@ final class USBTransport: DeckTransport {
     }
 
     static func probe(matching expected: DeckIdentity, calls: HIDCalls) throws {
-        let device = try find(calls)
+        try probe(matching: expected, selected: nil, calls)
+    }
+
+    /// The same check for one of several connected devices.
+    static func probe(matching expected: DeckIdentity, deviceID: UInt64, calls: HIDCalls = HIDCalls()) throws {
+        try probe(matching: expected, selected: deviceID, calls)
+    }
+
+    private static func probe(matching expected: DeckIdentity, selected: UInt64?, _ calls: HIDCalls) throws {
+        let device = try find(selected, calls)
         defer { _ = calls.close(device) }
         try expected.verify(identify(device, calls))
     }
 
-    private static func find(_ calls: HIDCalls) throws -> OpaquePointer {
-        let found = calls.find()
+    private static func find(_ deviceID: UInt64?, _ calls: HIDCalls) throws -> OpaquePointer {
+        let found = deviceID.map { calls.findSelected($0) } ?? calls.find()
         guard let device = found.device else { throw failure(found.status) }
         return device
     }
@@ -169,14 +211,14 @@ final class USBTransport: DeckTransport {
         guard handle == nil else { throw USBError.connection }
         identity = nil
         wasRemoved = false
-        let device = try Self.find(calls)
+        let device = try Self.find(deviceID, calls)
         let found = Self.identify(device, calls)
         do {
             try check(found)
             let status = calls.start(device)
             guard status == 0 else { throw Self.failure(status) }
         } catch {
-            _ = calls.close(device) // Never opened, so there is nothing to report.
+            _ = calls.close(device) // Never used, so there is nothing to report.
             throw error
         }
         handle = device

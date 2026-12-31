@@ -53,9 +53,8 @@ struct QuitGuard {
             }
         case .recording, .idle: break
         }
-        let other = workspace.selected == .mk2 ? workspace.d200 : workspace.mk2
-        return allowsQuit(workspace.current, label: workspace.selected.editorName)
-            && allowsQuit(other, label: other.grid.editorName)
+        let others = workspace.models.filter { $0 !== workspace.current }
+        return ([workspace.current] + others).allSatisfy { allowsQuit($0, label: $0.profileName) }
     }
 
     /// False keeps the app running with all input that was not saved.

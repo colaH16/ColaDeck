@@ -96,7 +96,7 @@ extension EditorModel {
     }
 
     func moveTitle(from source: Int, to destination: Int) -> String {
-        let place = "\(destination + 1)번" + (grid == .d200 && destination == grid.keyCount ? " 보관함" : "")
+        let place = "\(destination + 1)번" + (isStorage(destination) ? " 보관함" : "")
         switch keyMove(from: source, to: destination) {
         case .move?: return "\(place) 빈 칸으로 이동"
         case .swap?:
@@ -165,8 +165,8 @@ struct KeyMoveActions: View {
     ]
 
     var body: some View {
-        if model.grid == .d200 {
-            let storage = model.grid.keyCount
+        if model.showsStorage {
+            let storage = model.displayGrid.keyCount
             if source == storage {
                 KeyMoveItems(model: model, source: source)
             } else if model.keyMove(from: source, to: storage) != nil {
@@ -178,7 +178,7 @@ struct KeyMoveActions: View {
         ForEach(Self.directions.indices, id: \.self) { position in
             let item = Self.directions[position]
             // Moves from and to the storage are offered above.
-            if let destination = DeckSpec.neighbor(of: source, toward: item.direction, grid: model.grid),
+            if let destination = DeckSpec.neighbor(of: source, toward: item.direction, grid: model.displayGrid),
                !model.isStorage(source), !model.isStorage(destination),
                model.keyMove(from: source, to: destination) != nil {
                 Button("\(item.name) \(model.moveTitle(from: source, to: destination))") {

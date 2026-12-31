@@ -3,6 +3,7 @@ import DeckCore
 import Foundation
 
 extension DeckGrid {
+    /// Part of stored labels and folder names, so it never changes. Not the name of a profile.
     var backupName: String { self == .mk2 ? "MK.2" : "D200" }
     func backupKey(_ key: String) -> String { self == .mk2 ? key : key + ".d200" }
 }

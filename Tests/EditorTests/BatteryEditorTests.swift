@@ -70,6 +70,28 @@ struct BatteryEditorTests {
         }
     }
 
+    @Test func aKeyInTheStorageCanChooseItsDevice() throws {
+        try withModel { model, store in
+            let devices = [BatteryDevice(target: keyboard, name: "Test", percent: 50)]
+            model.geometry = .d200
+            model.select(14)
+            #expect(model.isStorage(14))
+            model.draft.title = "배터리"
+            model.draft.useBatteryBackground()
+            let scope = model.pickScope
+            model.chooseBattery(other, replacing: nil, scope: scope, among: devices)
+            #expect(model.draft.battery?.target == nil) // Not listed.
+            model.chooseBattery(keyboard, replacing: nil, scope: scope, among: devices)
+            #expect(model.draft.battery?.target == keyboard && model.canSave)
+            model.saveDraft()
+
+            let saved = try #require(try store.load().slots(model.page)[14])
+            #expect(saved.battery?.target == keyboard)
+            // Choosing a device allows nothing on the lock screen.
+            #expect(saved.battery?.showLocked == false && !saved.visible)
+        }
+    }
+
     @Test func switchingInformationKeepsIndependentBackground() throws {
         try withModel { model, _ in
             let server = UUID()

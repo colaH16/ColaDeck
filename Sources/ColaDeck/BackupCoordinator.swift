@@ -52,6 +52,8 @@ final class BackupCoordinator: ObservableObject {
     let session: () -> ConsoleSession
     let issues: RestoreIssueTracker
     var available: () -> Bool = { true }
+    /// For display only. Storage always uses `grid`.
+    var profileName: @MainActor (DeckGrid) -> String = { ProfilePreferences.standard.name($0) }
     var didRestore: (BackupGeneral, BackupGeneral) -> Void = { _,_ in }
     @Published private(set) var options: BackupOptions
     @Published private(set) var status: BackupStatus?
@@ -257,7 +259,7 @@ final class BackupCoordinator: ObservableObject {
         if !failed || !unlocked { overlay?.hide() }
         guard clock.shouldShow(failed: failed, unlocked: unlocked, now: ProcessInfo.processInfo.systemUptime) else { return }
         if overlay == nil { overlay = BackupOverlay() }
-        overlay?.show(local: localFailure != nil, grid: grid)
+        overlay?.show(local: localFailure != nil, profile: profileLabel, grid: grid)
     }
 
     func password(_ supplied: String = "") async throws -> String? {
@@ -274,6 +276,7 @@ final class BackupCoordinator: ObservableObject {
     func configure(_ new: BackupOptions, password: String) async throws {
         guard archive.grid == grid, new.valid, !defaults.objectIsForced(forKey: grid.backupKey(BackupOptions.key)) else { throw BackupProblem.settings }
         guard session() == .unlocked, !working, !restoring else { throw BackupProblem.busy }
+        message = nil
         working = true
         defer { working = false }
         let previous = options
@@ -316,6 +319,8 @@ final class BackupCoordinator: ObservableObject {
     }
 
     func manual(_ model: EditorModel) async throws {
+        // An earlier success must not stand next to a new failure.
+        message = nil
         guard model.grid == grid, !working, !restoring, !model.isProtected, !paused, session() == .unlocked else { throw BackupProblem.busy }
         working = true
         defer { working = false }
@@ -330,7 +335,7 @@ final class BackupCoordinator: ObservableObject {
             try await archive.save(saved, kind: .manual, policy: options.policy)
             retryManual = false
             localFailure = nil
-            message = "저장된 배치를 이 Mac에 백업했습니다."
+            message = "‘\(profileLabel)’ 프로필의 저장된 배치를 이 Mac에 백업했습니다."
         } catch {
             retryManual = true
             localFailure = Self.manualError
@@ -390,6 +395,7 @@ final class BackupCoordinator: ObservableObject {
     func beginRestore() throws {
         guard archive.grid == grid, !paused else { throw BackupProblem.settings }
         guard !restoring, !working, peer?.restoring != true else { throw BackupProblem.busy }
+        message = nil
         restoring = true
     }
 

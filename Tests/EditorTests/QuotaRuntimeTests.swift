@@ -427,4 +427,15 @@ struct QuotaRuntimeTests {
         follower.sleep(false)
         #expect(gate.scopes.last == QuotaFollower.Scope(accounts: [.codex], session: .locked))
     }
+
+    @Test func aD200AddsLockedAccountsOnlyIfItShowsTheLockScreen() throws {
+        let gate = Gate(), follower = gate.makeFollower()
+        defer { follower.follow(nil); gate.open() }
+        let board = try makeBoard(key(shows: .codex, locked: true), key(shows: .claudeMax))
+        gate.session = .locked
+        follower.follow(nil, d200: board)
+        #expect(gate.scopes.last == QuotaFollower.Scope(accounts: [], session: .locked))
+        follower.follow(nil, d200: board, d200ShowsLocked: true)
+        #expect(gate.scopes.last == QuotaFollower.Scope(accounts: [.codex], session: .locked))
+    }
 }

@@ -6,6 +6,14 @@ struct HoldDevice: Hashable, Sendable {
     let connection: UInt64
 
     static func mk2(_ connection: UInt64) -> HoldDevice { HoldDevice(id: "mk2", connection: connection) }
+    /// Whichever of two MK.2 joined the hold of the other one.
+    static func mk2Shared(_ connection: UInt64) -> HoldDevice {
+        HoldDevice(id: "mk2.shared", connection: connection)
+    }
+    /// One of up to two D200. Each has its own connection.
+    static func d200(_ index: Int, _ connection: UInt64) -> HoldDevice {
+        HoldDevice(id: "d200.\(index)", connection: connection)
+    }
 }
 
 /// A physical key that can hold a temporary action.
@@ -26,8 +34,12 @@ struct DiscordHolds {
         let down: Set<Int>
         let held: Set<Int>
         /// The held keys with a temporary action. Every other held key is a foreign one.
+        /// Keys held on another device may be included. They only tell whether opposite actions overlap.
         let actions: [Int: DiscordAction]
         let time: Double
+        /// Temporary actions of keys held on decks that may show other entries. Like the keys of another
+        /// device in `actions`, they only tell whether opposite actions overlap.
+        var overlapping: Set<DiscordAction> = []
     }
 
     struct Group: Equatable {
@@ -35,6 +47,8 @@ struct DiscordHolds {
         /// The key and time of the first key-down.
         let key: Int
         let started: Double
+        /// The time of the newest key-down.
+        fileprivate(set) var latest: Double
         /// Empty only for a group that was given up before it started and still has to mute.
         fileprivate(set) var sources: Set<HoldSource>
         /// Opposite actions overlapped, so the microphone stays muted at the end.
@@ -62,8 +76,12 @@ struct DiscordHolds {
         guard drop(where: { $0.device.id == device.id && $0.device != device }) == .none else { return .cancelled }
 
         guard report.held.allSatisfy({ report.actions[$0] != nil }) else {
-            cancel()
-            return .cancelled
+            guard let current = group, current.sources.contains(where: { $0.device != device }) else {
+                cancel()
+                return .cancelled
+            }
+            // Another device goes on holding. A foreign key ends only what its own device holds.
+            return drop { $0.device == device }
         }
 
         let down = report.down.intersection(report.held)
@@ -78,15 +96,23 @@ struct DiscordHolds {
         }
 
         let sources = Set(chosen.map { HoldSource(device: device, key: $0) })
-        let mixed = Set(report.actions.values).count > 1
+        let mixed = Set(report.actions.values).union(report.overlapping).count > 1
         if var current = group, current.action == action, !current.sources.isEmpty {
             current.sources = current.sources.filter { !isReleased($0) }.union(sources)
             current.mixed = current.mixed || mixed
+            current.latest = max(current.latest, report.time)
             group = current
             return .none
         }
+        // Reports of two devices can arrive out of order. The later key-down wins, not the later report.
+        if var current = group, !current.sources.isEmpty, report.time < current.latest {
+            current.sources = current.sources.filter { !isReleased($0) }
+            current.mixed = true
+            return update(current)
+        }
         let replaces = group != nil && !isWaiting
-        group = Group(action: action, key: key, started: report.time, sources: sources, mixed: mixed || group != nil)
+        group = Group(action: action, key: key, started: report.time, latest: report.time, sources: sources,
+                      mixed: mixed || group != nil)
         isWaiting = true
         return replaces ? .replaced : .none
     }
@@ -95,6 +121,14 @@ struct DiscordHolds {
     mutating func lose(_ device: HoldDevice) -> Change {
         retired[device.id] = max(retired[device.id] ?? 0, device.connection)
         return drop { $0.device == device }
+    }
+
+    /// The IDs of the devices that hold the action now.
+    var devices: Set<String> { Set((group?.sources ?? []).map(\.device.id)) }
+
+    /// The held keys of these devices do not count anymore, but their next key-down does.
+    mutating func cancel(_ ids: Set<String>) {
+        _ = drop { ids.contains($0.device.id) }
     }
 
     /// The waiting group takes over.
@@ -108,7 +142,7 @@ struct DiscordHolds {
         if isWaiting {
             group?.mixed = true
         } else {
-            group = Group(action: .silence, key: key, started: started, sources: [], mixed: true)
+            group = Group(action: .silence, key: key, started: started, latest: started, sources: [], mixed: true)
             isWaiting = true
         }
     }

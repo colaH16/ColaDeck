@@ -6,7 +6,8 @@ import Foundation
 import ServiceManagement
 
 /// Coordinates the helper's guard, the USB transport and the page shown on a D200.
-/// This verification release only shows which key was pressed. It never runs an action.
+/// It reports keys to its owner and runs no action itself. A connection is either for diagnosis or for normal
+/// use, and stays so until it ends. Only normal use shows a page while the Mac is locked.
 ///
 /// All state lives on the main actor and belongs to one `Connection`. Anything that arrives late is
 /// compared with the current connection first, so an old callback can never affect a newer one.
@@ -35,6 +36,8 @@ final class D200Controller: ObservableObject {
         let stop: @MainActor () -> Void
         let authorize: @MainActor (TimeInterval) -> Void
         var discardPending: @MainActor () -> Bool = { false }
+        /// Answered by `holding` with the same ID.
+        var confirm: @MainActor (Int) -> Void = { _ in }
     }
 
     enum Notice { case locked, unlocked, leaving, sleeping, waking }
@@ -56,6 +59,8 @@ final class D200Controller: ObservableObject {
         var pause: @MainActor (TimeInterval) async throws -> Void
         /// Returns what ends the observation.
         var observe: @MainActor (@escaping @MainActor (Notice) -> Void) -> @MainActor () -> Void
+        /// Like `discover`, but for one of several devices, chosen by its parent ID.
+        var find: @Sendable (UInt64) throws -> Found = { _ in throw DeckGuardError.deviceNotFound }
     }
 
     // MARK: Limits, in seconds
@@ -72,6 +77,14 @@ final class D200Controller: ObservableObject {
     static let recoveryLimit: TimeInterval = 60
     static let recoveryOpens = 3
     static let stableUse: TimeInterval = 60
+    /// Normal input and answers about a held key count only this long, measured in system uptime.
+    static let inputLimit: TimeInterval = 0.5
+    /// A held normal key counts only while the I/O thread is heard from this often. Its keepalive comes every
+    /// 2 seconds. Renewing the lease does not prove that a release would still arrive.
+    static let silenceLimit: TimeInterval = 3
+    /// In normal use, a page on which only live values differ waits this long after the last one. No key works
+    /// during a transfer, which takes more than 3 seconds.
+    static let valueSpacing: TimeInterval = 10
 
     // MARK: State
 
@@ -89,7 +102,7 @@ final class D200Controller: ObservableObject {
             switch self {
             case .user, .quitting: "D200 연결 안 됨"
             case .unready: "D200 편집기를 준비하지 못했습니다."
-            case .board: "D200 배치 파일을 확인하세요."
+            case .board: "D200에서 사용하는 프로필의 배치를 확인하세요."
             case .locked: "Mac 잠금을 푼 뒤 연결하세요."
             case .session: "Mac 세션을 확인할 수 없어 D200 연결을 종료했습니다."
             case .sleep: "Mac 잠자기로 D200 연결을 종료했습니다."
@@ -119,25 +132,29 @@ final class D200Controller: ObservableObject {
     /// Turns raw key reports into whole presses. Reports are tracked even while they do not count,
     /// so a key held across a lock needs a release and a new press.
     struct KeyPairs {
-        private var held = Set<Int>()
-        private var counted = Set<Int>()
+        private(set) var held = Set<Int>()
+        /// When each press that counts and is not released yet went down.
+        private(set) var counted: [Int: TimeInterval] = [:]
         private(set) var isArmed = false
 
         mutating func arm() { isArmed = true }
         mutating func disarm() {
             isArmed = false
-            counted.removeAll()
+            drop()
         }
 
+        /// Forgets the presses so far. Their releases do not count, but the next press does.
+        mutating func drop() { counted.removeAll() }
+
         /// Whether the report counts. A release counts only after its own press did.
-        mutating func accept(_ key: Int, down: Bool) -> Bool {
+        mutating func accept(_ key: Int, down: Bool, at time: TimeInterval = 0) -> Bool {
             guard (0..<D200Controller.keyCount).contains(key) else { return false }
             guard down else {
                 held.remove(key)
-                return counted.remove(key) != nil
+                return counted.removeValue(forKey: key) != nil
             }
             guard held.insert(key).inserted, isArmed else { return false }
-            counted.insert(key)
+            counted[key] = time
             return true
         }
     }
@@ -151,15 +168,31 @@ final class D200Controller: ObservableObject {
         let content: Content
         let images: [Data]?
         let epoch: Int
+        /// What the keys meant when the page was drawn.
+        var token: Int?
     }
 
     private enum Phase { case preparing, opening, running, closing, finished }
 
+    private struct HoldCheck {
+        let id: Int
+        let key: Int
+        let started: TimeInterval
+        let asked: TimeInterval
+        let completion: @MainActor (Bool) -> Void
+    }
+
     @MainActor
     private final class Connection {
         weak var owner: D200Controller?
+        /// For normal use, as opposed to diagnosis.
+        let isNormal: Bool
         /// Set only for a recovery, which must not open any other device.
         let expected: DeckIdentity?
+        /// Set only if this very device was chosen. Nil stands for the only one attached.
+        let parentID: UInt64?
+        /// Set only if another device is opened together with this one.
+        let preflight: D200Preflight?
         var identity: DeckIdentity?
         var phase = Phase.preparing
         var end = End.user
@@ -176,15 +209,26 @@ final class D200Controller: ObservableObject {
         var epoch = 0
         var black = Data()
         var wanted: [DeviceFace?]?
+        var wantedToken: Int?
+        var shownToken: Int?
         var rejected: [DeviceFace?]?
+        /// Nil from every lock and unlock until a frame made after it was shown.
         var shown: Content?
         var shownImages: [Data]?
+        /// When the last transfer was answered.
+        var shownAt: TimeInterval = 0
         var sending: Frame?
         var activity: TimeInterval = 0
+        /// When the I/O thread sent its last event, as opposed to when that event was handled here.
+        var heard: TimeInterval = 0
         /// When the first page was shown.
         var usedSince: TimeInterval?
 
         var pairs = KeyPairs()
+        /// Normal input may have started something since the last lock, unlock or connection.
+        var mayHaveInput = false
+        var hold: HoldCheck?
+        var holds = 0
         var lastPress: Int?
         var lastRelease: Int?
         var guardUnconfirmed = false
@@ -196,9 +240,13 @@ final class D200Controller: ObservableObject {
         var encoding: Task<Void, Never>?
         var closing: Task<Void, Never>?
 
-        init(owner: D200Controller, expected: DeckIdentity?) {
+        init(owner: D200Controller, isNormal: Bool, expected: DeckIdentity?, parentID: UInt64?,
+             preflight: D200Preflight?) {
             self.owner = owner
+            self.isNormal = isNormal
             self.expected = expected
+            self.parentID = parentID
+            self.preflight = preflight
         }
     }
 
@@ -228,10 +276,46 @@ final class D200Controller: ObservableObject {
     /// Called at most once per `connect()`, after the cleanup, if macOS refused to open the keyboard.
     /// Never called for a recovery or an attempt that something else ended.
     var onPermissionDenied: (() -> Void)?
+    /// Controls a second D200. It is returned together with this one, and always before the helper is removed.
+    var companion: D200Controller? {
+        didSet {
+            // Whoever shows this controller also shows what is left of the pair.
+            companionChanges = companion?.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        }
+    }
+    /// Gets the keys that are down after every report, even one that does not count, and an empty set at the end.
+    /// Returns whether this device owns the input. Without it, this device always does.
+    /// Not asked about normal input.
+    var claim: (@MainActor (Set<Int>) -> Bool)?
+
+    /// Gets a key, whether it went down, all keys that are down now, and the system uptime of its HID callback.
+    /// Only for a connection made with `connectNormally`, and only while `normalInputReady`.
+    var onNormalInput: (@MainActor (Int, Bool, Set<Int>, TimeInterval) -> Void)?
+    /// The presses so far must not run anything anymore, and their releases will not be reported.
+    /// Called synchronously when a connection ends, the Mac is locked or unlocked, a report arrives too late, the
+    /// I/O thread falls silent during a press, or the token changes during a press. The last one can happen
+    /// within `onNormalInput`, if that changes the page.
+    var onNormalCancel: (@MainActor () -> Void)?
+    /// What may be shown while the Mac is locked. Without it, or if it returns nil, the screen stays black.
+    var normalLockedFaces: (@MainActor () -> [DeviceFace?])?
+    /// Like the `token` of `configure`, but for the page of a locked Mac.
+    var normalLockedToken: (@MainActor () -> Int)?
     let diagnostics: D200Diagnostics
-    @Published private(set) var status = End.user.text
-    @Published private(set) var connected = false
-    @Published private(set) var busy = false
+    /// Of this very device, without the companion.
+    @Published private(set) var ownStatus = End.user.text
+    @Published private(set) var isOwnConnected = false
+    @Published private var isOwnBusy = false
+    /// These also tell when only the companion is left, so that the settings can still return it.
+    /// Its own text stays in front, because it can hold a warning.
+    private(set) var status: String {
+        get {
+            guard !isActive, !changingService, companion?.canDisconnect == true else { return ownStatus }
+            return "\(ownStatus) · 다른 D200은 계속 사용 중"
+        }
+        set { ownStatus = newValue }
+    }
+    var connected: Bool { isOwnConnected || companion?.connected == true }
+    var busy: Bool { isOwnBusy || companion?.busy == true }
     @Published private(set) var serviceStatus: SMAppService.Status = .notRegistered
     /// Off at every launch. Switching it off also ends a recovery that is waiting.
     @Published var autoRecover = false {
@@ -245,6 +329,8 @@ final class D200Controller: ObservableObject {
     private let environment: Environment
     private var editor: EditorModel?
     private var faces: (@MainActor () -> [DeviceFace?])?
+    private var token: @MainActor () -> Int = { 0 }
+    private var press: (@MainActor (Int, Bool, Set<Int>) -> Void)?
     private var connection: Connection?
     /// Its close was never confirmed. Nothing may open the device again until it is.
     private var unclosed: Connection?
@@ -257,7 +343,10 @@ final class D200Controller: ObservableObject {
     private var lockedUntil: TimeInterval?
     private var recovering: Task<Void, Never>?
     private var recoveryOpened = 0
+    /// The purpose of the connection that `recovering` waits to open again.
+    private var recoversNormally = false
     private var stopObserving: (@MainActor () -> Void)?
+    private var companionChanges: AnyCancellable?
 
     convenience init() { self.init(environment: .live()) }
 
@@ -268,32 +357,98 @@ final class D200Controller: ObservableObject {
 
     // MARK: Commands
 
-    func configure(editor: EditorModel, faces: @escaping @MainActor () -> [DeviceFace?]) {
+    /// `token` changes whenever a key may mean something else. `press` gets a key, whether it went down, and all
+    /// keys that are down now, but only while the frame on the device was drawn for the current token.
+    /// Only a connection for diagnosis calls `press`.
+    func configure(editor: EditorModel, faces: @escaping @MainActor () -> [DeviceFace?],
+                   token: @escaping @MainActor () -> Int = { 0 },
+                   press: (@MainActor (Int, Bool, Set<Int>) -> Void)? = nil) {
         self.editor = editor
         self.faces = faces
+        self.token = token
+        self.press = press
         if stopObserving == nil, !quitting {
             stopObserving = environment.observe { [weak self] in self?.receive($0) }
         }
         refreshService()
     }
 
-    func connect() {
+    /// Another profile is active on this deck. The connection and its guard stay as they are.
+    func use(_ editor: EditorModel) {
+        self.editor = editor
+        refresh()
+    }
+
+    /// Draws a new page now instead of at the next poll.
+    func refresh() {
+        if let connection { sample(connection) }
+    }
+
+    /// Whether this very device is in use or waited for. Never includes the companion.
+    var isActive: Bool { connection != nil || recovering != nil }
+
+    /// Whether this very device may show a page now, as opposed to a black or closing screen.
+    var isShowing: Bool { connection.map { $0.phase == .running && !$0.locked } ?? false }
+
+    /// Whether the current connection, or the one a recovery is waiting for, is for normal use.
+    var normalMode: Bool { connection?.isNormal ?? (recovering != nil && recoversNormally) }
+
+    /// Whether the current connection is for normal use and treats the Mac as locked.
+    var normalIsLocked: Bool { connection.map { $0.isNormal && $0.locked } ?? false }
+
+    /// Whether a normal key may run something at this very moment. Checks everything anew and changes nothing.
+    var normalInputReady: Bool {
+        guard let connection else { return false }
+        return isReady(connection)
+    }
+
+    /// For diagnosis. With `parentID`, opens only that device and never recovers it, because a replugged one
+    /// gets a new ID. With `preflight`, takes no lease before the other device may take one, too.
+    func connect(parentID: UInt64? = nil, preflight: D200Preflight? = nil) {
+        request(parentID, normal: false, preflight)
+    }
+
+    /// For normal use, but otherwise like `connect`.
+    func connectNormally(parentID: UInt64? = nil, preflight: D200Preflight? = nil) {
+        request(parentID, normal: true, preflight)
+    }
+
+    /// Asks whether the press reported at `started` is still down, alone, on the current page. The answer
+    /// follows all reports that reached the Mac before it. Calls `completion` exactly once.
+    func confirmHeld(key: Int, started: TimeInterval, _ completion: @escaping @MainActor (Bool) -> Void) {
+        guard let target = connection, target.isNormal else { return completion(false) }
+        inspect(target)
+        guard isHeld(key, since: started, target), let link = target.link else { return completion(false) }
+        let previous = target.hold
+        target.holds += 1
+        target.hold = HoldCheck(id: target.holds, key: key, started: started,
+                                asked: ProcessInfo.processInfo.systemUptime, completion: completion)
+        link.confirm(target.holds)
+        previous?.completion(false)
+    }
+
+    private func request(_ parentID: UInt64?, normal: Bool, _ preflight: D200Preflight?) {
         guard connection == nil, !changingService, !quitting else { return }
+        guard companion?.isActive != true else {
+            status = "다른 D200을 사용 중입니다. 두 대 연결을 먼저 해제하세요."
+            return
+        }
         cancelRecovery()
         // The user is at the Mac, even if the wake notice went missing.
         asleep = false
         recoveryOpened = 0
-        begin(expected: nil)
+        begin(expected: nil, parentID: parentID, normal: normal, preflight: preflight)
     }
 
     /// Also cancels an attempt or a recovery that is still on its way.
     func disconnect() {
+        companion?.disconnect()
         cancelRecovery(showing: End.user.text)
         if let connection { stop(connection, .user) }
     }
 
     func registerHelper() {
-        guard !changingService, !quitting, connection == nil else { return }
+        guard !changingService, !quitting, connection == nil, companion?.isActive != true else { return }
         cancelRecovery()
         changeService("D200 헬퍼 등록 중…") { [environment] in
             var failed = false
@@ -313,9 +468,11 @@ final class D200Controller: ObservableObject {
         cancelRecovery()
         changeService("D200 헬퍼 제거 중…") { [weak self, environment] in
             guard let self else { return "" }
+            companion?.disconnect()
             if let connection { stop(connection, .user) }
             await idle()
-            guard unclosed == nil else { return End.unclosed.text }
+            await companion?.idle()
+            guard unclosed == nil, companion?.unclosed == nil else { return End.unclosed.text }
             do { try await environment.unregister() } catch { return "D200 헬퍼를 제거하지 못했습니다." }
             return "D200 헬퍼를 제거했습니다."
         }
@@ -333,9 +490,12 @@ final class D200Controller: ObservableObject {
     /// Returns once USB and the guard were given back, or their time limits have passed.
     func shutdown() async {
         quitting = true
+        // At the same time, so that two slow devices do not add up.
+        let other = companion.map { companion in Task { await companion.shutdown() } }
         cancelRecovery()
         if let connection { stop(connection, .quitting) }
         await idle()
+        await other?.value
         stopObserving?()
         stopObserving = nil
     }
@@ -377,7 +537,7 @@ final class D200Controller: ObservableObject {
     private func obstacle() -> End? {
         if quitting { return .quitting }
         if unclosed != nil { return .unclosed }
-        guard let editor, faces != nil, editor.grid == .d200 else { return .unready }
+        guard editor != nil, faces != nil else { return .unready }
         if asleep { return .sleep }
         switch console() {
         case .unlocked: break
@@ -396,19 +556,21 @@ final class D200Controller: ObservableObject {
 
     var canDisconnect: Bool {
         recovering != nil || connection.map { $0.phase != .closing && $0.phase != .finished } == true
+            || companion?.canDisconnect == true
     }
 
     private func refreshFlags() {
         let isConnected = connection?.phase == .running
         let isBusy = changingService || recovering != nil
             || connection.map { $0.phase != .running || $0.usedSince == nil } ?? false
-        if connected != isConnected { connected = isConnected }
-        if busy != isBusy { busy = isBusy }
+        if isOwnConnected != isConnected { isOwnConnected = isConnected }
+        if isOwnBusy != isBusy { isOwnBusy = isBusy }
     }
 
     // MARK: Opening
 
-    private func begin(expected: DeckIdentity?) {
+    private func begin(expected: DeckIdentity?, parentID: UInt64? = nil, normal: Bool,
+                       preflight: D200Preflight? = nil) {
         if let reason = obstacle() {
             diagnostics.record(.rejected)
             status = reason.text
@@ -418,7 +580,8 @@ final class D200Controller: ObservableObject {
         attempt += 1
         diagnostics.record(.attempt, attempt)
         diagnostics.record(.service, serviceStatus.rawValue)
-        let next = Connection(owner: self, expected: expected)
+        let next = Connection(owner: self, isNormal: normal, expected: expected, parentID: parentID,
+                              preflight: preflight)
         connection = next
         status = expected == nil ? "D200 연결 준비 중…" : "D200 다시 연결 중…"
         refreshFlags()
@@ -437,7 +600,7 @@ final class D200Controller: ObservableObject {
         target.black = black
         guard target.phase == .preparing else { return nil }
 
-        guard let before = await discover() else { return .notFound }
+        guard let before = await discover(target.parentID) else { return .notFound }
         guard target.phase == .preparing else { return nil }
         if let expected = target.expected, before.identity != expected { return .replaced }
         target.identity = before.identity
@@ -453,6 +616,12 @@ final class D200Controller: ObservableObject {
         case .unavailable: return .monitoringUnavailable
         case .unknown, .denied: return .monitoringRequired
         case .granted: break
+        }
+        if let preflight = target.preflight {
+            // The helper answers no such query while there is any lease.
+            await preflight.pass(target)
+            guard target.phase == .preparing else { return nil }
+            if let reason = obstacle() { return reason }
         }
 
         let lease = environment.makeLease { [weak target] in
@@ -486,7 +655,7 @@ final class D200Controller: ObservableObject {
         }
         guard target.phase == .preparing else { return nil }
 
-        guard let after = await discover() else { return .unplugged }
+        guard let after = await discover(target.parentID) else { return .unplugged }
         guard target.phase == .preparing else { return nil }
         guard after.parentID == before.parentID, after.identity == before.identity else { return .replaced }
 
@@ -502,14 +671,15 @@ final class D200Controller: ObservableObject {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let owner = target.owner else { return }
+                    let delay = max(0, ProcessInfo.processInfo.systemUptime - queuedAt)
                     if target === owner.connection {
-                        let ms = Int((ProcessInfo.processInfo.systemUptime - queuedAt) * 1000)
+                        let ms = Int(delay * 1000)
                         switch event {
-                        case .key: break // never timestamp individual keys
+                        case .key, .holding: break // never timestamp individual keys
                         default: if ms >= 10 { owner.diagnostics.record(.queue, ms) }
                         }
                     }
-                    owner.receive(event, from: target)
+                    owner.receive(event, from: target, sent: owner.environment.now() - delay)
                 }
             }
         }
@@ -523,9 +693,13 @@ final class D200Controller: ObservableObject {
         return nil
     }
 
-    private func discover() async -> Found? {
-        let discover = environment.discover
-        return await Task.detached { try? discover() }.value
+    private func discover(_ parentID: UInt64? = nil) async -> Found? {
+        let discover = environment.discover, find = environment.find
+        return await Task.detached { () -> Found? in
+            guard let parentID else { return try? discover() }
+            guard let found = try? find(parentID), found.parentID == parentID else { return nil }
+            return found
+        }.value
     }
 
     /// Never waits longer than the limit, even for work that ignores cancellation.
@@ -623,8 +797,17 @@ final class D200Controller: ObservableObject {
         let isOpening = target.phase == .opening
         let isWaiting = isOpening || target.sending != nil
         if isWaiting, now - target.activity > (isOpening ? Self.openLimit : Self.frameLimit) {
-            stop(target, .timeout)
+            return stop(target, .timeout)
         }
+        if isSilent(target, at: now) {
+            diagnostics.record(.keyRejected)
+            cancelPresses(target)
+        }
+    }
+
+    /// Whether a normal key is held, but its release may have been missed.
+    private func isSilent(_ target: Connection, at time: TimeInterval) -> Bool {
+        isPressing(target) && time - target.heard >= Self.silenceLimit
     }
 
     private func receive(_ notice: Notice) {
@@ -665,16 +848,101 @@ final class D200Controller: ObservableObject {
         target.shownImages = nil
         target.rejected = nil
         target.wanted = nil
+        target.wantedToken = nil
+        target.shownToken = nil
+        target.shown = nil
         diagnostics.record(.lock, locked ? 1 : 0)
+        // Before anything is drawn for the new session.
+        endInput(target)
         if locked { pump(target) } else { sample(target) }
         describe(target)
+    }
+
+    // MARK: Normal input
+
+    private func currentToken(_ target: Connection) -> Int? {
+        target.locked ? normalLockedToken?() : token()
+    }
+
+    private func isReady(_ target: Connection) -> Bool {
+        guard target === connection, target.isNormal, target.phase == .running, !quitting, !asleep,
+              target.sending == nil, target.pairs.isArmed, environment.now() < target.expiry,
+              serviceStatus == .enabled, boardIsUsable, !environment.officialApp(),
+              console() == (target.locked ? .locked : .unlocked) else { return false }
+        guard let shown = target.shownToken else { return false }
+        return shown == currentToken(target)
+    }
+
+    private func isHeld(_ key: Int, since started: TimeInterval, _ target: Connection) -> Bool {
+        target.pairs.held == [key] && target.pairs.counted[key] == started && isReady(target)
+    }
+
+    /// Ends the presses so far, but not the input. The state is final before anyone is told.
+    private func cancelPresses(_ target: Connection) {
+        target.pairs.drop()
+        let check = target.hold
+        target.hold = nil
+        check?.completion(false)
+        onNormalCancel?()
+    }
+
+    /// Also cancels what released keys have started. Input goes on with the next page, if there is one.
+    private func endInput(_ target: Connection) {
+        guard target.mayHaveInput else { return }
+        target.mayHaveInput = false
+        cancelPresses(target)
+    }
+
+    /// Call after `inspect`.
+    private func receiveNormal(_ key: Int, down: Bool, at time: TimeInterval, _ target: Connection) {
+        let wasPressing = !target.pairs.counted.isEmpty
+        let counts = target.pairs.accept(key, down: down, at: time)
+        let age = ProcessInfo.processInfo.systemUptime - time
+        guard (0..<Self.inputLimit).contains(age) else {
+            diagnostics.record(.keyRejected)
+            // Neither a late press nor what a late release would decide may run.
+            if counts || wasPressing { cancelPresses(target) }
+            return
+        }
+        guard counts else { return diagnostics.record(.keyRejected) }
+        guard isReady(target) else {
+            // The key was meant for the page on the device, which is no longer the current one.
+            diagnostics.record(.keyRejected)
+            if wasPressing { cancelPresses(target) } else { target.pairs.drop() }
+            return sample(target)
+        }
+        if down { diagnostics.record(.keySummary) }
+        onNormalInput?(key, down, target.pairs.held, time)
+        // Draws what was put off during the press.
+        if target.pairs.counted.isEmpty { sample(target) }
+    }
+
+    private func answered(_ id: Int, _ isSettled: Bool, _ target: Connection) {
+        guard let check = target.hold, check.id == id else { return }
+        target.hold = nil
+        inspect(target)
+        let isFresh = ProcessInfo.processInfo.systemUptime - check.asked < Self.inputLimit
+        check.completion(isSettled && isFresh && isHeld(check.key, since: check.started, target))
     }
 
     // MARK: Screen
 
     private func sample(_ target: Connection) {
-        guard target.phase == .running, !target.locked, let faces else { return }
-        target.wanted = faces()
+        guard target === connection, target.phase == .running else { return }
+        if target.locked {
+            // Only after the black page has replaced the one from before the lock.
+            guard target.isNormal, target.shown != nil, let normalLockedFaces, let normalLockedToken else { return }
+            target.wanted = normalLockedFaces()
+            target.wantedToken = normalLockedToken()
+        } else {
+            guard let faces else { return }
+            target.wanted = faces()
+            target.wantedToken = token()
+        }
+        if target.isNormal, !target.pairs.counted.isEmpty, target.wantedToken != target.shownToken {
+            // The keys that are down may mean something else now, even if they look the same.
+            cancelPresses(target)
+        }
         if let rejected = target.rejected, rejected != target.wanted {
             target.rejected = nil
             describe(target)
@@ -685,21 +953,30 @@ final class D200Controller: ObservableObject {
     /// One frame at a time. Whatever changes meanwhile is replaced by the latest page.
     private func pump(_ target: Connection) {
         guard target === connection, target.phase == .running, target.sending == nil else { return }
-        if target.locked {
-            if target.shown != .black { submit(Frame(content: .black, images: nil, epoch: target.epoch), target.black, target) }
+        if target.locked, target.shown == nil {
+            return submit(Frame(content: .black, images: nil, epoch: target.epoch), target.black, target)
+        }
+        guard !target.locked || target.isNormal else { return }
+        guard target.encoding == nil, let page = target.wanted, target.rejected != page else { return }
+        let token = target.wantedToken
+        // Nothing may be shown while locked, so the black page stays.
+        if target.shown == .black, page.allSatisfy({ $0 == nil }) { return }
+        guard target.shown != .page(page) else {
+            // Another page that looks the same needs no transfer.
+            target.shownToken = token
             return
         }
-        guard target.encoding == nil, let page = target.wanted, target.shown != .page(page),
-              target.rejected != page else { return }
+        guard !isPressing(target), !isTooEarly(page, token, target) else { return }
         guard page.count == Self.keyCount, let images = environment.render(page) else {
             return reject(page, target)
         }
         // Not every difference between faces is visible.
         if images == target.shownImages {
             target.shown = .page(page)
+            target.shownToken = token
             return
         }
-        let frame = Frame(content: .page(page), images: images, epoch: target.epoch)
+        let frame = Frame(content: .page(page), images: images, epoch: target.epoch, token: token)
         let archive = environment.archive
         target.encoding = Task { [weak self] in
             let zip = await Task.detached { archive(images) }.value
@@ -708,15 +985,37 @@ final class D200Controller: ObservableObject {
             target.encoding = nil
             // The session may have changed since the last check.
             inspect(target)
-            guard target === connection, target.phase == .running, target.epoch == frame.epoch,
-                  !target.locked else { return }
+            // Every lock and unlock starts a new epoch.
+            guard target === connection, target.phase == .running, target.epoch == frame.epoch else { return }
             guard target.wanted == page else { return pump(target) }
+            guard !isPressing(target) else { return }
             guard let zip else { return reject(page, target) }
             submit(frame, zip, target)
         }
     }
 
-    private func submit(_ frame: Frame, _ zip: Data, _ target: Connection) {
+    /// A transfer would lose the release of a normal press, so it waits. `sample` ends the press first if its
+    /// key may mean something else, and is called again after the release.
+    private func isPressing(_ target: Connection) -> Bool { target.isNormal && !target.pairs.counted.isEmpty }
+
+    /// Values that change all the time must not keep the keys from working. The next poll asks again.
+    /// Whatever else differs, including whether a key shows a value at all, does not wait.
+    private func isTooEarly(_ page: [DeviceFace?], _ token: Int?, _ target: Connection) -> Bool {
+        guard target.isNormal, token == target.shownToken, case .page(let old)? = target.shown,
+              environment.now() - target.shownAt < Self.valueSpacing, old.count == page.count else { return false }
+        return zip(old, page).allSatisfy { before, after in
+            guard let old = before, let new = after else { return before == nil && after == nil }
+            guard (old.value == nil) == (new.value == nil), (old.quota == nil) == (new.quota == nil),
+                  (old.progress == nil) == (new.progress == nil) else { return false }
+            var same = new
+            same.value = old.value
+            same.quota = old.quota
+            same.progress = old.progress
+            return same == old
+        }
+    }
+
+    private func submit(_ frame: Frame,_ zip: Data, _ target: Connection) {
         target.pairs.disarm()
         target.sending = frame
         describe(target)
@@ -730,29 +1029,35 @@ final class D200Controller: ObservableObject {
     private func reject(_ page: [DeviceFace?], _ target: Connection) {
         diagnostics.record(.rejected)
         target.rejected = page
-        if target.usedSince == nil { return stop(target, .screen) }
+        if target.usedSince == nil, !target.locked { return stop(target, .screen) }
         describe(target)
     }
 
     private func frameShown(_ target: Connection) {
         guard let frame = target.sending else { return }
         target.sending = nil
+        target.shownAt = environment.now()
         diagnostics.record(.receive)
         diagnostics.record(.screen)
         if frame.epoch == target.epoch {
             target.shown = frame.content
             target.shownImages = frame.images
+            target.shownToken = frame.token
             if frame.content != .black {
                 target.pairs.arm()
+                target.mayHaveInput = target.isNormal
                 if target.usedSince == nil { target.usedSince = environment.now() }
             }
         } else {
             // From before a lock or unlock. Input has to wait for a frame that was made after it.
             target.shown = nil
             target.shownImages = nil
+            target.shownToken = nil
         }
         refreshFlags()
         describe(target)
+        // The page may have changed during the transfer. The first press after it must not find an old token.
+        if target.isNormal { sample(target) }
         pump(target)
     }
 
@@ -760,19 +1065,25 @@ final class D200Controller: ObservableObject {
         guard target === connection, target.phase == .opening || target.phase == .running else { return }
         let text: String
         if target.locked {
-            text = target.shown == .black ? "Mac 잠금 · 검은 화면 전송 후 응답을 받았습니다. 실제 표시는 확인할 수 없습니다." : "Mac 잠금 · D200 화면을 끄는 중…"
+            switch target.shown {
+            case .black?: text = "Mac 잠금 · 검은 화면 전송 후 응답을 받았습니다. 실제 표시는 확인할 수 없습니다."
+            case .page?: text = "Mac 잠금 · 잠금 화면에 허용한 키만 사용"
+            case nil: text = "Mac 잠금 · D200 화면을 끄는 중…"
+            }
         } else if target.phase == .opening {
             text = "D200 응답 대기 중…"
         } else if target.rejected != nil {
             text = "D200 연결됨 · 새 화면을 만들지 못해 이전 화면을 유지합니다."
         } else if !target.pairs.isArmed {
             text = "D200 화면 전송 중…"
+        } else if target.isNormal {
+            text = "D200 연결됨 · 일반 사용"
         } else {
             let press = target.lastPress.map { "\($0 + 1)번" } ?? "없음"
             let release = target.lastRelease.map { "\($0 + 1)번" } ?? "없음"
-            text = "D200 연결됨 · 입력 확인 전용 · 마지막 누름 \(press) · 마지막 뗌 \(release)"
+            text = "D200 연결됨 · 화면과 키 인식만 진단 · 마지막 누름 \(press) · 마지막 뗌 \(release)"
         }
-        if status != text { status = text }
+        if ownStatus != text { ownStatus = text }
     }
 
     // MARK: Transport events
@@ -788,7 +1099,8 @@ final class D200Controller: ObservableObject {
         }
     }
 
-    private func receive(_ event: D200Transport.Event, from target: Connection) {
+    /// `sent` is when the I/O thread sent the event.
+    private func receive(_ event: D200Transport.Event, from target: Connection, sent: TimeInterval) {
         if target === unclosed {
             if case .closed(let code) = event { closedLate(target, code) }
             return
@@ -811,6 +1123,9 @@ final class D200Controller: ObservableObject {
         default: break
         }
 
+        // The first event after a silence, which may be the late release itself, must not hide it.
+        if isSilent(target, at: sent) { inspect(target) }
+        target.heard = max(target.heard, sent)
         guard target.phase == .opening || target.phase == .running else { return }
         switch event {
         case .open:
@@ -827,10 +1142,15 @@ final class D200Controller: ObservableObject {
         case .ready:
             run(target)
             frameShown(target)
-        case .key(let key, let down):
+        case .holding(let id, let isSettled):
+            answered(id, isSettled, target)
+        case .key(let key, let down, at: let time):
             inspect(target)
             guard target.phase == .running else { return }
-            guard target.pairs.accept(key, down: down) else {
+            if target.isNormal { return receiveNormal(key, down: down, at: time, target) }
+            let counts = target.pairs.accept(key, down: down)
+            let ownsInput = claim?(target.pairs.held) ?? true
+            guard counts else {
                 diagnostics.record(.keyRejected)
                 return
             }
@@ -839,6 +1159,11 @@ final class D200Controller: ObservableObject {
                 target.lastPress = key
             } else { target.lastRelease = key }
             describe(target)
+            guard ownsInput, let press else { return }
+            // Another deck or an edit may have changed the page since this frame was drawn.
+            if target.shownToken != token() { sample(target) }
+            guard target.phase == .running, target.shownToken == token() else { return }
+            press(key, down, target.pairs.held)
         case .keepalive(let delay):
             diagnostics.record(.keepalive, delay)
         case .failed, .closed:
@@ -867,6 +1192,8 @@ final class D200Controller: ObservableObject {
             return
         }
         onHidden?()
+        // No release is taken from here on.
+        _ = claim?([])
         target.end = reason
         target.phase = .closing
         target.monitoring?.cancel()
@@ -874,6 +1201,8 @@ final class D200Controller: ObservableObject {
         target.pairs.disarm()
         target.sending = nil
         target.wanted = nil
+        target.preflight?.leave(target)
+        endInput(target)
         status = "D200 연결 정리 중…"
         refreshFlags()
         guard let link = target.link else { return }
@@ -889,6 +1218,8 @@ final class D200Controller: ObservableObject {
         if target.phase != .closing {
             target.end = removed ? .unplugged : .usb
             target.phase = .closing
+            target.pairs.disarm()
+            endInput(target)
             refreshFlags()
         } else if removed, target.end.mayBeRemoval {
             target.end = .unplugged
@@ -934,6 +1265,8 @@ final class D200Controller: ObservableObject {
     private func finish(_ target: Connection) async {
         guard target === connection, target.phase != .finished else { return }
         onHidden?()
+        // Also reached without `stop` if the device closed by itself.
+        _ = claim?([])
         target.phase = .finished
         target.renewing?.cancel()
         target.monitoring?.cancel()
@@ -953,9 +1286,9 @@ final class D200Controller: ObservableObject {
             status = End.unclosed.text
         } else {
             status = target.isClean ? target.end.text : "\(target.end.text) USB 닫기 중 오류가 있었습니다."
-            if target.locked, target.shown != .black { status += " 이전 화면이 남아 있을 수 있습니다." }
+            if target.locked, target.shown == nil { ownStatus += " 이전 화면이 남아 있을 수 있습니다." }
             if target.guardUnconfirmed {
-                status += " 헬퍼 해제 미확인 · 기본 매크로에 주의하세요."
+                ownStatus += " 헬퍼 해제 미확인 · 기본 매크로에 주의하세요."
             } else {
                 recover(after: target)
             }
@@ -992,7 +1325,7 @@ final class D200Controller: ObservableObject {
     // MARK: Recovery
 
     private func recover(after target: Connection) {
-        guard autoRecover, !quitting, !changingService, target.isClean,
+        guard autoRecover, target.parentID == nil, !quitting, !changingService, target.isClean,
               target.end == .unplugged || target.end == .sleep,
               target.usedSince != nil || target.expected != nil else { return }
         guard let identity = target.expected ?? target.identity else {
@@ -1005,10 +1338,12 @@ final class D200Controller: ObservableObject {
             return
         }
         status = "\(target.end.text) 같은 기기를 기다리는 중…"
-        recovering = Task { [weak self] in await self?.waitForDevice(identity) }
+        let normal = target.isNormal
+        recoversNormally = normal
+        recovering = Task { [weak self] in await self?.waitForDevice(identity, normal: normal) }
     }
 
-    private func waitForDevice(_ identity: DeckIdentity) async {
+    private func waitForDevice(_ identity: DeckIdentity, normal: Bool) async {
         var spent: TimeInterval = 0
         var seen: UInt64?
         while !Task.isCancelled {
@@ -1039,7 +1374,7 @@ final class D200Controller: ObservableObject {
             recovering = nil
             recoveryOpened += 1
             diagnostics.record(.reconnect, recoveryOpened)
-            return begin(expected: identity)
+            return begin(expected: identity, normal: normal)
         }
     }
 
@@ -1097,7 +1432,8 @@ extension D200Controller.Environment {
                 let transport = D200Transport(consumerID: consumerID, event: event)
                 return D200Controller.Link(start: { transport.start() }, submit: { transport.submit($0) },
                                            stop: { transport.stop() }, authorize: { transport.authorize(until: $0) },
-                                           discardPending: { transport.discardPending() })
+                                           discardPending: { transport.discardPending() },
+                                           confirm: { transport.confirm($0) })
             },
             render: { D200Page.render($0) },
             archive: { D200Page.archive($0) },
@@ -1105,6 +1441,13 @@ extension D200Controller.Environment {
             observe: { handler in
                 let observer = D200SessionObserver(handler)
                 return { observer.invalidate() }
+            },
+            find: { parentID in
+                guard let pair = try D200Pair.discoverAll().first(where: { $0.parentID == parentID }) else {
+                    throw DeckGuardError.deviceNotFound
+                }
+                return D200Controller.Found(parentID: pair.parentID, consumerID: pair.consumerID,
+                                            identity: pair.serial.flatMap { DeckIdentity($0) })
             })
     }
 }

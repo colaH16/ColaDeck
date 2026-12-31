@@ -17,7 +17,11 @@ final class D200Transport: @unchecked Sendable {
         case ready
         /// A press is valid only between `ready` and the next ZIP. A release
         /// during transfer only clears the state of a previously held key.
-        case key(Int, Bool)
+        /// The time is the system uptime when the HID callback ran, before any queue.
+        case key(Int, Bool, at: TimeInterval = ProcessInfo.processInfo.systemUptime)
+        /// Answers `confirm`. Follows every key report that arrived before it. False if there may be more, or
+        /// unless exactly one key is down. That includes keys pressed during a transfer, which are not reported.
+        case holding(Int, Bool)
         case keepalive(Int)
         /// See `D200Fault.code`.
         case failed(Int)
@@ -31,6 +35,7 @@ final class D200Transport: @unchecked Sendable {
         var deadline: TimeInterval = 0
         /// The controller compares the rendered frames. Every accepted ZIP needs its own reply.
         var pending: Data?
+        var hold: Int?
     }
 
     private let consumerID: UInt64
@@ -71,6 +76,18 @@ final class D200Transport: @unchecked Sendable {
         }
     }
 
+    /// Asks the I/O thread to deliver all waiting reports and then send `holding` with this ID.
+    /// Sends nothing to the device. A newer question replaces one that is still waiting.
+    func confirm(_ id: Int) { lock.withLock { state.hold = id } }
+
+    /// Each question is taken once.
+    func takeHold() -> Int? {
+        lock.withLock {
+            defer { state.hold = nil }
+            return state.hold
+        }
+    }
+
     /// The I/O thread rechecks the stop flag before each report.
     func stop() { lock.withLock { state.stopped = true } }
 
@@ -83,7 +100,7 @@ final class D200Transport: @unchecked Sendable {
     // MARK: For the session
 
     fileprivate var stopped: Bool { lock.withLock { state.stopped } }
-    fileprivate var hasPending: Bool { lock.withLock { state.pending != nil } }
+    fileprivate var hasWork: Bool { lock.withLock { state.pending != nil || state.hold != nil } }
     fileprivate var authorized: Bool {
         lock.withLock { !state.stopped && ProcessInfo.processInfo.systemUptime < state.deadline }
     }
@@ -263,6 +280,8 @@ private final class D200Session {
     private var response: [UInt8]?
     /// One identical repetition of the last response is ignored until the next ZIP.
     private var duplicate: [UInt8]?
+    /// While a key is down, a question about it must not wait for a whole turn.
+    private var down = Set<Int>()
 
     init(transport: D200Transport, consumerID: UInt64, event: @escaping @Sendable (D200Transport.Event) -> Void) {
         self.transport = transport
@@ -300,11 +319,15 @@ private final class D200Session {
         var next = now + 2
         while true {
             try drain()
+            if let hold = transport.takeHold() {
+                let isSettled = try settle()
+                event(.holding(hold, isSettled && live && down.count == 1))
+            }
             if let zip = transport.take() {
                 try transfer(zip)
                 next = now + 2
             }
-            if try pump(until: next, { self.transport.hasPending }) { continue }
+            if try pump(until: next, { self.transport.hasWork }) { continue }
             try write(D200Wire.background)
             event(.keepalive(Int(max(0, now - next) * 1000)))
             next = now + 2
@@ -357,7 +380,7 @@ private final class D200Session {
             let left = deadline - now
             if left <= 0 { return false }
             // Without any source the run loop returns at once.
-            if turn(min(left, 0.1)) == .finished { Thread.sleep(forTimeInterval: min(left, 0.02)) }
+            if turn(min(left, down.isEmpty ? 0.1 : 0.02)) == .finished { Thread.sleep(forTimeInterval: min(left, 0.02)) }
         }
     }
 
@@ -365,6 +388,16 @@ private final class D200Session {
     private func drain() throws {
         for _ in 0..<32 where turn(0) != .handledSource { break }
         try check()
+    }
+
+    /// Like `drain`, but allows for a report still on its way. False if there may be more.
+    private func settle() throws -> Bool {
+        for _ in 0..<32 {
+            let isDone = turn(0.005) != .handledSource
+            try check()
+            if isDone { return true }
+        }
+        return false
     }
 
     // MARK: Input
@@ -377,7 +410,9 @@ private final class D200Session {
             switch try D200Wire.parse(bytes) {
             case .heartbeat: break
             case .notice: if !zipStarted { throw D200Fault.command(1, 11) }
-            case .key(let index, let down): if live || !down { event(.key(index, down)) }
+            case .key(let index, let isDown):
+                if isDown { down.insert(index) } else { down.remove(index) }
+                if live || !isDown { event(.key(index, isDown, at: now)) }
             case .info(let payload):
                 if awaitingInfo {
                     awaitingInfo = false

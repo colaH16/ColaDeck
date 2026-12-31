@@ -42,6 +42,8 @@ final class DiscordClient: ObservableObject {
     private var keys = DiscordKeys()
     /// The physical keys behind a temporary press. A group waits here only while `keys` is busy.
     private var holds = DiscordHolds()
+    /// The IDs of all devices that took part in the press in `keys`, even if they have let go since.
+    private var owners: Set<String> = []
     /// Never set together with a press in `keys`.
     private var multi: DiscordMulti?
     private var checking = false
@@ -228,6 +230,23 @@ final class DiscordClient: ObservableObject {
         keys.cancel()
     }
 
+    /// Whether one of these devices takes part in the press in progress or waits for its end.
+    func isPressed(by devices: Set<String>) -> Bool {
+        keys.busy && !owners.union(holds.devices).isDisjoint(with: devices)
+    }
+
+    /// Like `cancelInput`, but only for what these devices have started. Their connections stay usable.
+    func cancelInput(from devices: Set<String>) {
+        let holding = holds.devices
+        let ownsPress = owners.isSubset(of: devices)
+        // Either another device still holds the action, or the press being cleaned up belongs to one.
+        guard holding.isSubset(of: devices), holding.isEmpty || !holds.isWaiting || ownsPress else {
+            return holds.cancel(devices)
+        }
+        guard !holding.isEmpty || (ownsPress && !owners.isEmpty) else { return }
+        cancelInput()
+    }
+
     /// Drops only the held temporary keys of one device, for when several share this client.
     /// The action goes on while another device holds it.
     func cancelHolds(from device: HoldDevice) {
@@ -247,6 +266,7 @@ final class DiscordClient: ObservableObject {
         if writing || (keys.sent && keys.press?.action.temporary == true) { warning = true }
         keys = DiscordKeys()
         holds.cancel()
+        owners = []
         multi?.loseConnection()
         multi = nil
         origin = nil
@@ -259,16 +279,24 @@ final class DiscordClient: ObservableObject {
         onDisplayChange?()
     }
 
-    /// `down` and `held` describe the keys of `device` only.
-    func input(down: Set<Int>, held: Set<Int>, entries: [Entry?], screen: ConsoleSession, time: Double,
-               from device: HoldDevice = .mk2(0)) {
+    /// The action that a key runs only while it is held, if it has one.
+    static func heldAction(of entry: Entry?) -> DiscordAction? {
+        guard let entry, entry.kind == .regular, entry.longAction == nil,
+              let action = entry.discord?.action, action.temporary else { return nil }
+        return action
+    }
+
+    /// `down` and `held` describe the keys of `device` only. `others` are held on another device with the
+    /// same entries. They start and end nothing here, but an overlap with the opposite action ends muted.
+    /// `overlapping` are the temporary actions held on decks with other entries, for the same purpose.
+    func input(down: Set<Int>, held: Set<Int>, others: Set<Int> = [], overlapping: Set<DiscordAction> = [],
+               entries: [Entry?], screen: ConsoleSession, time: Double, from device: HoldDevice = .mk2(0)) {
         var actions: [Int: DiscordAction] = [:]
-        for key in held where entries.indices.contains(key) {
-            guard let entry = entries[key], entry.kind == .regular, entry.longAction == nil,
-                  let action = entry.discord?.action, action.temporary else { continue }
-            actions[key] = action
+        for key in held.union(others) where entries.indices.contains(key) {
+            if let action = Self.heldAction(of: entries[key]) { actions[key] = action }
         }
-        let report = DiscordHolds.Report(device: device, down: down, held: held, actions: actions, time: time)
+        let report = DiscordHolds.Report(device: device, down: down, held: held, actions: actions, time: time,
+                                         overlapping: overlapping)
 
         if let press = keys.press {
             guard press.action.temporary else { return }
@@ -276,12 +304,16 @@ final class DiscordClient: ObservableObject {
             guard !keys.interrupted, !stopping, !sleeping, screen == .unlocked, session() == .unlocked else {
                 return cancelInput()
             }
+            let waitedMuted = holds.waitsMuted
             switch holds.apply(report) {
             case .none: break
             case .released: keys.release()
             case .replaced: keys.replace()
-            case .cancelled: keys.cancel()
+            // Another device must not interrupt the cleanup of a press that it had no part in, unless the
+            // group it gave up was to keep the microphone muted.
+            case .cancelled: if waitedMuted || owners.contains(device.id) { keys.cancel() }
             }
+            if !holds.isWaiting { owners.formUnion(holds.devices) }
             if !holds.isWaiting, holds.group?.mixed == true { keys.keepMuted() }
             return
         }
@@ -298,6 +330,7 @@ final class DiscordClient: ObservableObject {
               entry.longAction == nil else { return }
         keys.begin(binding, key: index, visible: entry.visible, session: screen, voice: voice, time: time)
         origin = keys.busy ? Origin(key: index, started: time) : nil
+        owners = keys.busy ? [device.id] : []
     }
 
     /// Starts the waiting group from a voice state that nobody else has changed.
@@ -307,6 +340,8 @@ final class DiscordClient: ObservableObject {
                    voice: voice, time: group.started)
         guard keys.busy else { return holds.cancel() }
         origin = Origin(key: group.key, started: group.started)
+        // Without a source, this only mutes at the end of an overlap, which stays with its devices.
+        if !holds.devices.isEmpty { owners = holds.devices }
         if group.mixed { keys.keepMuted() }
         if continuesMute { keys.continueMute() }
         if group.sources.isEmpty { keys.release() }
@@ -321,6 +356,7 @@ final class DiscordClient: ObservableObject {
         keys = DiscordKeys()
         origin = nil
         beginHold(from: voice, continuesMute: continuesMute)
+        if !keys.busy { owners = [] }
         show(voice)
     }
 
@@ -328,12 +364,13 @@ final class DiscordClient: ObservableObject {
     /// reconnection since the key went down at `pressed` discards it.
     @discardableResult
     func run(_ binding: DiscordBinding, key: Int, visible: Bool, screen: ConsoleSession,
-             pressed: Double, time: Double) -> Bool {
+             pressed: Double, time: Double, from device: HoldDevice = .mk2(0)) -> Bool {
         guard !keys.busy, multi == nil, !binding.action.temporary, !checking, !warning, !stopping, !sleeping,
               let voice, pressed > connectedAt, screen != .unknown, screen == session() else { return false }
         keys.begin(binding, key: key, visible: visible, session: screen, voice: voice, time: time)
         // `time` limits how old the command may be. Feedback belongs to the key-down.
         origin = keys.busy ? Origin(key: key, started: pressed) : nil
+        owners = keys.busy ? [device.id] : []
         return keys.busy
     }
 
@@ -580,6 +617,7 @@ final class DiscordClient: ObservableObject {
             reopening = false
             keys = DiscordKeys()
             holds.cancel()
+            owners = []
             show(try await rpc.settings())
         }
     }

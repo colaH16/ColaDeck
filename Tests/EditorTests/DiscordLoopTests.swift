@@ -625,10 +625,11 @@ private final class HoldDeck {
         }
     }
 
-    func hold(_ keys: Set<Int>) {
+    /// `others` are held on the second device.
+    func hold(_ keys: Set<Int>, others: Set<Int> = []) {
         let visible = Set(entries.indices)
         let down = gate.accept(keys, visible: visible)
-        client.input(down: down, held: gate.highlighted.intersection(visible), entries: entries,
+        client.input(down: down, held: gate.highlighted.intersection(visible), others: others, entries: entries,
                      screen: ptb.session, time: HIDReport.now, from: device)
     }
 }
@@ -1015,5 +1016,60 @@ extension DiscordLoopTests {
         client.cancelHolds(from: other)
         try await ended(client, ptb)
         #expect(ptb.commands == Self.start + Self.stop && ptb.mute)
+    }
+
+    @Test func aRefreshedDeckDoesNotEndTheHoldOfAnother() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true)
+        defer { client.disconnect(); ptb.stop() }
+        let stream = HoldDeck(client, ptb), first = HoldDeck(client, ptb, device: .d200(0, 0))
+        stream.hold([0])
+        try await talking(client, ptb)
+        first.hold([0])
+        client.cancelInput(from: ["d200.0"])
+        // Holds nothing and took no part.
+        client.cancelInput(from: ["d200.1"])
+        try await settle(ptb)
+        #expect(client.hasPress && ptb.commands == Self.start)
+        #expect(client.isPressed(by: ["mk2"]) && !client.isPressed(by: ["d200.1"]))
+        client.cancelInput(from: ["mk2", "mk2.shared"])
+        try await ended(client, ptb)
+        #expect(ptb.commands == Self.start + Self.stop && ptb.mute && !client.isPressed(by: ["mk2"]))
+    }
+
+    @Test func theLastOfTwoD200EndsTheHold() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true)
+        defer { client.disconnect(); ptb.stop() }
+        let first = HoldDeck(client, ptb, device: .d200(0, 0)), second = HoldDeck(client, ptb, device: .d200(1, 0))
+        first.hold([0])
+        try await talking(client, ptb)
+        second.hold([1])
+        first.hold([])
+        try await settle(ptb)
+        #expect(client.hasPress && ptb.commands == Self.start)
+        second.hold([])
+        try await ended(client, ptb)
+        #expect(ptb.commands == Self.start + Self.stop && ptb.mute)
+    }
+
+    @Test func oppositeOnTheOtherDeviceReplacesForGood() async throws {
+        let ptb = FakePTB(), client = try await connect(ptb, muted: true)
+        defer { client.disconnect(); ptb.stop() }
+        let first = HoldDeck(client, ptb), second = HoldDeck(client, ptb, device: .mk2Shared(1))
+        first.hold([0])
+        try await talking(client, ptb)
+        second.hold([3], others: [0])
+        try await silenced(client, ptb)
+        second.hold([], others: [0])
+        try await ended(client, ptb)
+        let expected = Self.start + Self.stop + ["mode:VOICE_ACTIVITY"]
+        #expect(ptb.commands == expected && ptb.mute && !ptb.active)
+        // The talk key is still down, so another temporary mute must not open the microphone either.
+        second.hold([3], others: [0])
+        try await silenced(client, ptb)
+        second.hold([], others: [0])
+        try await ended(client, ptb)
+        first.hold([])
+        try await settle(ptb)
+        #expect(ptb.commands == expected && ptb.mute && !client.hasPress && !client.warning)
     }
 }

@@ -54,6 +54,8 @@ private final class Rig {
     private(set) var submitted: [Data] = []
     private(set) var authorizations: [(until: TimeInterval, at: TimeInterval)] = []
     private(set) var links = 0
+    /// The IDs of all questions about a held key.
+    private(set) var questions: [Int] = []
     private var notify: (@MainActor (D200Controller.Notice) -> Void)?
     private var lose: (@MainActor () -> Void)?
     private var emits: [@Sendable (D200Transport.Event) -> Void] = []
@@ -128,9 +130,15 @@ private final class Rig {
                         if self.closesOnStop { event(.closed(0)) }
                     },
                     authorize: { self.authorizations.append((until: $0, at: self.now)) },
-                    discardPending: { self.discardQueued })
+                    discardPending: { self.discardQueued },
+                    confirm: { self.questions.append($0) })
             },
-            render: { faces in faces.map { Data(($0?.tile.title ?? "-").utf8) } },
+            render: { faces in
+                faces.map { face in
+                    guard let face else { return Data("-".utf8) }
+                    return Data((face.tile.title + (face.value ?? "") + (face.state ?? "")).utf8)
+                }
+            },
             archive: { $0.reduce(Data(), +) },
             pause: { seconds in
                 let end = self.now + seconds
@@ -166,15 +174,15 @@ private final class Rig {
         }
     }
 
-    func open() async {
+    func open(normal: Bool = false) async {
         let count = links
-        controller.connect()
+        if normal { controller.connectNormally() } else { controller.connect() }
         await until { self.links == count + 1 }
     }
 
     /// Connected, with the first page shown.
-    func start() async {
-        await open()
+    func start(normal: Bool = false) async {
+        await open(normal: normal)
         await showFirstPage()
     }
 
@@ -188,6 +196,13 @@ private final class Rig {
     }
 
     func ended() async { await until { !self.controller.connected && !self.controller.busy } }
+}
+
+/// Stands for the owner of the controller, whose page another deck can change.
+@MainActor
+private final class SharedProfile {
+    var token = 1
+    var pressed: [Int] = []
 }
 
 @MainActor
@@ -595,6 +610,50 @@ struct D200ControllerTests {
         await rig.controller.shutdown()
     }
 
+    @Test func keysCountOnlyOnAFrameForTheCurrentPage() async {
+        let rig = Rig()
+        let profile = SharedProfile()
+        rig.controller.configure(editor: Rig.editor(), faces: { rig.page }, token: { profile.token },
+                                 press: { key, down, _ in if down { profile.pressed.append(key) } })
+        await rig.start()
+        rig.emit(.key(2, true))
+        rig.emit(.key(2, false))
+        await rig.until { rig.controller.status.contains("마지막 뗌 3번") }
+        #expect(profile.pressed == [2])
+
+        // Another deck moves the profile. The old page is still on this one.
+        profile.token = 2
+        rig.page[0] = Rig.face("B")
+        rig.emit(.key(4, true))
+        rig.emit(.key(4, false))
+        await rig.until { rig.submitted.count == 2 }
+        #expect(profile.pressed == [2])
+        rig.emit(.ready)
+        await rig.settle()
+        rig.emit(.key(5, true))
+        await rig.until { rig.controller.status.contains("마지막 누름 6번") }
+        #expect(profile.pressed == [2, 5])
+
+        // A page that looks the same is not sent again, and its keys count at once.
+        profile.token = 3
+        rig.controller.refresh()
+        rig.emit(.key(5, false))
+        rig.emit(.key(6, true))
+        await rig.until { rig.controller.status.contains("마지막 누름 7번") }
+        #expect(profile.pressed == [2, 5, 6] && rig.submitted.count == 2)
+        await rig.controller.shutdown()
+    }
+
+    @Test func anotherProfileKeepsTheConnection() async {
+        let rig = Rig()
+        await rig.start()
+        rig.page[0] = Rig.face("B")
+        rig.controller.use(Rig.editor())
+        await rig.until { rig.submitted.count == 2 }
+        #expect(rig.controller.connected && rig.links == 1 && !rig.log.contains("stop"))
+        await rig.controller.shutdown()
+    }
+
     @Test func lockBlanksAndDiscardsKeysUntilANewFrame() async {
         let rig = Rig()
         await rig.start()
@@ -801,5 +860,445 @@ struct D200ControllerTests {
         rig.controller.connect()
         await rig.settle()
         #expect(rig.links == 1)
+    }
+}
+
+// MARK: - Normal use
+
+/// Stands for the owner of a controller in normal use.
+@MainActor
+private final class NormalOwner {
+    var token = 1
+    var lockedPage: [DeviceFace?]?
+    /// Of `confirmHeld`.
+    var answers: [Bool] = []
+    private(set) var keys: [String] = []
+    private(set) var times: [TimeInterval] = []
+    private(set) var cancels = 0
+    /// How often the press callback for diagnosis was called.
+    private(set) var diagnosed = 0
+
+    init(_ rig: Rig) {
+        rig.controller.configure(editor: Rig.editor(), faces: { rig.page }, token: { self.token },
+                                 press: { _, _, _ in self.diagnosed += 1 })
+        rig.controller.onNormalInput = { key, down, held, time in
+            self.keys.append("\(key)\(down ? "+" : "-")\(held.sorted())")
+            self.times.append(time)
+        }
+        rig.controller.onNormalCancel = { self.cancels += 1 }
+        rig.controller.normalLockedFaces = { self.lockedPage ?? Array(repeating: nil, count: D200Controller.keyCount) }
+        rig.controller.normalLockedToken = { 100 }
+    }
+}
+
+@MainActor
+@Suite(.serialized)
+struct D200NormalTests {
+    private func start() async -> (Rig, NormalOwner) {
+        let rig = Rig(), owner = NormalOwner(rig)
+        await rig.start(normal: true)
+        return (rig, owner)
+    }
+
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    @Test func firstPressCountsRightAfterTheFirstPage() async {
+        let rig = Rig(), owner = NormalOwner(rig)
+        await rig.open(normal: true)
+        rig.emit(.info)
+        await rig.until { rig.submitted.count == 1 }
+        // The meaning changes during the transfer, but the page looks the same.
+        owner.token = 2
+        #expect(rig.controller.normalMode && !rig.controller.normalInputReady)
+        rig.emit(.ready)
+        let time = now
+        rig.emit(.key(2, true, at: time))
+        rig.emit(.key(2, false))
+        await rig.until { owner.keys.count == 2 }
+        #expect(owner.keys == ["2+[2]", "2-[]"] && owner.times.first == time)
+        #expect(owner.diagnosed == 0 && owner.cancels == 0 && rig.submitted.count == 1)
+        #expect(rig.controller.normalInputReady)
+        await rig.controller.shutdown()
+        #expect(!rig.controller.normalMode && !rig.controller.normalInputReady)
+    }
+
+    @Test func diagnosisNeverReportsNormalInputOrShowsALockedPage() async {
+        let rig = Rig(), owner = NormalOwner(rig)
+        owner.lockedPage = rig.page
+        await rig.start()
+        rig.emit(.key(2, true))
+        await rig.until { owner.diagnosed == 1 }
+        #expect(!rig.controller.normalMode && !rig.controller.normalInputReady)
+        rig.controller.confirmHeld(key: 2, started: 0) { owner.answers.append($0) }
+        #expect(owner.answers == [false] && rig.questions.isEmpty)
+
+        rig.session = .locked
+        rig.send(.locked)
+        rig.emit(.ready)
+        await rig.run(2)
+        #expect(rig.submitted.count == 2 && rig.submitted.last == Rig.black)
+        #expect(!rig.controller.normalIsLocked)
+        #expect(owner.keys.isEmpty && owner.cancels == 0)
+        await rig.controller.shutdown()
+        #expect(owner.cancels == 0)
+    }
+
+    @Test func redrawWaitsForTheRelease() async {
+        let (rig, owner) = await start()
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 1 }
+        rig.page[0] = Rig.face("B")
+        rig.controller.refresh()
+        await rig.run(1)
+        #expect(rig.submitted.count == 1 && owner.cancels == 0 && rig.controller.normalInputReady)
+        rig.emit(.key(2, false))
+        await rig.until { rig.submitted.count == 2 }
+        #expect(owner.keys == ["2+[2]", "2-[]"] && owner.cancels == 0)
+        #expect(!rig.controller.normalInputReady)
+        await rig.controller.shutdown()
+    }
+
+    @Test func pressDuringEncodingKeepsItsRelease() async {
+        let (rig, owner) = await start()
+        rig.page[0] = Rig.face("B")
+        // Queued before the page is encoded, so either the press or the transfer comes first.
+        rig.emit(.key(2, true))
+        rig.controller.refresh()
+        await rig.settle()
+        rig.emit(.key(2, false))
+        await rig.until { rig.submitted.count == 2 }
+        // Never a press without its release or a cancellation.
+        #expect(owner.keys.isEmpty || owner.keys == ["2+[2]", "2-[]"])
+        await rig.controller.shutdown()
+    }
+
+    @Test func newMeaningCancelsAHeldKey() async {
+        let (rig, owner) = await start()
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 1 }
+        owner.token = 2
+        #expect(!rig.controller.normalInputReady)
+        rig.controller.refresh()
+        #expect(owner.cancels == 1)
+        rig.emit(.key(2, false))
+        await rig.settle()
+        #expect(owner.keys == ["2+[2]"])
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 2 }
+        #expect(owner.cancels == 1)
+
+        // A release that finds a new meaning is not reported, either.
+        owner.token = 3
+        rig.emit(.key(2, false))
+        await rig.until { owner.cancels == 2 }
+        #expect(owner.keys.count == 2)
+        await rig.controller.shutdown()
+    }
+
+    @Test func pressOnAStalePageIsDropped() async {
+        let (rig, owner) = await start()
+        owner.token = 2
+        rig.page[0] = Rig.face("B")
+        rig.emit(.key(2, true))
+        rig.emit(.key(2, false))
+        await rig.until { rig.submitted.count == 2 }
+        #expect(owner.keys.isEmpty)
+        rig.emit(.ready)
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys == ["2+[2]"] }
+        await rig.controller.shutdown()
+    }
+
+    @Test func lateReportsRunNothing() async {
+        let (rig, owner) = await start()
+        rig.emit(.key(2, true, at: now - 1))
+        rig.emit(.key(2, false))
+        await rig.until { owner.cancels == 1 }
+        await rig.settle()
+        #expect(owner.keys.isEmpty)
+
+        rig.emit(.key(3, true))
+        await rig.until { owner.keys == ["3+[3]"] }
+        rig.emit(.key(3, false, at: now - 1))
+        await rig.until { owner.cancels == 2 }
+        #expect(owner.keys.count == 1)
+        rig.emit(.key(3, true))
+        await rig.until { owner.keys.count == 2 }
+        await rig.controller.shutdown()
+    }
+
+    @Test func lockCancelsBlanksAndThenShowsOnlyTheLockedPage() async {
+        let (rig, owner) = await start()
+        owner.lockedPage = Array(repeating: nil, count: D200Controller.keyCount)
+        owner.lockedPage?[1] = Rig.face("L")
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 1 }
+
+        rig.session = .locked
+        rig.send(.locked)
+        #expect(owner.cancels == 1 && rig.submitted.last == Rig.black && rig.submitted.count == 2)
+        #expect(rig.controller.normalIsLocked && !rig.controller.normalInputReady)
+        rig.emit(.key(2, false))
+        await rig.run(1)
+        // The black page comes first, and nothing follows before the answer.
+        #expect(rig.submitted.count == 2 && owner.keys.count == 1)
+        rig.emit(.ready)
+        await rig.until { rig.submitted.count == 3 }
+        #expect(rig.submitted.last == Data("-L------------".utf8))
+        rig.emit(.ready)
+        rig.emit(.key(1, true))
+        rig.emit(.key(1, false))
+        await rig.until { owner.keys.count == 3 }
+        #expect(owner.keys.suffix(2) == ["1+[1]", "1-[]"] && rig.controller.normalInputReady)
+
+        rig.session = .unlocked
+        rig.send(.unlocked)
+        #expect(owner.cancels == 2 && !rig.controller.normalIsLocked && !rig.controller.normalInputReady)
+        rig.emit(.key(1, true))
+        rig.emit(.key(1, false))
+        await rig.until { rig.submitted.count == 4 }
+        #expect(rig.submitted.last?.first == UInt8(ascii: "A") && owner.keys.count == 3)
+        rig.emit(.ready)
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 4 }
+        await rig.controller.shutdown()
+    }
+
+    @Test func samePageWorksAgainAfterUnlocking() async {
+        let (rig, owner) = await start()
+        owner.lockedPage = rig.page
+        rig.session = .locked
+        rig.send(.locked)
+        rig.emit(.ready)
+        await rig.until { rig.submitted.count == 3 }
+        rig.emit(.ready)
+        await rig.until { rig.controller.normalInputReady }
+        rig.session = .unlocked
+        rig.send(.unlocked)
+        await rig.until { rig.submitted.count == 4 }
+        rig.emit(.ready)
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys == ["2+[2]"] }
+        await rig.controller.shutdown()
+    }
+
+    @Test func lockedScreenStaysBlackWithoutPermission() async {
+        let (rig, owner) = await start()
+        rig.session = .locked
+        rig.send(.locked)
+        rig.emit(.ready)
+        await rig.run(1)
+        owner.lockedPage = Array(repeating: nil, count: D200Controller.keyCount)
+        await rig.run(1)
+        rig.emit(.key(1, true))
+        await rig.settle()
+        #expect(rig.submitted.count == 2 && rig.submitted.last == Rig.black)
+        #expect(owner.keys.isEmpty && rig.controller.connected)
+        await rig.controller.shutdown()
+    }
+
+    @Test func registryLockCountsBeforeAnyNotice() async {
+        let (rig, owner) = await start()
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 1 }
+        rig.session = .locked
+        #expect(!rig.controller.normalInputReady)
+        rig.emit(.key(2, false))
+        await rig.until { owner.cancels == 1 }
+        #expect(owner.keys.count == 1 && rig.submitted.last == Rig.black)
+        await rig.controller.shutdown()
+    }
+
+    @Test func everyEndCancelsAtOnce() async {
+        let ends: [@MainActor (Rig) -> Void] = [
+            { $0.loseHelper() }, { $0.controller.disconnect() }, { $0.send(.sleeping) }, { $0.send(.leaving) }
+        ]
+        for end in ends {
+            let (rig, owner) = await start()
+            rig.emit(.key(2, true))
+            await rig.until { owner.keys.count == 1 }
+            end(rig)
+            #expect(owner.cancels == 1 && !rig.controller.normalInputReady)
+            rig.emit(.key(2, false))
+            await rig.ended()
+            #expect(owner.keys.count == 1 && owner.cancels == 1)
+        }
+    }
+
+    @Test func releaseAfterTheLeaseRunsNothing() async {
+        let (rig, owner) = await start()
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 1 }
+        rig.now += D200Controller.authorization
+        #expect(!rig.controller.normalInputReady)
+        rig.emit(.key(2, false))
+        await rig.ended()
+        #expect(owner.keys.count == 1 && owner.cancels == 1)
+    }
+
+    @Test func longHoldLastsWhileTheTransportIsHeard() async {
+        let (rig, owner) = await start()
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 1 }
+        for _ in 0..<4 {
+            await rig.run(2)
+            rig.emit(.keepalive(0))
+            await rig.settle()
+        }
+        #expect(owner.cancels == 0 && rig.controller.normalInputReady)
+        rig.emit(.key(2, false))
+        await rig.until { owner.keys == ["2+[2]", "2-[]"] }
+        #expect(owner.cancels == 0)
+        await rig.controller.shutdown()
+    }
+
+    @Test func silentTransportCancelsAHeldKeyWhileTheLeaseGoesOn() async {
+        let (rig, owner) = await start()
+        rig.emit(.key(2, true))
+        await rig.until { owner.keys.count == 1 }
+        rig.controller.confirmHeld(key: 2, started: owner.times[0]) { owner.answers.append($0) }
+        let renewed = rig.authorizations.count
+        await rig.run(D200Controller.silenceLimit + 1)
+        #expect(owner.cancels == 1 && owner.answers == [false])
+        #expect(rig.authorizations.count > renewed && rig.controller.connected && !rig.log.contains("stop"))
+
+        // The release was only late. It runs nothing, but the next press counts.
+        rig.emit(.key(2, false))
+        await rig.settle()
+        #expect(owner.keys == ["2+[2]"])
+        rig.emit(.key(2, true))
+        rig.emit(.key(2, false))
+        await rig.until { owner.keys.count == 3 }
+        #expect(owner.cancels == 1)
+        await rig.controller.shutdown()
+    }
+
+    @Test func firstEventAfterASilenceDoesNotHideIt() async {
+        for event in [D200Transport.Event.key(2, false), .keepalive(0)] {
+            let (rig, owner) = await start()
+            rig.emit(.key(2, true))
+            await rig.until { owner.keys.count == 1 }
+            // Before the next poll, and while the lease is still valid.
+            rig.now += D200Controller.silenceLimit
+            rig.emit(event)
+            await rig.until { owner.cancels == 1 }
+            await rig.settle()
+            #expect(owner.keys == ["2+[2]"] && owner.cancels == 1 && rig.controller.connected)
+            await rig.controller.shutdown()
+        }
+    }
+
+    @Test func holdIsConfirmedOnlyWhileTheKeyIsDownAlone() async throws {
+        let (rig, owner) = await start()
+        func ask(_ key: Int, _ started: TimeInterval) {
+            rig.controller.confirmHeld(key: key, started: started) { owner.answers.append($0) }
+        }
+        rig.emit(.key(2, true))
+        await rig.until { owner.times.count == 1 }
+        let started = try #require(owner.times.last)
+        ask(3, started)
+        ask(2, started - 1)
+        #expect(owner.answers == [false, false] && rig.questions.isEmpty)
+
+        // The IDs count up from 1.
+        ask(2, started)
+        #expect(owner.answers.count == 2 && rig.questions == [1])
+        rig.emit(.holding(1, true))
+        await rig.until { owner.answers.count == 3 }
+        #expect(owner.answers.last == true)
+
+        // The reports may not have been read completely.
+        ask(2, started)
+        rig.emit(.holding(2, false))
+        await rig.until { owner.answers.count == 4 }
+        #expect(owner.answers.last == false)
+
+        // Released before the answer.
+        ask(2, started)
+        rig.emit(.key(2, false))
+        rig.emit(.holding(3, true))
+        await rig.until { owner.answers.count == 5 }
+        #expect(owner.answers.last == false && owner.keys.last == "2-[]")
+
+        // A lock answers at once, and a late answer changes nothing.
+        rig.emit(.key(2, true))
+        await rig.until { owner.times.count == 3 }
+        let again = try #require(owner.times.last)
+        ask(2, again)
+        rig.session = .locked
+        rig.send(.locked)
+        #expect(owner.answers.count == 6 && owner.answers.last == false)
+        rig.emit(.holding(4, true))
+        await rig.settle()
+        #expect(owner.answers.count == 6 && rig.questions == [1, 2, 3, 4])
+        await rig.controller.shutdown()
+    }
+
+    @Test func recoveryKeepsThePurpose() async {
+        let (rig, owner) = await start()
+        rig.controller.autoRecover = true
+        rig.emit(.failed(0x1000_0003))
+        await rig.until { rig.log.last == "release" }
+        #expect(owner.cancels == 1)
+        await rig.until { rig.controller.status.contains("기다리는 중") }
+        #expect(rig.controller.normalMode && !rig.controller.normalInputReady && !rig.controller.normalIsLocked)
+        await rig.run(4)
+        await rig.until { rig.links == 2 }
+        #expect(rig.controller.normalMode)
+        await rig.controller.shutdown()
+    }
+
+    @Test(arguments: [true, false])
+    func waitingRecoveryTellsItsPurposeUntilItEnds(_ normal: Bool) async {
+        let rig = Rig()
+        rig.controller.autoRecover = true
+        await rig.start(normal: normal)
+        rig.bus.set(nil)
+        rig.emit(.failed(0x1000_0003))
+        await rig.until { rig.controller.status.contains("기다리는 중") }
+        #expect(rig.controller.isActive && rig.controller.normalMode == normal)
+        rig.controller.disconnect()
+        #expect(!rig.controller.isActive && !rig.controller.normalMode)
+    }
+
+    @Test func changingValuesLeaveTimeForKeys() async {
+        let rig = Rig(), owner = NormalOwner(rig)
+        rig.page[0]?.value = "1"
+        await rig.start(normal: true)
+        rig.page[0]?.value = "2"
+        await rig.run(D200Controller.valueSpacing - 2)
+        #expect(rig.submitted.count == 1 && rig.controller.normalInputReady)
+        rig.emit(.key(2, true))
+        rig.emit(.key(2, false))
+        await rig.until { owner.keys == ["2+[2]", "2-[]"] }
+        #expect(rig.submitted.count == 1)
+        // The poll alone brings the value to the screen.
+        await rig.run(3)
+        await rig.until { rig.submitted.count == 2 }
+        rig.emit(.ready)
+        await rig.until { rig.controller.normalInputReady }
+        await rig.controller.shutdown()
+    }
+
+    @Test func otherChangesDoNotWaitForTheValues() async {
+        let changes: [@MainActor (Rig, NormalOwner) -> Void] = [
+            { rig, _ in rig.page[0]?.state = "꺼짐" },
+            // The value may no longer be shown.
+            { rig, _ in rig.page[0]?.value = nil },
+            { rig, _ in rig.page[1] = Rig.face("B") },
+            { rig, owner in
+                rig.page[0]?.value = "2"
+                owner.token = 2
+            }
+        ]
+        for change in changes {
+            let rig = Rig(), owner = NormalOwner(rig)
+            rig.page[0]?.value = "1"
+            await rig.start(normal: true)
+            change(rig, owner)
+            rig.controller.refresh()
+            await rig.until { rig.submitted.count == 2 }
+            await rig.controller.shutdown()
+        }
     }
 }

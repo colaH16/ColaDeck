@@ -120,7 +120,7 @@ struct Editor: View {
     var body: some View {
         VStack(spacing: 0) {
             EditorHeader(model: model, device: device)
-            if model.grid == .mk2, device.brightnessFailed {
+            if device.brightnessFailed {
                 BrightnessWarning()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18)
@@ -213,12 +213,10 @@ struct Editor: View {
     @ViewBuilder private var board: some View {
         PageControls(model: model, home: device.home)
         Divider()
-        EditBar(model: model, session: session,
-                issues: (model.grid == .mk2 ? device.backups : device.d200Backups).issues)
+        EditBar(model: model, session: session, issues: device.backups(for: model.grid).issues)
         Divider()
         HStack(spacing: 0) {
-            DeckPreview(sources: sources, model: model,
-                        issues: (model.grid == .mk2 ? device.backups : device.d200Backups).issues, link: $grid)
+            DeckPreview(sources: sources, model: model, issues: device.backups(for: model.grid).issues, link: $grid)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             InspectorView(home: device.home, sources: sources, model: model, modeSwitch: $session.modeSwitch,
@@ -267,7 +265,9 @@ struct TimingComparisonSheet: View {
 // MARK: - Header
 
 private enum SettingsSheet: Hashable, Identifiable {
-    case hub(SettingsSection), lockPreview, permissions
+    /// The deck matters only to the section about decks.
+    case hub(SettingsSection, deck: DeckGrid = .mk2)
+    case lockPreview, permissions
     var id: Self { self }
 }
 
@@ -275,13 +275,11 @@ private struct EditorHeader: View {
     /// The inspector stays mounted behind every sheet, so searches and unfinished choices survive.
     @State private var settings: SettingsSheet?
     @State private var accessibilityFailed = false
-    /// Rebuilds the device picker, which could otherwise keep showing a choice that was refused.
-    @State private var refusedSwitches = 0
     @AppStorage(FirstUseGuide.hiddenKey) private var hidesFirstUse = false
     @ObservedObject var model: EditorModel
     @ObservedObject var device: DeckController
 
-    private var needsAccessibility: Bool { model.grid == .mk2 && AccessibilitySettings.isNeeded(for: device.status) }
+    private var needsAccessibility: Bool { AccessibilitySettings.isNeeded(for: device.status) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -295,6 +293,8 @@ private struct EditorHeader: View {
                 .padding(.horizontal, 18)
                 .padding(.bottom, 10)
             }
+            D200HeaderRow(controller: device.d200Controller) { settings = .hub(.deck, deck: .d200) }
+            // The examples are in this profile only.
             if model.grid == .mk2, FirstUseGuide.offersBanner(isHidden: hidesFirstUse, isProtected: model.isProtected) {
                 FirstUseBanner(onOpen: { settings = .hub(.firstUse) }, onSkip: { hidesFirstUse = true })
                     .padding(.horizontal, 18)
@@ -304,7 +304,7 @@ private struct EditorHeader: View {
         .accessibilitySettingsFallback(isPresented: $accessibilityFailed)
         .sheet(item: $settings) { sheet in
             switch sheet {
-            case .hub(let section): SettingsHub(model: model, device: device, section: section)
+            case .hub(let section, let deck): SettingsHub(model: model, device: device, section: section, deck: deck)
             case .lockPreview: LockPreview(model: model, device: device)
             case .permissions: LockPermissions(model: model, device: device)
             }
@@ -336,31 +336,12 @@ private struct EditorHeader: View {
             .font(.system(size: 16, weight: .semibold))
             .lineLimit(1)
             .fixedSize()
-            Picker("편집 기기", selection: Binding(
-                get: { model.grid }, set: { grid in
-                    guard !device.workspace.select(grid) else { return }
-                    refusedSwitches += 1
-                    GridVoice.refuse("입력 중인 내용이나 열린 확인을 마친 뒤 기기를 바꾸세요.")
-                }
-            )) {
-                ForEach(DeckGrid.allCases, id: \.self) { grid in
-                    Text(grid.editorName).tag(grid)
-                }
+            ProfileMenu(workspace: device.workspace, model: model)
+            if !needsAccessibility { statusText }
+            if let key = device.pressed.min() {
+                Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 126)
-            .id(refusedSwitches)
-            .accessibilityIdentifier("editor.device")
-            if model.grid == .mk2 {
-                if !needsAccessibility { statusText }
-                if let key = device.pressed.min() {
-                    Text("\(key + 1)번 눌림").foregroundStyle(.cyan).fixedSize()
-                }
-                DeckUSBButton(model: model, device: device)
-            } else {
-                D200HeaderStatus(controller: device.d200Controller) { settings = .hub(.deck) }
-            }
+            DeckUSBButton(device: device)
             Spacer()
             settingsMenu
             // Keep the inspector mounted so even a partially chosen action survives a preview.
@@ -382,7 +363,10 @@ private struct EditorHeader: View {
     private var settingsMenu: some View {
         Menu {
             ForEach(SettingsSection.allCases) { section in
-                Button(section.menuTitle(for: model.grid)) { settings = .hub(section) }
+                Button(section.menuTitle) { settings = .hub(section) }
+                if section == .deck {
+                    Button(section.menuTitle(for: .d200)) { settings = .hub(section, deck: .d200) }
+                }
             }
             Divider()
             Button(AccessibilitySettings.title) { accessibilityFailed = !AccessibilitySettings.open() }
@@ -416,7 +400,7 @@ private struct PageControls: View {
                 .disabled(model.menuPages.isEmpty)
                 .help(model.pageMenuTitle)
                 pageButton(forward: true)
-                if model.grid == .mk2 { linkToggle }
+                linkToggle
             }
             Button { managingPages = true } label: { Label("페이지 관리", systemImage: "rectangle.stack") }
                 .disabled(model.readOnly)
@@ -466,7 +450,7 @@ private struct PageControls: View {
         if model.readOnly { return "잠금 미리보기나 편집 보호 상태에서는 이동 연동을 바꿀 수 없습니다." }
         return model.navigationLinked
             ? "이동 연동 켜짐 · 편집 화면과 기기가 페이지·폴더를 함께 이동합니다. 누르면 끕니다."
-            : "이동 연동 꺼짐 · 편집 화면과 기기가 따로 이동합니다. 누르면 켭니다."
+            : "이동 연동 꺼짐 · 편집 화면만 따로 이동합니다. 같은 프로필을 쓰는 기기끼리는 계속 함께 이동합니다. 누르면 켭니다."
     }
 }
 
@@ -544,7 +528,7 @@ private struct DeckPreview: View {
             return "실제 잠금 화면 미리보기 · 이동 키를 눌러 탐색하세요. 길게 누르기는 오른쪽 클릭으로 엽니다."
         }
         if model.hasForeignClip, !model.readOnly {
-            return "다른 기기에서 복사한 키입니다. 붙여넣을 칸을 선택하고 ⌘V 또는 Ctrl+V를 누르세요."
+            return "다른 프로필에서 복사한 키입니다. 붙여넣을 칸을 선택하고 ⌘V 또는 Ctrl+V를 누르세요."
         }
         if case .key(_, _, let cut) = model.clipboard, !model.readOnly {
             return cut ? "붙여넣을 칸을 선택하고 ⌘V 또는 Ctrl+V로 이동하세요. 키가 있으면 서로 교환합니다."
@@ -641,7 +625,7 @@ private struct DeckPreview: View {
     /// Starts a move or changes its target. Only `activate` moves the key.
     private func aim(_ direction: MoveCommandDirection) {
         guard var next = activeMove else {
-            let target = DeckSpec.neighbor(of: model.selection, toward: direction, grid: model.grid)
+            let target = DeckSpec.neighbor(of: model.selection, toward: direction, grid: model.displayGrid)
             guard let started = GridMove(model, toward: direction) else {
                 if let block = model.moveBlock(from: model.selection, to: target) { GridVoice.refuse(block) }
                 return
@@ -694,9 +678,9 @@ private struct DeckPreview: View {
         let lockedSlots = model.layout.slots(model.page, locked: true)
         return HStack(spacing: metrics.gap) {
             VStack(spacing: metrics.gap) {
-                ForEach(0..<model.grid.rows, id: \.self) { row in
+                ForEach(0..<model.displayGrid.rows, id: \.self) { row in
                     HStack(spacing: metrics.gap) {
-                        ForEach(model.grid.keys(inRow: row), id: \.self) { index in
+                        ForEach(model.displayGrid.keys(inRow: row), id: \.self) { index in
                             slot(index, metrics: metrics, lockedSlots: lockedSlots)
                         }
                     }
@@ -707,12 +691,12 @@ private struct DeckPreview: View {
             if model.showsStorage {
                 VStack(spacing: metrics.gap) {
                     Text("보관함").font(.caption.bold())
-                    slot(model.grid.keyCount, metrics: metrics, lockedSlots: lockedSlots)
+                    slot(model.displayGrid.keyCount, metrics: metrics, lockedSlots: lockedSlots)
                     Text("15번").font(.caption).foregroundStyle(.secondary)
                 }
                 .padding(12)
                 .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 14))
-                .help("이 페이지나 폴더에 보관한 키입니다. 실제 키로 옮기기 전에는 표시하거나 실행하지 않습니다.")
+                .help("D200에는 없는 15번 키입니다. D200에서는 표시하거나 실행하지 않으며, 15키 기기에서는 제자리에 나옵니다.")
             }
         }
         .focusable()
@@ -740,7 +724,7 @@ private struct DeckPreview: View {
                 index: index,
                 key: key,
                 size: metrics.key,
-                width: model.grid.editorWidth(of: index, side: metrics.key, gap: metrics.gap),
+                width: model.displayGrid.editorWidth(of: index, side: metrics.key, gap: metrics.gap),
                 isSelected: model.selection == index && !model.preview,
                 blank: model.preview && entry == nil,
                 drop: slotDrop,
@@ -1479,8 +1463,8 @@ private struct InspectorView: View {
     private var editingSections: some View {
         VStack(alignment: .leading, spacing: 14) {
             InspectorSummary(sources: sources, model: model)
-            if model.isStorage(model.selection) {
-                ActionNote(text: "보관함에서는 잠금 중에도 표시하거나 실행하지 않습니다. 실제 키로 옮길 때 권한을 확인하세요.")
+            if model.isNeverLocked(model.selection) {
+                ActionNote(text: "이 프로필의 15번 키는 잠금 중에 표시하거나 실행하지 않습니다. 다른 칸으로 옮길 때 권한을 확인하세요.")
             } else {
                 lockSection.disabled(model.readOnly)
             }

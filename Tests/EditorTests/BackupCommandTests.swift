@@ -179,11 +179,25 @@ struct BackupCommandTests {
             try rig.prepare(.mk2)
             try rig.store(.d200).save(rig.board(.d200))
             #expect(await rig.run() == 0)
-            #expect(rig.text().contains("D200: 건너뜀"))
+            #expect(rig.text().contains("프로필 1 (mk2): 이 Mac에 백업함"))
+            #expect(rig.text().contains("프로필 2 (d200): 건너뜀"))
             #expect(rig.files(in: rig.base(.d200)) == ["board.json"])
             #expect(await rig.run(.backup(.d200)) == 1)
             #expect(rig.failures.count == 1)
             #expect(rig.exports().count == 1)
+        }
+    }
+
+    @Test func customProfileNamesAreNeverPrinted() async throws {
+        try await using { rig in
+            for grid in DeckGrid.allCases {
+                rig.defaults.set("private-title", forKey: "profile.name." + grid.rawValue)
+                try rig.prepare(grid)
+            }
+            #expect(await rig.run() == 0)
+            try Data("broken".utf8).write(to: rig.boardURL(.mk2))
+            #expect(await rig.run() == 1)
+            #expect(rig.text().contains("프로필 1 (mk2): 백업하지 않음"))
         }
     }
 

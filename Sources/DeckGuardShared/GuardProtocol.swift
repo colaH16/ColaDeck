@@ -10,10 +10,12 @@ public enum DeckGuard {
     /// 3: the daemon moved into its own app. Older apps and helpers must not be mixed with it.
     public static let protocolVersion = 3
     public static let leaseNanoseconds: UInt64 = 5_000_000_000
+    /// Each for a different device and on its own connection.
+    public static let maximumLeases = 2
     package static let success = 0
 }
 
-/// One connection carries at most one lease. Lease replies are 0 or a Guard error.
+/// One connection carries at most one lease, and one device has at most one. Lease replies are 0 or a Guard error.
 /// Acquire can also return a tagged D200OpenFailure. The read-only query uses D200Access.reply.
 @objc(ColaDeckGuardXPC)
 public protocol DeckGuardXPC {

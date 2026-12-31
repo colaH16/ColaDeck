@@ -61,8 +61,12 @@ struct BackupSettings<Facts: View>: View {
 
     var body: some View {
         Form {
-            LabeledContent("백업 및 복원 대상", value: coordinator.grid.backupName)
             if unlocked {
+                Section {
+                    LabeledContent("백업 및 복원할 프로필", value: coordinator.profileLabel)
+                    Text("백업 목록과 백업 설정은 프로필마다 따로 보관합니다. 복원하면 이 프로필을 사용하는 모든 기기에 적용됩니다.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 overview
                 if blocked { unsaved }
                 shareSection
@@ -103,10 +107,13 @@ struct BackupSettings<Facts: View>: View {
         .task {
             reset()
             unlocked = coordinator.session() == .unlocked
+            var epoch = coordinator.lockEpoch
             await coordinator.refresh()
             while !Task.isCancelled {
                 let active = coordinator.session() == .unlocked
-                if unlocked && !active { reset(); browser = false }
+                // The epoch also tells of a lock that ended between two checks.
+                if (unlocked && !active) || epoch != coordinator.lockEpoch { reset(); browser = false }
+                epoch = coordinator.lockEpoch
                 unlocked = active
                 try? await Task.sleep(for: .milliseconds(400))
             }
@@ -151,7 +158,7 @@ struct BackupSettings<Facts: View>: View {
                 }
                 if busy { ProgressView().controlSize(.small) }
             }.disabled(busy)
-            Text("지금 백업은 저장된 배치와 적용한 설정을 사용합니다. 수동 사본은 자동으로 삭제하지 않습니다.")
+            Text("지금 백업은 ‘\(coordinator.profileLabel)’ 프로필의 저장된 배치와 적용한 설정을 사용합니다. 수동 사본은 자동으로 삭제하지 않습니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -207,7 +214,7 @@ struct BackupSettings<Facts: View>: View {
 
     private var folder: some View {
         Section("추가 백업 위치") {
-            Text("개인 백업은 다른 사람에게 전달하지 마세요. 암호화해도 저장 폴더에 Mac 이름과 모델이 표시됩니다.").font(.caption)
+            Text("개인 백업은 다른 사람에게 전달하지 마세요. 암호화해도 저장 폴더 이름에 Mac 이름과 이 프로필의 고정 표시(\(coordinator.grid.backupName))가 들어갑니다. 고정 표시는 연결한 기기와 관계없으며 프로필 이름은 들어가지 않습니다.").font(.caption)
             Text(folderName).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
             HStack {
                 Button("폴더 선택…") {

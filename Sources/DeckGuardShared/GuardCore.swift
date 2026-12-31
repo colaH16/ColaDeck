@@ -36,11 +36,13 @@ package struct GuardPeerID: Equatable, Sendable {
 package final class GuardCore {
     private struct Lease {
         let peer: GuardPeerID
+        let parentID: UInt64
         let keyboard: any GuardedKeyboard
         var deadline: UInt64
     }
 
-    private var lease: Lease?
+    /// No two share a connection or a device.
+    private var leases: [Lease] = []
     private var broken = false // a close failed; nothing is granted until the process ends
     private let now: @MainActor () -> UInt64
     private let console: @MainActor () -> ConsoleIdentity?
@@ -68,7 +70,7 @@ package final class GuardCore {
     package func monitoringAccess(_ peer: GuardPeerID, version: Int, check: () -> D200Access) -> Int {
         guard version == DeckGuard.protocolVersion else { return DeckGuardError.versionMismatch.rawValue }
         // The synchronous OS privacy check must never delay an active lease's expiry or release.
-        guard lease == nil else { return DeckGuardError.busy.rawValue }
+        guard leases.isEmpty else { return DeckGuardError.busy.rawValue }
         guard !broken, console() == peer.console else { return DeckGuardError.wrongSession.rawValue }
         let access = check()
         guard console() == peer.console else { return DeckGuardError.wrongSession.rawValue }
@@ -80,10 +82,13 @@ package final class GuardCore {
         guard console() == peer.console else { return DeckGuardError.wrongSession.rawValue }
         if let ended = endIfInvalid(for: peer) { return ended.rawValue }
         guard !broken else { return DeckGuardError.closeFailed.rawValue }
-        guard lease == nil else { return DeckGuardError.busy.rawValue }
+        guard leases.count < DeckGuard.maximumLeases, !leases.contains(where: {
+            $0.peer.connection == peer.connection || $0.parentID == parentID
+        }) else { return DeckGuardError.busy.rawValue }
         do {
             let keyboard = try open(parentID)
-            lease = Lease(peer: peer, keyboard: keyboard, deadline: now() + DeckGuard.leaseNanoseconds)
+            leases.append(Lease(peer: peer, parentID: parentID, keyboard: keyboard,
+                                deadline: now() + DeckGuard.leaseNanoseconds))
         } catch let failure as D200OpenFailure {
             if failure.reason == .closeFailed { fail() }
             return failure.reply
@@ -94,7 +99,9 @@ package final class GuardCore {
         }
         // The user may have switched while the device was opening.
         guard console() == peer.console else {
-            return D200OpenFailure(afterOpen: end() == .failed ? .closeFailed : .wrongSession).reply
+            let outcome = end(peer.connection)
+            endIfInvalid() // the other lease has lost its console too
+            return D200OpenFailure(afterOpen: outcome == .failed ? .closeFailed : .wrongSession).reply
         }
         return DeckGuard.success
     }
@@ -102,15 +109,18 @@ package final class GuardCore {
     package func renew(_ peer: GuardPeerID, version: Int) -> Int {
         guard version == DeckGuard.protocolVersion else { return DeckGuardError.versionMismatch.rawValue }
         if let ended = endIfInvalid(for: peer) { return ended.rawValue }
-        guard lease?.peer == peer else { return DeckGuardError.notOwner.rawValue }
-        lease?.deadline = now() + DeckGuard.leaseNanoseconds
+        guard let index = leases.firstIndex(where: { $0.peer == peer })
+        else { return DeckGuardError.notOwner.rawValue }
+        // Closing the other keyboard failed, so the process is about to end.
+        guard !broken else { return DeckGuardError.closeFailed.rawValue }
+        leases[index].deadline = now() + DeckGuard.leaseNanoseconds
         return DeckGuard.success
     }
 
     package func release(_ peer: GuardPeerID, version: Int) -> Int {
         guard version == DeckGuard.protocolVersion else { return DeckGuardError.versionMismatch.rawValue }
-        guard lease?.peer == peer else { return DeckGuardError.notOwner.rawValue }
-        switch end() {
+        guard leases.contains(where: { $0.peer == peer }) else { return DeckGuardError.notOwner.rawValue }
+        switch end(peer.connection) {
         case .closed: return DeckGuard.success
         case .deviceGone: return DeckGuardError.deviceGone.rawValue
         case .failed: return DeckGuardError.closeFailed.rawValue
@@ -118,48 +128,50 @@ package final class GuardCore {
     }
 
     package func disconnected(_ connection: UUID) {
-        if lease?.peer.connection == connection { end() }
+        end(connection)
     }
 
-    /// Ends a lease that is no longer valid. Returns the nanoseconds left, or nil without a lease.
+    /// Ends every lease that is no longer valid. Returns the same as `remaining`.
     @discardableResult
     package func check() -> UInt64? {
         endIfInvalid()
         return remaining
     }
 
-    /// Nanoseconds left, without checking the lease. Nil without a lease.
+    /// Nanoseconds until the first deadline, without checking any lease. Nil without a lease.
     package var remaining: UInt64? {
-        guard let lease else { return nil }
+        guard let deadline = leases.map(\.deadline).min() else { return nil }
         let time = now()
-        return time < lease.deadline ? lease.deadline - time : 0
+        return time < deadline ? deadline - time : 0
     }
 
-    /// Ends and revokes a lease that is no longer valid, or no longer known to be.
-    /// Returns the reason if the lease belonged to `peer`.
+    /// Ends and revokes each lease that is no longer valid, or no longer known to be.
+    /// Returns the reason if one of them belonged to `peer`.
     @discardableResult
     private func endIfInvalid(for peer: GuardPeerID? = nil) -> DeckGuardError? {
-        guard let lease else { return nil }
-        let reason: DeckGuardError
-        if now() >= lease.deadline || console() != lease.peer.console {
-            reason = .notOwner
-        } else {
-            switch lease.keyboard.presence {
-            case .present: return nil
-            case .gone: reason = .deviceGone
-            case .error: reason = .registryFailed
-            }
+        var ended: DeckGuardError?
+        for lease in leases {
+            guard let reason = problem(of: lease) else { continue }
+            let outcome = end(lease.peer.connection)
+            revoke(lease.peer.connection)
+            if lease.peer == peer { ended = outcome == .failed ? .closeFailed : reason }
         }
-        let outcome = end()
-        revoke(lease.peer.connection)
-        guard lease.peer == peer else { return nil }
-        return outcome == .failed ? .closeFailed : reason
+        return ended
+    }
+
+    private func problem(of lease: Lease) -> DeckGuardError? {
+        if now() >= lease.deadline || console() != lease.peer.console { return .notOwner }
+        return switch lease.keyboard.presence {
+        case .present: nil
+        case .gone: .deviceGone
+        case .error: .registryFailed
+        }
     }
 
     @discardableResult
-    private func end() -> CloseOutcome {
-        guard let old = lease else { return .closed }
-        lease = nil
+    private func end(_ connection: UUID) -> CloseOutcome {
+        guard let index = leases.firstIndex(where: { $0.peer.connection == connection }) else { return .closed }
+        let old = leases.remove(at: index)
         let outcome = old.keyboard.close()
         if outcome == .failed { fail() }
         return outcome

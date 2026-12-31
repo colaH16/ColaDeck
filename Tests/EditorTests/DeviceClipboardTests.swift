@@ -80,7 +80,7 @@ struct DeviceClipboardTests {
             #expect(target.model.hasForeignClip && !source.model.hasForeignClip)
             #expect(!target.model.pasteKey(at: 14, move: false))
             let question = try #require(target.model.pasteQuestion)
-            #expect(question.contains("MK.2") && question.contains("D200"))
+            #expect(question.contains("프로필 1") && question.contains("프로필 2"))
             #expect(target.model.layout == before && console.writes.isEmpty)
             #expect(target.model.confirmPaste())
 

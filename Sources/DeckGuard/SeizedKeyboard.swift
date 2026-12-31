@@ -15,9 +15,8 @@ final class SeizedKeyboard: GuardedKeyboard {
     }
 
     static func open(parentID: UInt64) throws -> SeizedKeyboard {
-        let pair = try D200Pair.discover()
-        guard pair.parentID == parentID,
-              let service = try Registry.service(id: pair.keyboardID) else { throw DeckGuardError.deviceChanged }
+        let pair = try D200Pair.discover(parentID: parentID)
+        guard let service = try Registry.service(id: pair.keyboardID) else { throw DeckGuardError.deviceChanged }
         defer { IOObjectRelease(service) }
         guard let device = IOHIDDeviceCreate(nil, service) else { throw DeckGuardError.openFailed }
 
@@ -29,7 +28,7 @@ final class SeizedKeyboard: GuardedKeyboard {
         let keyboard = SeizedKeyboard(device: device, entryID: pair.keyboardID)
         let problem: DeckGuardError
         do {
-            if try D200Pair.discover() == pair { return keyboard }
+            if try D200Pair.discover(parentID: parentID) == pair { return keyboard }
             problem = .deviceChanged
         } catch DeckGuardError.registryFailed {
             problem = .registryFailed

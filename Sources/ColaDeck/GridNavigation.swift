@@ -98,8 +98,8 @@ struct GridMove: Equatable {
     /// Nil if the selected key cannot move, or at the edge.
     @MainActor init?(_ model: EditorModel, toward direction: MoveCommandDirection) {
         guard model.canMoveKey(at: model.selection),
-              let target = DeckSpec.neighbor(of: model.selection, toward: direction, grid: model.grid) else { return nil }
-        grid = model.grid
+              let target = DeckSpec.neighbor(of: model.selection, toward: direction, grid: model.displayGrid) else { return nil }
+        grid = model.displayGrid
         dragNonce = model.dragNonce
         revision = model.slotRevision
         source = model.selection
@@ -115,7 +115,7 @@ struct GridMove: Equatable {
 
     /// Undo, reloading, another key or another page end the move.
     @MainActor func isCurrent(in model: EditorModel) -> Bool {
-        dragNonce == model.dragNonce && revision == model.slotRevision && source == model.selection
+        dragNonce == model.dragNonce && grid == model.displayGrid && revision == model.slotRevision && source == model.selection
             && model.canMoveKey(at: source)
     }
 }
@@ -154,13 +154,16 @@ struct GridSlotStatus: Equatable {
     @MainActor init(_ model: EditorModel, at index: Int, lockedSlots: [Entry?]? = nil) {
         let entry = model.slots[index]
         self.index = index
-        grid = model.grid
+        grid = model.displayGrid
         kind = entry?.kind
         isPreview = model.preview
         hasDraft = model.hasDraft(at: index)
         isUnfinished = !model.preview && model.hasIncompleteInput && model.selection == index
         block = model.editBlock
-        if let entry, !model.preview, grid.position(of: index) != nil {
+        if entry != nil, !model.preview, model.grid.position(of: index) == nil {
+            // This profile never shows its last key while locked, on any deck.
+            lockText = model.isStorage(index) ? nil : "잠금 중 숨김"
+        } else if let entry, !model.preview {
             let locked = lockedSlots ?? model.layout.slots(model.page, locked: true)
             lockText = locked[index] != nil ? "잠금 중 표시"
                 : entry.visible ? "잠금 중 페이지 숨김" : "잠금 중 숨김"
@@ -187,7 +190,7 @@ struct GridSlotStatus: Equatable {
         if let position = grid.position(of: index) {
             parts.append("\(position.row + 1)행 \(position.column + 1)열")
         } else {
-            parts.append("보관함 · 기기에 표시되지 않음")
+            parts.append("보관함 · D200에 표시되지 않음")
         }
         return parts.joined(separator: ", ")
     }

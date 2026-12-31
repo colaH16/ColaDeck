@@ -19,6 +19,7 @@ struct CDHID {
     uint8_t *input;
     CFIndex inputSize;
     uint64_t entryID; // of the registry service; never reused until a reboot
+    uint64_t parentID; // of the selected USB device; 0 if none was selected
     bool opened, scheduled, failed, removed;
     bool suspect; // an error that a pending removal could explain
     int head, count;
@@ -68,18 +69,66 @@ static bool setMatching(IOHIDManagerRef manager) {
     return ok;
 }
 
-static int findDevice(CDHID *d) {
+static bool hasNumber(io_registry_entry_t entry, CFStringRef key, int expected) {
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    int value = 0;
+    bool ok = prop && CFGetTypeID(prop) == CFNumberGetTypeID() &&
+              CFNumberGetValue((CFNumberRef)prop, kCFNumberIntType, &value) && value == expected;
+    if (prop) CFRelease(prop);
+    return ok;
+}
+
+// Registry ID of the USB device that provides this HID device, or 0 if there is none
+// or if it is not an MK.2 itself.
+static uint64_t usbParent(IOHIDDeviceRef device) {
+    io_registry_entry_t current = IOHIDDeviceGetService(device);
+    if (!current || IOObjectRetain(current) != KERN_SUCCESS) return 0;
+    while (!IOObjectConformsTo(current, "IOUSBHostDevice")) {
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        kern_return_t r = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+        IOObjectRelease(current);
+        if (r != KERN_SUCCESS || !parent) return 0;
+        current = parent;
+    }
+    uint64_t id = 0;
+    if (!hasNumber(current, CFSTR("idVendor"), kVendor) ||
+        !hasNumber(current, CFSTR("idProduct"), kProduct) ||
+        IORegistryEntryGetRegistryEntryID(current, &id) != KERN_SUCCESS) id = 0;
+    IOObjectRelease(current);
+    return id;
+}
+
+// All matching devices. The caller frees *values and releases *set, which owns the devices.
+static bool copyDevices(IOHIDManagerRef manager, CFSetRef *set, const void ***values, CFIndex *n) {
+    *values = NULL;
+    *set = IOHIDManagerCopyDevices(manager);
+    *n = *set ? CFSetGetCount(*set) : 0;
+    if (*n == 0) return true;
+    if (!(*values = calloc((size_t)*n, sizeof **values))) return false;
+    CFSetGetValues(*set, *values);
+    return true;
+}
+
+// Without a parentID the device must be the only one.
+static int findDevice(CDHID *d, uint64_t parentID) {
     d->loop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
+    d->parentID = parentID;
     d->manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!d->manager || !setMatching(d->manager)) return 4;
-    CFSetRef set = IOHIDManagerCopyDevices(d->manager);
-    CFIndex n = set ? CFSetGetCount(set) : 0;
-    if (n == 1) {
-        const void *value = NULL;
-        CFSetGetValues(set, &value);
-        d->device = (IOHIDDeviceRef)CFRetain(value);
+    CFSetRef set;
+    const void **values;
+    CFIndex total, n = 0;
+    bool ok = copyDevices(d->manager, &set, &values, &total);
+    const void *match = NULL;
+    for (CFIndex i = 0; ok && i < total; i++) {
+        if (parentID && usbParent((IOHIDDeviceRef)values[i]) != parentID) continue;
+        match = values[i];
+        n++;
     }
+    if (n == 1) d->device = (IOHIDDeviceRef)CFRetain(match);
+    free(values);
     if (set) CFRelease(set);
+    if (!ok) return 4;
     if (n != 1) return n == 0 ? 1 : 2;
 
     // Without an ID, only the removal callback can confirm a removal.
@@ -89,12 +138,46 @@ static int findDevice(CDHID *d) {
     return 0;
 }
 
-CDHID *cd_find(int *status) {
+static CDHID *find(uint64_t parentID, int *status) {
     CDHID *d = calloc(1, sizeof *d);
-    int s = d ? findDevice(d) : 4;
+    int s = d ? findDevice(d, parentID) : 4;
     if (s != 0 && d) { cd_close(d); d = NULL; }
     if (status) *status = s;
     return d;
+}
+
+CDHID *cd_find(int *status) { return find(0, status); }
+
+CDHID *cd_find_parent(uint64_t parentID, int *status) {
+    if (parentID) return find(parentID, status);
+    if (status) *status = 4; // never fall back to the only device
+    return NULL;
+}
+
+static int listParents(IOHIDManagerRef manager, uint64_t *ids, int capacity, int *count) {
+    CFSetRef set;
+    const void **values;
+    CFIndex n;
+    int s = copyDevices(manager, &set, &values, &n) && n <= capacity ? 0 : 4;
+    for (CFIndex i = 0; s == 0 && i < n; i++) {
+        uint64_t id = usbParent((IOHIDDeviceRef)values[i]);
+        if (!id) s = 4;
+        for (int j = 0; s == 0 && j < *count; j++) if (ids[j] == id) s = 2;
+        if (s == 0) ids[(*count)++] = id;
+    }
+    free(values);
+    if (set) CFRelease(set);
+    return s;
+}
+
+int cd_parents(uint64_t *ids, int capacity, int *status) {
+    int s = 4, count = 0;
+    IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (manager && ids && capacity > 0 && setMatching(manager))
+        s = listParents(manager, ids, capacity, &count);
+    if (manager) CFRelease(manager);
+    if (status) *status = s;
+    return s == 0 ? count : -1;
 }
 
 int cd_serial(CDHID *d, uint8_t *bytes, int capacity) {
@@ -125,6 +208,8 @@ int cd_start(CDHID *d) {
     if (r == kIOReturnNoDevice || r == kIOReturnNotAttached) return 1;
     if (r != kIOReturnSuccess) return 4;
     d->opened = true;
+    // The selected device must still be there. The caller's cd_close closes it otherwise.
+    if (d->parentID && usbParent(d->device) != d->parentID) return 1;
     IOHIDDeviceRegisterInputReportWithTimeStampCallback(d->device, d->input, d->inputSize, onInput, d);
     IOHIDDeviceRegisterRemovalCallback(d->device, onRemoval, d);
     IOHIDDeviceScheduleWithRunLoop(d->device, d->loop, kCFRunLoopDefaultMode);

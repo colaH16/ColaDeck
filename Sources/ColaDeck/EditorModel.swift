@@ -268,7 +268,21 @@ final class EditorModel: ObservableObject {
 
     /// Set while no valid board is loaded. Nothing may run or be saved until it clears.
     @Published private(set) var diagnostic: BoardDiagnostic?
-    @Published private(set) var layout: Board
+    @Published private(set) var layout: Board { didSet { cachedDeckLayout = nil } }
+    private var cachedDeckLayout: Board?
+    /// The saved board as unlocked decks run it.
+    var deckLayout: Board {
+        if let cachedDeckLayout { return cachedDeckLayout }
+        let board = layout.deckBoard(locked: false)
+        cachedDeckLayout = board
+        return board
+    }
+    /// A label only. `grid` identifies the profile.
+    @Published var profileName: String
+    /// How the keys are arranged. Follows the decks in use and changes nothing that is saved.
+    @Published var geometry: DeckGrid
+    /// The locked preview keeps the arrangement that the lock settings were made for, so it hides no key.
+    var displayGrid: DeckGrid { preview ? grid : geometry }
     @Published private(set) var profile: Profile = .normal
     @Published private(set) var page: UUID
     @Published private(set) var selection: Int = 0
@@ -411,7 +425,7 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    var canSendBrowse: Bool { grid == .mk2 && navigationLinked && !readOnly }
+    var canSendBrowse: Bool { navigationLinked && !readOnly }
 
     // Menu actions can refer to a slot by index. Keep its page stable until tracking ends.
     private let trackingMenus = NSHashTable<NSObject>.weakObjects()
@@ -505,6 +519,7 @@ final class EditorModel: ObservableObject {
         followDevice(place)
     }
 
+    /// Identifies the profile by the slot that stores it. See `ProfileID`.
     var grid: DeckGrid { store.grid }
     let store: BoardStore
     private let load: () throws -> Board
@@ -535,6 +550,8 @@ final class EditorModel: ObservableObject {
         self.load = load
         self.confirmPageExposure = confirmPageExposure
         self.clipboardSession = clipboardSession
+        profileName = ProfilePreferences.defaultName(store.grid)
+        geometry = store.grid
         switch Self.read(load) {
         case .loaded(let saved):
             page = saved.normalStart
@@ -627,6 +644,7 @@ final class EditorModel: ObservableObject {
 
     /// Counts real keys only. The D200 storage slot is listed separately, and not in the locked preview.
     var occupancyText: String {
+        let grid = displayGrid
         let used = slots.prefix(grid.keyCount).filter { $0 != nil }.count
         let active = "\(used)/\(grid.keyCount)칸 사용"
         guard showsStorage else { return active }
@@ -719,7 +737,7 @@ final class EditorModel: ObservableObject {
     }
 
     func moveSelection(_ direction: MoveCommandDirection) {
-        if let next = DeckSpec.neighbor(of: selection, toward: direction, grid: grid) { select(next) }
+        if let next = DeckSpec.neighbor(of: selection, toward: direction, grid: displayGrid) { select(next) }
     }
 
     private func selectProfile(_ newProfile: Profile) {
@@ -761,7 +779,8 @@ final class EditorModel: ObservableObject {
     /// Where the saved key leads from the current view, given the route that led here.
     private func linkDestination(_ index: Int, longPress: Bool) -> UUID? {
         guard isSlot(index) else { return nil }
-        return layout.destination(
+        // The last key works wherever it is drawn as a normal one.
+        return (displayGrid == .mk2 && !preview ? deckLayout : layout).destination(
             from: page, index: index, locked: preview, longPress: longPress, path: path.map(\.page)
         )
     }
@@ -839,12 +858,6 @@ final class EditorModel: ObservableObject {
 
     /// The shown page or folder as a place on the unlocked device. Nil while nothing can be edited.
     var navigationPlace: DeviceScreen.Place? {
-        guard grid == .mk2 else { return nil }
-        return savedDisplayPlace
-    }
-
-    /// The saved display can follow the editor without accepting navigation from a diagnostic device.
-    var savedDisplayPlace: DeviceScreen.Place? {
         guard !readOnly else { return nil }
         let steps = path.map { step -> DeviceScreen.Step in
             switch step.origin {
@@ -861,8 +874,8 @@ final class EditorModel: ObservableObject {
     func followDevice(_ place: DeviceScreen.Place) {
         guard navigationLinked, !hasIncompleteInput, let current = navigationPlace, place != current else { return }
         var screen = DeviceScreen()
-        screen.transition(to: .unlocked, board: layout)
-        guard screen.restore(place, board: layout) else { return }
+        screen.transition(to: .unlocked, board: deckLayout)
+        guard screen.restore(place, board: deckLayout) else { return }
         // Going back selects the key that was used to enter.
         let depth = place.path.count
         let isReturn = depth < path.count && path[depth].page == place.page && current.path.starts(with: place.path)
@@ -906,6 +919,8 @@ final class EditorModel: ObservableObject {
 
     /// Returns to the last panel that can still be reached the way it was reached before.
     private func revalidatePath() {
+        // A deck may have led here by the last key, even if it is drawn as storage.
+        let board = preview ? layout : deckLayout
         for (depth, step) in path.enumerated() {
             let next = depth + 1 < path.count ? path[depth + 1].page : page
             let isOpen: Bool
@@ -914,8 +929,8 @@ final class EditorModel: ObservableObject {
                 // The page to return to can be deleted as well.
                 isOpen = !preview && layout.contains(step.page) && layout.contains(next)
             case .key(let longPress):
-                isOpen = layout.destination(from: step.page, index: step.index, locked: preview, longPress: longPress,
-                                            path: path[..<depth].map(\.page)) == next
+                isOpen = board.destination(from: step.page, index: step.index, locked: preview, longPress: longPress,
+                                           path: path[..<depth].map(\.page)) == next
                     || listOpens(next, from: step, longPress: longPress)
             }
             guard isOpen else {
@@ -929,7 +944,7 @@ final class EditorModel: ObservableObject {
 
     /// Whether the key runs a list that ends in this folder, which is how the device may have entered it.
     private func listOpens(_ folder: UUID, from step: Step, longPress: Bool) -> Bool {
-        guard !preview, grid.position(of: step.index) != nil, let entry = layout.slots(step.page)[step.index], entry.kind == .regular,
+        guard !preview, let entry = layout.slots(step.page)[step.index], entry.kind == .regular,
               case .multi(let id)? = longPress ? entry.longAction : entry.action else { return false }
         return layout.folderName(folder) != nil && layout.multi(id)?.steps.last?.command == .folder(folder)
     }
@@ -2645,6 +2660,8 @@ extension EditorModel {
         let moving: Bool
         let clip: EditorClip
         let foreign: ForeignKeyClip?
+        /// The names of the source and this profile, if they differ.
+        let names: (source: String, target: String)?
         let before: Board
         let after: Board
         let drafts: [SlotKey: TileDraft]
@@ -2688,7 +2705,7 @@ extension EditorModel {
             let source = foreign?.source ?? before
             let first = BoardPlace.location(of: from.index, on: from.page, in: source)
             let last = BoardPlace.location(of: to.index, on: to.page, in: before)
-            if foreign != nil { return "\(source.grid.editorName) \(first) → \(before.grid.editorName) \(last)" }
+            if let names { return "\(names.source) \(first) → \(names.target) \(last)" }
             return "\(first) → \(last)"
         }
     }
@@ -2719,7 +2736,7 @@ extension EditorModel {
     private func foreignClipProblem(_ foreign: ForeignKeyClip) -> String {
         guard foreignClip?.id == foreign.id, let peer = clipboardPeer, peer.preview,
               peer.localClip == foreign.clip, peer.layout == foreign.source else { return Self.pasteChanged }
-        return "원본 \(peer.grid.editorName) 편집기가 잠금 미리보기 중이라 복사한 키를 사용할 수 없습니다. 일반으로 돌아간 뒤 다시 붙여넣으세요."
+        return "원본 ‘\(peer.profileName)’ 편집기가 잠금 미리보기 중이라 복사한 키를 사용할 수 없습니다. 일반으로 돌아간 뒤 다시 붙여넣으세요."
     }
 
     private func canStartTransfer() -> Bool {
@@ -2768,7 +2785,7 @@ extension EditorModel {
         let foreign = foreignClip
         guard drafts[to] == nil, incompleteSlot == nil else { return reject(Self.pasteDraftWarning) }
         if let foreign {
-            guard !moving else { return reject("다른 기기로는 키를 복사만 할 수 있습니다.") }
+            guard !moving else { return reject("다른 프로필로는 키를 복사만 할 수 있습니다.") }
             guard acceptsForeignClip(foreign) else { return reject(foreignClipProblem(foreign)) }
         } else {
             guard from != to else { return reject("원본과 다른 칸을 선택하세요.") }
@@ -2785,7 +2802,7 @@ extension EditorModel {
                 try next.transferKey(from: from.index, on: from.page, to: index, on: to.page, moving: moving)
             }
         } catch BoardError.unknownPage {
-            return reject("원본 기기의 특정 페이지로 이동하는 동작은 함께 복사할 수 없습니다.")
+            return reject("원본 프로필의 특정 페이지로 이동하는 동작은 함께 복사할 수 없습니다.")
         } catch BoardError.invalidStructure where foreign != nil {
             // The pinned source is valid by itself. A preset needs its climate folder, and Back an active slot.
             return reject("이 위치에서 쓸 수 없는 키이거나 연결된 폴더의 뒤로 키가 15번에 있습니다. 원본을 확인하세요.")
@@ -2801,7 +2818,9 @@ extension EditorModel {
             Self.settled(draft, at: slot, from: layout, to: next) == draft
         }) else { return reject(Self.pasteDraftWarning) }
 
-        let plan = KeyPaste(from: from, to: to, moving: moving, clip: clip, foreign: foreign, before: layout, after: next,
+        let names = foreign == nil ? nil : clipboardPeer.map { (source: $0.profileName, target: profileName) }
+        let plan = KeyPaste(from: from, to: to, moving: moving, clip: clip, foreign: foreign, names: names,
+                            before: layout, after: next,
                             drafts: drafts, selection: selection, nonce: dragNonce)
         var details: [String] = []
         if !moving, previous != nil { details.append("\(location(to))의 기존 키를 교체합니다.") }

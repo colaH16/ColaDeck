@@ -118,6 +118,16 @@ public struct BoardStore: Sendable {
         return stored.board
     }
 
+    /// Whether anything was ever saved here, including a damaged or an older file. The initial board that
+    /// `load()` supplies does not count. Reads no contents and writes nothing.
+    public var hasStoredFile: Bool {
+        [url, grid == .mk2 ? legacyURL : url].contains { file in
+            var info = stat()
+            // A file that cannot be examined may still be there.
+            return lstat(file.path(percentEncoded: false), &info) == 0 || (errno != ENOENT && errno != ENOTDIR)
+        }
+    }
+
     // MARK: - Reading
 
     private var fresh: Board {

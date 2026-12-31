@@ -141,19 +141,33 @@ struct SettingsHubTests {
         for isBusy in [false, true] {
             let link = D200Link(isConnected: true, isBusy: isBusy)
             #expect(link.command == .disconnect && link.canPerform)
+            #expect(!D200Link(isConnected: true, isBusy: isBusy, isHelperReady: true).canConnect)
         }
+        #expect(D200Link(isHelperReady: true).canConnect && !D200Link().canConnect)
         #expect(D200Helper.isRegistered(.enabled) && D200Helper.isRegistered(.requiresApproval))
         #expect(!D200Helper.isRegistered(.notRegistered) && !D200Helper.isRegistered(.notFound))
     }
 
     @Test func d200WarningNamesEveryRisk() {
-        for risk in ["기본 키보드 매크로", "시작하기 전", "끝난 뒤", "실패", "다른 앱", "보장할 수 없습니다", "진단만", "실행하지 않습니다", "잠가도",
-                     "저장하고", "누르지 마세요"] {
-            #expect(D200Notice.connectMessage.contains(risk), "\(risk)")
+        for mode in D200LinkMode.allCases {
+            let message = D200Notice.connectMessage(mode)
+            for risk in ["기본 키보드 매크로", "시작하기 전", "끝난 뒤", "실패", "다른 앱", "보장할 수 없습니다", "잠가도", "이전 화면",
+                         "저장하고", "누르지 마세요", "무시될 수 있습니다"] {
+                #expect(message.contains(risk), "\(mode) \(risk)")
+            }
+            #expect(D200Notice.connectTitle(mode).contains(mode.title))
         }
+        let normal = D200Notice.connectMessage(.normal), diagnostic = D200Notice.connectMessage(.diagnostic)
+        #expect(normal.contains("실제로 실행합니다") && normal.contains("허용한 키만"))
+        #expect(diagnostic.contains("어떤 동작도 실행하지 않습니다") && diagnostic.contains("검은 화면"))
         #expect(D200Notice.registerMessage.contains("연결하지 않습니다"))
         #expect(D200Notice.registerTitle.contains("헬퍼") && D200Notice.removeTitle.contains("헬퍼"))
         #expect(D200Controller.End.serviceMissing.text.contains("헬퍼"))
+    }
+
+    @Test func firstUseNamesBothD200Modes() {
+        for mode in D200LinkMode.allCases { #expect(D200Notice.modes.contains(mode.title)) }
+        #expect(D200Notice.modes.contains("저장한 동작을 실행") && !D200Notice.modes.contains("페이지와 폴더만"))
     }
 
     @Test func fiveStartupChoicesAreIndependent() {

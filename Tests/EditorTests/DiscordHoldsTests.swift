@@ -161,6 +161,20 @@ struct DiscordHoldsTests {
         #expect(last == .released)
     }
 
+    // The other device pressed first, but its report arrives last.
+    @Test(arguments: [(0, 3), (3, 0)])
+    func theLaterKeyDownWinsNotTheLaterReport(newer: Int, older: Int) {
+        var holds = DiscordHolds()
+        _ = holds.apply(report([newer], [newer], time: 5))
+        holds.start()
+        let late = holds.apply(report([older], [older], time: 4, from: .mk2Shared(1)))
+        #expect(late == .none && !holds.isWaiting && keys(holds) == [newer] && holds.group?.mixed == true)
+        let end = holds.apply(report([], [], time: 6))
+        #expect(end == .released && holds.group == nil)
+        let inert = holds.apply(report([], [], time: 7, from: .mk2Shared(1)))
+        #expect(inert == .none && holds.group == nil)
+    }
+
     @Test func aLostDeviceIsNoRelease() {
         let other = HoldDevice(id: "other", connection: 1)
         var holds = started([3])
@@ -173,6 +187,54 @@ struct DiscordHoldsTests {
         #expect(holds.group == nil)
         _ = holds.apply(report([3], [3], from: .mk2(2)))
         #expect(holds.group != nil)
+    }
+
+    @Test func allDecksShareOneAction() {
+        let decks: [HoldDevice] = [.mk2(1), .mk2Shared(1), .d200(0, 1), .d200(1, 1)]
+        var holds = started([0], from: decks[0])
+        for deck in decks.dropFirst() {
+            let joined = holds.apply(report([0], [0], from: deck))
+            #expect(joined == .none)
+        }
+        #expect(holds.devices == Set(decks.map(\.id)))
+        for deck in decks {
+            let up = holds.apply(report([], [], from: deck))
+            #expect(up == (deck == decks.last ? .released : .none))
+        }
+    }
+
+    @Test func foreignKeyEndsOnlyItsOwnDeck() {
+        var holds = started([0])
+        _ = holds.apply(report([0], [0], from: .d200(0, 1)))
+        let foreign = holds.apply(report([9], [0, 9], from: .d200(0, 1)))
+        #expect(foreign == .none && holds.devices == ["mk2"])
+        // Not even a deck that holds nothing can end it.
+        let other = holds.apply(report([9], [9], from: .d200(1, 1)))
+        #expect(other == .none && holds.devices == ["mk2"])
+    }
+
+    // The same key index can mean the opposite on a deck with another profile.
+    @Test(arguments: [(0, DiscordAction.silence), (3, .talk)])
+    func oppositeOnAnotherProfileEndsMuted(key: Int, other: DiscordAction) {
+        var holds = DiscordHolds()
+        var pressed = report([key], [key], from: .d200(0, 1))
+        pressed.overlapping = [other]
+        _ = holds.apply(pressed)
+        #expect(holds.group?.mixed == true && keys(holds) == [key])
+
+        var same = DiscordHolds()
+        pressed.overlapping = [key < 3 ? .talk : .silence]
+        _ = same.apply(pressed)
+        #expect(same.group?.mixed == false)
+    }
+
+    @Test func aCancelledDeckMayPressAgain() {
+        var holds = started([0], from: .d200(0, 1))
+        _ = holds.apply(report([0], [0], from: .d200(1, 1)))
+        holds.cancel(["d200.0"])
+        #expect(holds.devices == ["d200.1"])
+        _ = holds.apply(report([1], [1], from: .d200(0, 1)))
+        #expect(holds.devices == ["d200.0", "d200.1"])
     }
 
     @Test func connectionsAreNotMixedUp() {

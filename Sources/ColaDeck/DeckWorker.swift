@@ -23,6 +23,8 @@ struct DeckFrame: Sendable {
     /// The latest key-down this frame knows about. A newer one keeps its pressed image after the
     /// key-up until a frame catches up, so a quick tap does not blink.
     var seen: TimeInterval = .infinity
+    /// Keys whose action lasts only while they are held. Only these may overlap across two devices.
+    var holds: Set<Int> = []
 }
 
 /// Asks whether the press reported at `started` is still down, alone, on the same layout.
@@ -69,6 +71,7 @@ final class DeckWorker: @unchecked Sendable {
     private var pending = Request()
     private var status: Status
     private let expected: DeckIdentity?
+    private let transport: @Sendable () -> DeckTransport
     private let ready: @Sendable (Bool) -> Void
     private let interrupted: @Sendable () -> Void
     private let notify: @Sendable (DeckEvent) -> Void
@@ -77,10 +80,14 @@ final class DeckWorker: @unchecked Sendable {
     /// With `expected`, only that device is opened, and nothing is input until all keys have been released
     /// on the finished screen. `ready` is called for such a recovery only, on the worker thread: with false
     /// once a session's screen is painted and waits for that release, with true when keys work again.
-    init(recovering expected: DeckIdentity? = nil, ready: @escaping @Sendable (Bool) -> Void = { _ in },
+    /// `transport` is called once, on the worker thread.
+    init(recovering expected: DeckIdentity? = nil,
+         transport: @escaping @Sendable () -> DeckTransport = { USBTransport() },
+         ready: @escaping @Sendable (Bool) -> Void = { _ in },
          interrupted: @escaping @Sendable () -> Void = {},
          notify: @escaping @Sendable (DeckEvent) -> Void) {
         self.expected = expected
+        self.transport = transport
         self.ready = ready
         self.interrupted = interrupted
         self.notify = notify
@@ -115,7 +122,7 @@ final class DeckWorker: @unchecked Sendable {
 
     func start() {
         Thread.detachNewThread { [self] in
-            let device = USBTransport()
+            let device = transport()
             let result = run(device, session: ConsoleSession.current, drain: {
                 // Allows for a report still on its way. The limit keeps a busy device from stalling the loop.
                 for _ in 0..<16 {
@@ -146,6 +153,8 @@ final class DeckWorker: @unchecked Sendable {
                 guard try permitted(session) != nil else { return nil }
                 try device.open(matching: expected)
             } else {
+                // The other one of two devices may have failed before this thread got here.
+                if lock.withLock({ pending.stop }) { return nil }
                 try device.open()
             }
         } catch {

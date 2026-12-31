@@ -150,13 +150,40 @@ struct SuggestedFace: View {
 }
 
 enum AppFacePart: CaseIterable {
-    case name, icon, both
+    /// `both` is the name and icon without the background. It has no button of its own.
+    case name, icon, background, all, both
+
+    static let offered: [AppFacePart] = [.name, .icon, .background, .all]
 
     var button: String {
         switch self {
         case .name: "이름만"
         case .icon: "앱 아이콘만"
-        case .both: "둘 다"
+        case .background: "동적 배경 적용"
+        case .all: "전부 적용"
+        case .both: "이름과 앱 아이콘"
+        }
+    }
+
+    var changesName: Bool { self == .name || self == .both || self == .all }
+    var changesIcon: Bool { self == .icon || self == .both || self == .all }
+    var changesBackground: Bool { self == .background || self == .all }
+}
+
+extension LocalAction {
+    /// The app whose icon and running state fit this action, or nil if it is gone or was replaced.
+    /// Keys from before app identities were stored have a path only, so their app is inspected now.
+    func suggestedTarget(
+        inspect: @escaping @Sendable (String) -> AppTarget? = AppTarget.inspect,
+        matches: @escaping @Sendable (AppTarget) -> Bool = { $0.matchesDisk() }
+    ) async -> AppTarget? {
+        await localLookup {
+            if case .app(let path) = self {
+                guard let target = inspect(path), target.isValid else { return nil }
+                return target
+            }
+            guard let target = selectedApp, matches(target) else { return nil }
+            return target
         }
     }
 }
@@ -166,29 +193,39 @@ struct AppFaceChange {
     let before: TileDraft
     let title: String?
     let icon: AppIcon?
+    /// The app whose running state the background would show. Does not depend on the icon.
+    let background: AppTarget?
 
-    @MainActor init?(in model: EditorModel, action: LocalAction, longPress: Bool, icon: AppIcon?) {
+    var replacesBattery: Bool { before.backgroundMode == .battery }
+
+    @MainActor init?(in model: EditorModel, action: LocalAction, longPress: Bool, icon: AppIcon?,
+                     background: AppTarget? = nil) {
         guard !model.readOnly, action.suggestsAppIcon,
               model.draft.shownAction(longPress: longPress) == .local(action) else { return nil }
         scope = model.modeScope
         before = model.draft
         title = action.face.title
         self.icon = icon
+        self.background = background
     }
 
     func allows(_ part: AppFacePart) -> Bool {
-        (part == .name || icon != nil) && (part == .icon || title != nil)
+        (!part.changesName || title != nil) && (!part.changesIcon || icon != nil)
+            && (!part.changesBackground || background != nil)
     }
 
+    /// Changes the draft once, so that every part is a single step to undo.
     @MainActor @discardableResult
     func apply(_ part: AppFacePart, in model: EditorModel) -> Bool {
         guard allows(part), !model.readOnly, model.modeScope == scope, model.draft == before else { return false }
         var draft = model.draft
-        if part != .icon, let title {
+        if part.changesName, let title {
             draft.title = title
             draft.faceBasis.ownsTitle = !model.isSelectionOccupied
         }
-        if part != .name, let icon { draft.chooseAppIcon(icon, isNew: !model.isSelectionOccupied) }
+        if part.changesIcon, let icon { draft.chooseAppIcon(icon, isNew: !model.isSelectionOccupied) }
+        // Keeps custom colors. Another app is not shown on the lock screen until the user allows it.
+        if part.changesBackground, let background { draft.selectBackground(background) }
         model.draft = draft
         return true
     }
@@ -204,44 +241,69 @@ private struct AppSuggestion: View {
     let longPress: Bool
     let action: LocalAction
     @State private var icon: AppIcon?
+    @State private var target: AppTarget?
     @State private var loaded = false
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        if let change = AppFaceChange(in: model, action: action, longPress: longPress, icon: icon) {
+        if let change = AppFaceChange(in: model, action: action, longPress: longPress, icon: icon,
+                                      background: target) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("추천 표시").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 HStack {
                     if let icon { Image(nsImage: icon.image).resizable().scaledToFit().frame(width: 30, height: 30) }
                     if let title = change.title { Text(verbatim: title).lineLimit(2) }
                 }
-                if loaded && icon == nil {
-                    Text("앱 아이콘을 가져올 수 없습니다.").font(.caption).foregroundStyle(.orange)
+                if loaded && target == nil {
+                    note("앱을 확인할 수 없어 아이콘과 동적 배경을 적용할 수 없습니다.", .orange)
+                } else if loaded && icon == nil {
+                    note("앱 아이콘을 가져올 수 없습니다. 이름과 동적 배경은 적용할 수 있습니다.", .orange)
                 }
-                HStack(spacing: 5) {
-                    ForEach(AppFacePart.allCases, id: \.self) { part in
-                        Button(part.button) { change.apply(part, in: model) }
-                            .disabled(!change.allows(part))
-                            .accessibilityLabel("추천 표시 적용, \(part.button)")
-                    }
+                ViewThatFits(in: .horizontal) {
+                    buttons(change, columns: 4)
+                    buttons(change, columns: 2)
+                    buttons(change, columns: 1)
                 }.controlSize(.small)
-                Text("선택한 항목만 초안에 적용합니다. 둘째 줄과 동적 정보는 유지됩니다.")
-                    .font(.caption).foregroundStyle(.secondary)
+                if change.replacesBattery {
+                    note("동적 배경을 적용하면 현재 배터리 배경을 대체합니다.", .orange)
+                }
+                note("누른 항목만 초안에 바로 적용합니다. 동적 배경은 이 앱의 실행 여부를 표시합니다. 둘째 줄과 동적 정보는 유지됩니다.")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .task(id: isEnabled) {
                 // The hidden input tab remains mounted. Only read artwork for a visible suggestion.
                 guard isEnabled, !loaded else { return }
                 let scope = model.modeScope, limit = model.grid.iconLimit(at: scope.index)
-                var target = action.selectedApp
-                if case .app(let path) = action { target = await localLookup { AppTarget.inspect(path) } }
+                let found = await action.suggestedTarget()
                 guard !Task.isCancelled, model.modeScope == scope else { return }
-                if let target {
-                    let result = await AppIcon.load(from: target, limit: limit)
+                // The background is available before the icon, and without it.
+                target = found
+                if let found {
+                    let result = await AppIcon.load(from: found, limit: limit)
                     guard !Task.isCancelled, model.modeScope == scope else { return }
                     icon = result
                 }
                 loaded = true
             }
         }
+    }
+
+    private func buttons(_ change: AppFaceChange, columns: Int) -> some View {
+        let parts = AppFacePart.offered
+        return VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(stride(from: 0, to: parts.count, by: columns)), id: \.self) { start in
+                HStack(spacing: 5) {
+                    ForEach(parts[start..<min(start + columns, parts.count)], id: \.self) { part in
+                        Button(part.button) { change.apply(part, in: model) }
+                            .disabled(!change.allows(part))
+                            .accessibilityLabel("추천 표시 적용, \(part.button)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func note(_ text: String, _ color: Color = .secondary) -> some View {
+        Text(text).font(.caption).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
     }
 }

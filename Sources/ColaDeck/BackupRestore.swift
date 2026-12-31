@@ -138,10 +138,12 @@ extension BackupCoordinator {
                           passwordAuthenticated: read.passwordAuthenticated)
     }
 
-    func apply(_ preview: RestorePreview, to model: EditorModel, password: String) async throws {
+    /// `since` is the lock epoch in which the preview and the password were obtained. A lock in between, however
+    /// short, makes both unusable.
+    func apply(_ preview: RestorePreview, to model: EditorModel, password: String, since: UUID? = nil) async throws {
         try beginRestore()
         defer { endRestore() }
-        let epoch = lockEpoch
+        let epoch = since ?? lockEpoch
         func check() throws {
             guard epoch == lockEpoch else { throw BackupProblem.locked }
             guard !Task.isCancelled, session() == .unlocked else { throw BackupProblem.locked }
@@ -191,17 +193,19 @@ extension BackupCoordinator {
         }
         issues.follow(model)
         issues.record(targets: preview.targets, keys: preview.keyResults)
-        message = (preview.repair == nil ? "선택한 항목을 복원했습니다." : "손상된 원본을 보관하고 복구한 배치를 확인했습니다.")
-            + (preview.outcomeSummary.isEmpty ? "" : " " + preview.outcomeSummary)
+        let result = !preview.changesBoard ? "선택한 설정을 이 Mac에 복원했습니다."
+            : preview.repair == nil ? "‘\(profileLabel)’ 프로필에 선택한 항목을 복원했습니다."
+            : "손상된 원본을 보관하고 ‘\(profileLabel)’ 프로필의 복구한 배치를 확인했습니다."
+        message = result + (preview.outcomeSummary.isEmpty ? "" : " " + preview.outcomeSummary)
         endRestore()
         capture(model.layout, force: true)
     }
 
     func fixSetting(_ plan: BackupPreferenceRepair, file: BackupRead, url: URL,
-                    password: String, model: EditorModel) async throws {
+                    password: String, model: EditorModel, since: UUID? = nil) async throws {
         try beginRestore()
         defer { endRestore() }
-        let epoch = lockEpoch
+        let epoch = since ?? lockEpoch
         func check() throws {
             guard !Task.isCancelled, session() == .unlocked, epoch == lockEpoch else { throw BackupProblem.locked }
             guard model.grid == grid, available(), !model.isProtected, model.canAcceptBackup else { throw BackupProblem.busy }

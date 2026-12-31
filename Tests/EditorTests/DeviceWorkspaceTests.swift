@@ -134,7 +134,7 @@ struct DeviceWorkspaceTests {
             let answers = Answers()
             answers.choices = [.discard, .cancel]
             let cancelled = answers.quit(workspace)
-            #expect(!cancelled && answers.devices == ["D200", "MK.2"])
+            #expect(!cancelled && answers.devices == ["프로필 2", "프로필 1"])
             #expect(workspace.mk2.draft.title == "하나" && workspace.d200.draft.title == "둘")
 
             answers.choices = [.saveAll, .saveAll]
@@ -165,30 +165,35 @@ struct DeviceWorkspaceTests {
             #expect(!unfinished && answers.reports == 2 && answers.devices.isEmpty && !model.needsReview)
             model.finishTextInput = finish
             let typed = answers.quit(workspace)
-            #expect(!typed && answers.devices == ["MK.2"] && model.draft.title == "한글")
+            #expect(!typed && answers.devices == ["프로필 1"] && model.draft.title == "한글")
         }
     }
 
     // MARK: D200
 
-    @Test func browsingD200NeverReachesTheDevice() throws {
+    @Test func everyProfileCanBeLinkedWithItsDecks() throws {
         try using { workspace in
             let model = workspace.d200
-            model.onBrowse = { _ in Issue.record("D200 has no device to move") }
+            var sent: [UUID] = []
             let first = model.page
             let folder = try #require(model.createFolder(name: "폴더"))
             model.select(13)
             model.draft.title = "열기"
             model.draft.action = .folder(folder)
             model.saveDraft()
-            model.navigationLinked = true
-            #expect(!model.canSendBrowse && model.navigationPlace == nil)
+            model.onBrowse = { sent.append($0.page) }
+            #expect(model.canSendBrowse && model.navigationPlace?.page == first)
             model.browseOnDoubleClick(13, nonce: model.dragNonce)
-            #expect(model.page == folder && model.showsStorage)
+            #expect(model.page == folder && model.showsStorage && sent == [folder])
+            // Following a deck sends nothing back.
+            model.receiveDevicePlace(DeviceScreen.Place(session: .unlocked, page: first, path: []))
+            #expect(model.page == first && model.selection == 13 && sent == [folder])
+
+            model.navigationLinked = false
+            model.browseOnDoubleClick(13, nonce: model.dragNonce)
+            #expect(!model.canSendBrowse && model.page == folder && sent == [folder])
             model.receiveDevicePlace(DeviceScreen.Place(session: .unlocked, page: first, path: []))
             #expect(model.page == folder)
-            model.goBack()
-            #expect(model.page == first && model.selection == 13)
         }
     }
 
