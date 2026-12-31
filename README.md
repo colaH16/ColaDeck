@@ -2,9 +2,9 @@
 
 # ColaDeck
 
-macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편집합니다. 현재 공개 미리보기는 [0.24.0(빌드 32)](https://github.com/colaH16/ColaDeck/releases/tag/v0.24.0-dev.32)입니다. MK.2는 15키 USB 모델(VID 0x0FD9, PID 0x0080)을 지원합니다. 최근 배포한 개발판은 0.26.0-dev.34이며 일반 Homebrew 설치는 빌드 32를 유지합니다. D200 일반 연결은 빌드 33부터 제공하며 실기 검증 전입니다.
+macOS 메뉴 막대에서 Stream Deck MK.2와 Ulanzi D200의 키 배치를 편집합니다. 현재 공개 미리보기는 [0.24.0(빌드 32)](https://github.com/colaH16/ColaDeck/releases/tag/v0.24.0-dev.32)입니다. MK.2는 15키 USB 모델(VID 0x0FD9, PID 0x0080)을 지원합니다. 이 저장소의 개발판은 0.27.0-dev.35이며 일반 Homebrew 설치는 빌드 32를 유지합니다. D200 일반 연결은 빌드 33부터 제공하며 실기 검증 전입니다.
 
-기기별 시작 자동 연결과 D200 자동 복구 선택 기억은 빌드 34 이후의 변경 사항입니다. 빌드 33 이하에서는 **기기 설정…** 대신 **Stream Deck 설정…**과 **D200 설정…**을 사용하며, **프로필 관리…** 창은 없습니다.
+기기별 시작 자동 연결과 D200 자동 복구 선택 기억은 빌드 35부터 지원합니다. 빌드 33 이하에서는 **기기 설정…** 대신 **Stream Deck 설정…**과 **D200 설정…**을 사용하며, **프로필 관리…** 창은 없습니다.
 
 [ColaDeck 소개 · cola16](https://dev.cola16.app/#coladeck)
 
