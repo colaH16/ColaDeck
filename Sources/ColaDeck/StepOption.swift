@@ -48,7 +48,7 @@ private extension Entry {
         case .folder(let id)?: return .folder(id)
         case .ha(let binding)?:
             guard binding.canTogglePower else { return nil }
-            return .ha(binding.serverID, binding.entityID, .toggle)
+            return .ha(binding.serverID, binding.entityID, binding.power.multiPower)
         case .preset(let preset)?: return .ha(preset.serverID, preset.item.entityID, .run)
         // A toggle or relative navigation cannot be replaced by a fixed state or page.
         case .discord?, .obs?, .previousPage?, .nextPage?, .quota?, .multi?, nil: return nil

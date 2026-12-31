@@ -228,7 +228,7 @@ enum TimingComparison {
 
     private static func name(of action: KeyAction, in board: Board) -> String {
         switch action {
-        case .ha(let binding): "\(binding.entityID) \(binding.canTogglePower ? "전원 전환" : "상태 표시")"
+        case .ha(let binding): "\(binding.entityID) \(binding.canTogglePower ? binding.fixedPowerTitle ?? "전원 전환" : "상태 표시")"
         case .discord(let binding): "Discord \(binding.action.title)"
         case .obs(let output): output.singleTitle
         case .folder(let id): "‘\(BoardPlace.label(for: id, in: board))’ 폴더 열기"

@@ -1500,6 +1500,6 @@ private extension HABinding {
 
     /// The binding without presets or preset positions.
     var bare: HABinding {
-        HABinding(serverID: serverID, entityID: entityID, controlLocked: controlLocked)
+        HABinding(serverID: serverID, entityID: entityID, controlLocked: controlLocked, power: power)
     }
 }

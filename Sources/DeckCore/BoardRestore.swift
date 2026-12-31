@@ -479,7 +479,7 @@ private extension MultiCommand {
 private extension KeyAction {
     func restoreLabel(_ lists: [UUID: String]) -> String {
         switch self {
-        case .ha(let binding): "Home Assistant \(binding.entityID)"
+        case .ha(let binding): "Home Assistant \(binding.directedLabel)"
         case .preset(let preset): "Home Assistant 프리셋 \(preset.item.entityID)"
         case .discord: "Discord"
         case .obs: "OBS"

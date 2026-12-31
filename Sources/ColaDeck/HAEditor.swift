@@ -20,6 +20,49 @@ extension TileDraft {
     }
 }
 
+extension HAPower {
+    /// The same command as a step of a multi action, which also names it.
+    var multiPower: MultiPower {
+        switch self {
+        case .on: .on
+        case .off: .off
+        case .toggle: .toggle
+        }
+    }
+    var title: String { multiPower.multiTitle }
+
+    /// When a press sends nothing. A toggle always has something to do.
+    var idleNote: String? {
+        switch self {
+        case .on: "이미 켜져 있으면 요청을 보내지 않습니다."
+        case .off: "이미 꺼져 있으면 요청을 보내지 않습니다."
+        case .toggle: nil
+        }
+    }
+}
+
+extension HABinding {
+    /// Names a fixed direction. Nil for a toggle and for entities that only show their state.
+    var fixedPowerTitle: String? { canTogglePower && power != .toggle ? power.title : nil }
+
+    /// Another entity for the same gesture. It keeps the direction if it has power, but no permission.
+    static func picked(_ entityID: String, on server: UUID, replacing old: HABinding?) -> HABinding {
+        var next = HABinding(serverID: server, entityID: entityID)
+        if next.canTogglePower, let old { next.power = old.power }
+        return next
+    }
+}
+
+extension TileDraft {
+    /// Changes only what one gesture does to its device. Permissions and the other gesture stay.
+    mutating func setPower(_ power: HAPower, longPress: Bool) {
+        guard case .ha(var binding)? = boundAction(longPress: longPress), binding.canTogglePower,
+              binding.power != power else { return }
+        binding.power = power
+        if longPress { longAction = .ha(binding) } else { action = .ha(binding) }
+    }
+}
+
 /// Edits the Home Assistant action of one slot of the selected key: tap or long press.
 /// Inside a preset folder, the tap slot can also run a scene or script of that climate.
 @MainActor
@@ -126,6 +169,7 @@ struct HAEditor: View {
             if !isStored { stateRow(ha.entityID) }
             if haDomain(ha.entityID) == "switch" { note(haSwitchWarning, .orange) }
             if ha.canTogglePower {
+                powerPicker(scope, ha)
                 Toggle("잠금 중 제어 허용", isOn: Binding(
                     get: { model.draft.visible && current?.controlLocked == true },
                     set: { setDeviceLocked(scope, $0) }
@@ -141,6 +185,18 @@ struct HAEditor: View {
             note(home.serverID == nil ? "서버에 연결되지 않아 편집할 수 없습니다."
                 : "이전 서버의 기기입니다. 다시 선택하세요.", .orange)
         }
+    }
+
+    @ViewBuilder private func powerPicker(_ scope: Scope, _ ha: HABinding) -> some View {
+        Picker("전원", selection: Binding(
+            get: { current?.power ?? ha.power }, set: { setPower(scope, $0) }
+        )) {
+            ForEach(HAPower.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel(longPress ? "길게 누르기 전원 동작" : "짧게 누르기 전원 동작")
+        .accessibilityValue(ha.power.title)
+        if let text = ha.power.idleNote { note(text) }
     }
 
     @ViewBuilder private func presetSection(_ scope: Scope) -> some View {
@@ -259,7 +315,7 @@ struct HAEditor: View {
         guard accepts(scope), home.ready, let server = home.serverID, let item = home.entity(id),
               !longPress || item.canTogglePower else { return false }
         if current?.entityID == id { return true }
-        let next = HABinding(serverID: server, entityID: id)
+        let next = HABinding.picked(id, on: server, replacing: binding)
         guard (try? next.validate(visible: false)) != nil else { return false }
         remember(item)
         var draft = model.draft
@@ -307,6 +363,12 @@ struct HAEditor: View {
         var draft = model.draft
         draft.bind(nil, longPress: longPress)
         model.draft = draft
+    }
+    private func setPower(_ scope: Scope, _ power: HAPower) {
+        guard accepts(scope), current != nil else { return }
+        var draft = model.draft
+        draft.setPower(power, longPress: longPress)
+        if draft != model.draft { model.draft = draft }
     }
     private func setDeviceLocked(_ scope: Scope, _ on: Bool) {
         guard accepts(scope), var ha = current else { return }

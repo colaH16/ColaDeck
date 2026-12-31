@@ -582,7 +582,7 @@ private struct LockReport {
         switch action {
         case .ha(let binding)?:
             let domains = ["climate": "에어컨·난방", "fan": "팬", "light": "조명", "switch": "스위치·콘센트"]
-            return "\(domains[String(binding.entityID.prefix { $0 != "." })] ?? "기기") 전원"
+            return "\(domains[String(binding.entityID.prefix { $0 != "." })] ?? "기기") \(binding.fixedPowerTitle ?? "전원")"
         case .preset(let preset)?: return "프리셋 ‘\(preset.item.title)’"
         case .discord(let binding)?: return "Discord \(binding.action.title)"
         case .quota(let binding)?: return binding.target.refreshTitle

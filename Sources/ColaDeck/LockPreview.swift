@@ -135,7 +135,7 @@ struct LockPreviewSession {
         case .regular: break
         }
         switch longPress ? entry.longAction : entry.action {
-        case .ha(let binding)?: return binding.canTogglePower ? "기기 전원 전환" : "상태 표시"
+        case .ha(let binding)?: return binding.canTogglePower ? "기기 \(binding.fixedPowerTitle ?? "전원 전환")" : "상태 표시"
         case .discord(let binding)?: return "Discord " + binding.action.title
         case .obs(let action)?: return action.title
         case .folder?: return "폴더 열기"

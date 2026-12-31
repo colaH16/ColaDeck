@@ -112,7 +112,10 @@ private struct SharedFile: Codable {
     }
 
     enum Action: Codable {
+        /// Toggles the device, or only shows a read-only entity.
         case home(Home)
+        /// A fixed direction. A case of its own, so older versions refuse the file instead of toggling.
+        case power(Home, HAPower)
         case discord(DiscordAction)
         case obs(OBSAction)
         case folder(Int)
@@ -345,7 +348,9 @@ private struct SharedWriter {
 
     private mutating func action(_ action: KeyAction?) -> SharedFile.Action? {
         switch action {
-        case .ha(let binding)?: return .home(home(binding.serverID, binding.entityID))
+        case .ha(let binding)?:
+            let target = home(binding.serverID, binding.entityID)
+            return binding.power == .toggle ? .home(target) : .power(target, binding.power)
         case .discord(let binding)?: return .discord(binding.action)
         case .obs(let output)?: return .obs(output)
         case .folder(let id)?: return folders[id].map { .folder($0) }
@@ -457,6 +462,8 @@ private struct SharedReader {
     private mutating func action(_ action: SharedFile.Action?, climate: HABinding?) throws -> KeyAction? {
         switch action {
         case .home(let home)?: return .ha(HABinding(serverID: server(home.server), entityID: home.entity))
+        case .power(let home, let power)?:
+            return .ha(HABinding(serverID: server(home.server), entityID: home.entity, power: power))
         case .discord(let action)?: return .discord(DiscordBinding(action))
         case .obs(let output)?: return .obs(output)
         case .folder(let number)?: return .folder(try item(number, of: folders))
@@ -618,7 +625,7 @@ private struct DisclosureWriter {
 
     private mutating func text(_ action: KeyAction) -> String {
         switch action {
-        case .ha(let binding): return home(binding.serverID, binding.entityID)
+        case .ha(let binding): return home(binding.serverID, binding.directedLabel)
         case .preset(let preset):
             return "프리셋 \(Self.quoted(preset.item.title)) \(home(preset.serverID, preset.item.entityID))"
         case .discord(let binding):

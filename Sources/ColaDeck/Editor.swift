@@ -1743,7 +1743,7 @@ extension EditorModel {
 
     func summary(of action: KeyAction) -> String {
         switch action {
-        case .ha: return "Home Assistant"
+        case .ha(let binding): return binding.fixedPowerTitle.map { "Home Assistant \($0)" } ?? "Home Assistant"
         case .preset(let preset): return "프리셋 ‘\(preset.item.title)’"
         case .discord(let binding): return "Discord \(binding.action.title)"
         case .obs(let action): return action.title

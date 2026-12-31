@@ -1658,7 +1658,8 @@ final class EditorModel: ObservableObject {
             if case .ha? = old { isRetargeted = !sameTarget(action, old) }
             // Presets are keys of their own, so an embedded copy is never kept.
             return .ha(HABinding(serverID: binding.serverID, entityID: binding.entityID,
-                                 controlLocked: binding.controlLocked && visible && !isRetargeted))
+                                 controlLocked: binding.controlLocked && visible && !isRetargeted,
+                                 power: binding.power))
         case .preset(var preset)?:
             var isRetargeted = false
             if case .preset? = old { isRetargeted = !sameTarget(action, old) }

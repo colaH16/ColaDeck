@@ -218,7 +218,7 @@ private extension KeyAction {
 
     var lockedTarget: String {
         switch self {
-        case .ha(let value): value.entityID
+        case .ha(let value): value.directedLabel
         case .preset(let value): value.item.entityID
         case .discord: "Discord 음소거"
         case .quota(let value): "사용량 갱신 (\(value.target.rawValue))"

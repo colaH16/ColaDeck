@@ -326,7 +326,7 @@ struct BackupBrowser: View {
             case .folder(let id): board.pageLabel(id)
             case .multi(let id): board.multi(id)?.name ?? "다중 동작"
             case .local(let action): MultiCommand.title(action, wait: false)
-            case .ha(let target): target.entityID
+            case .ha(let target): target.fixedPowerTitle.map { "\(target.entityID) \($0)" } ?? target.entityID
             case .some(let value): model.summary(of: value)
             case .none: "없음"
             }

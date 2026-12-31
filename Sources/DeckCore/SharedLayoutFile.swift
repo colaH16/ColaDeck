@@ -83,7 +83,10 @@ struct SharedCompleteFile: Codable {
     }
 
     enum Action: Codable {
+        /// Toggles the device, or only shows a read-only entity.
         case home(Home)
+        /// A fixed direction. A case of its own, so older versions refuse the file instead of toggling.
+        case power(Home, HAPower)
         case discord(DiscordAction)
         case obs(OBSAction)
         case folder(Int)

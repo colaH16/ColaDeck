@@ -221,7 +221,9 @@ private struct SharedCompleteWriter {
 
     private mutating func action(_ action: KeyAction) throws -> SharedCompleteFile.Action {
         switch action {
-        case .ha(let binding): return .home(home(binding.serverID, binding.entityID))
+        case .ha(let binding):
+            let target = home(binding.serverID, binding.entityID)
+            return binding.power == .toggle ? .home(target) : .power(target, binding.power)
         case .discord(let binding): return .discord(binding.action)
         case .obs(let output): return .obs(output)
         case .folder(let id): return .folder(try number(id, in: folders))
@@ -480,6 +482,8 @@ private struct SharedCompleteReader {
     private mutating func action(_ action: SharedCompleteFile.Action, climate: HABinding?, at place: Place) throws -> KeyAction {
         switch action {
         case .home(let home): return .ha(HABinding(serverID: server(home.server), entityID: home.entity))
+        case .power(let home, let power):
+            return .ha(HABinding(serverID: server(home.server), entityID: home.entity, power: power))
         case .discord(let action): return .discord(DiscordBinding(action))
         case .obs(let output): return .obs(output)
         case .folder(let number): return .folder(try item(number, of: folders))

@@ -81,7 +81,7 @@ public extension HAEntity {
 }
 
 public enum HABindingError: Error, Equatable, Sendable {
-    /// Malformed ID, or locked control requested for a read-only entity.
+    /// Malformed ID, or locked control or a power direction requested for a read-only entity.
     case invalidEntity
     case invalidPresetCount
     case invalidPresetPositions
@@ -106,12 +106,19 @@ public struct HAPreset: Codable, Equatable, Sendable {
     }
 }
 
+/// What a key does to a device with power. The raw values are stored in files.
+public enum HAPower: String, Codable, CaseIterable, Hashable, Sendable {
+    case on, off, toggle
+}
+
 public struct HABinding: Codable, Equatable, Sendable {
     private static let presetCount = 6
 
     public var serverID: UUID
     public var entityID: String
     public var controlLocked: Bool
+    /// Applies to the device itself, never to its presets.
+    public var power: HAPower
     /// Always six slots; `nil` is an empty slot.
     public var presets: [HAPreset?]
     public private(set) var presetPositions: [Int]?
@@ -119,10 +126,11 @@ public struct HABinding: Codable, Equatable, Sendable {
     /// `false` means the binding is read-only.
     public var canTogglePower: Bool { HAEntityID.canTogglePower(entityID) }
 
-    public init(serverID: UUID, entityID: String, controlLocked: Bool = false) {
+    public init(serverID: UUID, entityID: String, controlLocked: Bool = false, power: HAPower = .toggle) {
         self.serverID = serverID
         self.entityID = entityID
         self.controlLocked = controlLocked
+        self.power = power
         self.presets = Array(repeating: nil, count: Self.presetCount)
     }
 
@@ -132,7 +140,7 @@ public struct HABinding: Codable, Equatable, Sendable {
         guard isEntityID(entityID) else { throw HABindingError.invalidEntity }
         try validatePositions()
         guard presets.count == Self.presetCount else { throw HABindingError.invalidPresetCount }
-        guard canTogglePower || !controlLocked else { throw HABindingError.invalidEntity }
+        guard canTogglePower || (!controlLocked && power == .toggle) else { throw HABindingError.invalidEntity }
         guard visible || !controlLocked else { throw HABindingError.lockedControlRequiresVisibility }
 
         let isClimate = HAEntityID.domain(of: entityID) == "climate"
@@ -166,6 +174,60 @@ public struct HABinding: Codable, Equatable, Sendable {
     }
 }
 
+extension HABinding {
+    private enum CodingKeys: String, CodingKey {
+        case serverID, entityID, controlLocked, presets, presetPositions, target
+    }
+
+    /// Replaces the plain `entityID` when the direction is fixed. Older versions require that field,
+    /// so they refuse such a binding instead of toggling the device.
+    private struct DirectedTarget: Codable {
+        let entityID: String
+        let power: HAPower
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        serverID = try fields.decode(UUID.self, forKey: .serverID)
+        if fields.contains(.target) {
+            let target = try fields.decode(DirectedTarget.self, forKey: .target)
+            guard target.power != .toggle, !fields.contains(.entityID) else {
+                throw DecodingError.dataCorruptedError(forKey: .target, in: fields, debugDescription: "Invalid target")
+            }
+            entityID = target.entityID
+            power = target.power
+        } else {
+            entityID = try fields.decode(String.self, forKey: .entityID)
+            power = .toggle
+        }
+        controlLocked = try fields.decode(Bool.self, forKey: .controlLocked)
+        presets = try fields.decode([HAPreset?].self, forKey: .presets)
+        presetPositions = try fields.decodeIfPresent([Int].self, forKey: .presetPositions)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(serverID, forKey: .serverID)
+        if power == .toggle {
+            try fields.encode(entityID, forKey: .entityID)
+        } else {
+            try fields.encode(DirectedTarget(entityID: entityID, power: power), forKey: .target)
+        }
+        try fields.encode(controlLocked, forKey: .controlLocked)
+        try fields.encode(presets, forKey: .presets)
+        try fields.encodeIfPresent(presetPositions, forKey: .presetPositions)
+    }
+
+    /// The entity, with the direction unless it toggles. For previews.
+    var directedLabel: String {
+        switch power {
+        case .on: "\(entityID) 켜기"
+        case .off: "\(entityID) 끄기"
+        case .toggle: entityID
+        }
+    }
+}
+
 public struct HAInvocation: Equatable, Sendable {
     public let entityID: String
     public let domain: String
@@ -174,19 +236,31 @@ public struct HAInvocation: Equatable, Sendable {
     public let expectedOn: Bool?
 
     public init?(entity: HAEntity) {
+        self.init(entity: entity, power: .toggle)
+    }
+
+    /// `nil` if the state is unknown or the device already is as requested.
+    /// Scenes and scripts have no direction and accept only `.toggle`.
+    public init?(entity: HAEntity, power: HAPower) {
         guard let domain = HAEntityID.domain(of: entity.id) else { return nil }
         switch domain {
         case "climate", "fan", "switch", "light":
             guard let isOn = Self.isOn(domain: domain, state: entity.state) else { return nil }
-            service = isOn ? "turn_off" : "turn_on"
-            expectedOn = !isOn
+            let turnsOn = switch power {
+            case .on: true
+            case .off: false
+            case .toggle: !isOn
+            }
+            guard turnsOn != isOn else { return nil }
+            service = turnsOn ? "turn_on" : "turn_off"
+            expectedOn = turnsOn
         case "scene":
             // A scene is "unknown" until first use.
-            guard !entity.state.isEmpty, entity.state != "unavailable" else { return nil }
+            guard power == .toggle, !entity.state.isEmpty, entity.state != "unavailable" else { return nil }
             service = "turn_on"
             expectedOn = nil
         case "script":
-            guard entity.state == "off" else { return nil }
+            guard power == .toggle, entity.state == "off" else { return nil }
             service = "turn_on"
             expectedOn = nil
         default:

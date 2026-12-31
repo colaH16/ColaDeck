@@ -285,7 +285,7 @@ extension EditorModel {
         switch action {
         case .ha(let binding):
             guard binding.canTogglePower else { return "Home Assistant · 상태만 표시 (\(binding.entityID))" }
-            return "Home Assistant · \(MultiCommand.deviceKind(binding.entityID)) 켜기·끄기 (\(binding.entityID))"
+            return "Home Assistant · \(MultiCommand.deviceKind(binding.entityID)) \(binding.power.title) (\(binding.entityID))"
         case .discord(let binding):
             return "Discord · \(binding.action.title)"
         case .obs(let action):

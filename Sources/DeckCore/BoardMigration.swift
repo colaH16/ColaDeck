@@ -226,6 +226,7 @@ struct StoredBoard {
                 guard let entry = entry as? [String: Any] else { continue }
                 let location = "panels[\(panelIndex)].slots[\(slotIndex)]"
                 try require(entry, only: entryFields, version: 5, at: location)
+                try requireUndirectedPower(in: entry, version: 5, at: location)
                 // v5 local actions predate identity-bound launches and termination.
                 for field in ["action", "longAction"] {
                     if let action = entry[field] as? [String: Any],
@@ -239,6 +240,15 @@ struct StoredBoard {
                     try require(tile, only: ["title", "symbol", "colorIndex", "subtitle"], version: 5, at: location)
                 }
             }
+        }
+    }
+
+    /// Fixed power directions came with v6. `entry` must hold its actions in the shape used since v3.
+    private static func requireUndirectedPower(in entry: [String: Any], version: Int, at location: String) throws {
+        for field in ["action", "longAction"] {
+            guard let action = entry[field] as? [String: Any], let ha = action["ha"] as? [String: Any],
+                  let binding = ha["_0"] as? [String: Any], binding["target"] != nil else { continue }
+            throw BoardMigrationFailure(.unknownField, .decode, version: version, location: location)
         }
     }
 
@@ -284,6 +294,9 @@ struct StoredBoard {
                 case 2: slots[slotIndex] = try upgradingV2(entry: entry, location: location)
                 case 3: slots[slotIndex] = upgradingV3(entry: entry)
                 default: break
+                }
+                if let upgraded = slots[slotIndex] as? [String: Any] {
+                    try requireUndirectedPower(in: upgraded, version: version, at: location)
                 }
             }
             panel["slots"] = slots

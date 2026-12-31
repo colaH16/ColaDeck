@@ -459,7 +459,8 @@ final class HomeAssistant: ObservableObject {
               session != .unknown, let target = binding.target(preset: preset,
                   locked: session == .locked, visible: visible),
               pending[target] == nil, powerWaiters[target] == nil, let entity = index.rows[target],
-              let action = HAInvocation(entity: entity),
+              // The direction is about the device itself. Presets only ever run.
+              let action = HAInvocation(entity: entity, power: preset == nil ? binding.power : .toggle),
               now() >= (cooldown[target] ?? 0), console() == session else { return false }
         dispatch(action, request: allocate())
         return true
