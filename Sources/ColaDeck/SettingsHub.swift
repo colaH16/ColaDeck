@@ -113,8 +113,10 @@ extension SettingsSection {
         case .startup:
             [SettingsFact(title: "Mac 로그인 시 ColaDeck 실행", effect: .nextLogin, storage: .system,
                           note: "macOS의 로그인 항목입니다. 시스템 설정의 승인이 필요할 수 있습니다."),
-             SettingsFact(title: "기기와 서비스 자동 연결", effect: .nextLaunch, storage: .mac,
-                          note: "네 가지를 각각 켜고 끕니다. 지금 연결은 바뀌지 않습니다.")]
+             SettingsFact(title: "기기 자동 연결", effect: .nextLaunch, storage: .mac,
+                          note: "‘프로필 관리’에서 기종마다 따로 정합니다. 지금 연결은 바뀌지 않습니다."),
+             SettingsFact(title: "서비스 자동 연결", effect: .nextLaunch, storage: .mac,
+                          note: "세 가지를 각각 켜고 끕니다. 지금 연결은 바뀌지 않습니다.")]
         case .connections:
             [SettingsFact(title: "저장된 로그인", effect: .immediate, storage: .keychain,
                           note: "다음 연결에 다시 쓰는 로그인입니다. 저장해도 자동 연결이 켜지지는 않습니다."),
@@ -154,22 +156,28 @@ extension SettingsSection {
     func facts(for grid: DeckGrid) -> [SettingsFact] {
         guard self == .deck, grid == .d200 else { return facts }
         return [SettingsFact(title: "D200 연결과 해제", effect: .immediate, storage: .none,
-                             note: "지금 연결만 바꿉니다. ColaDeck을 열 때 D200에 자동으로 연결하지 않습니다."),
+                             note: "지금 연결만 바꿉니다. 시작할 때의 자동 연결 설정은 그대로입니다. 권한 안내에서 ColaDeck을 재시작한 뒤에는 직접 연결하세요."),
                 SettingsFact(title: "D200 헬퍼 등록", effect: .onConfirm, storage: .system,
                              note: "macOS의 로그인 항목입니다. 시스템 설정의 승인이 필요할 수 있습니다.")]
     }
 }
 
-/// The choices of the startup settings. None of them depends on another.
+/// Everything that can happen at startup. None of the choices depends on another.
 enum StartupChoice: CaseIterable, Identifiable {
-    case login, usb, home, discord, obs
+    case login, usb, d200, home, discord, obs
+
+    /// Changed in the profile management window. The startup settings only lead there.
+    static let devices: [Self] = [.usb, .d200]
+    /// Changed in the startup settings.
+    static let editable = allCases.filter { !devices.contains($0) }
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .login: "Mac 로그인 시 ColaDeck 실행"
-        case .usb: "Stream Deck MK.2"
+        case .usb: DeviceSettingsRow.name(.mk2)
+        case .d200: DeviceSettingsRow.name(.d200)
         case .home: LinkedService.home.title
         case .discord: LinkedService.discord.title
         case .obs: LinkedService.obs.title
@@ -181,6 +189,7 @@ enum StartupChoice: CaseIterable, Identifiable {
         switch self {
         case .login: nil
         case .usb: StartupPolicy.usbKey
+        case .d200: StartupPolicy.d200Key
         case .home: LinkedService.home.startupKey
         case .discord: LinkedService.discord.startupKey
         case .obs: LinkedService.obs.startupKey
@@ -518,7 +527,7 @@ struct SettingsHub: View {
             StreamDeckSettings(status: device.status, brightnessFailed: device.brightnessFailed) { [device] settings in
                 device.applyBrightness(settings)
             }
-        case .startup: StartupSettings(showsUSB: true)
+        case .startup: StartupSettings()
         case .quota: QuotaSettings(quota: device.quota, home: device.home)
         case .permissions: LockPermissions(model: model, device: device)
         case .lockPreview: LockPreview(model: model, device: device)
@@ -645,9 +654,18 @@ struct SettingsHub: View {
 
     // MARK: Startup and connections
 
-    private var startup: some View {
+    @ViewBuilder private var startup: some View {
+        Section("기기") {
+            ForEach(StartupChoice.devices) { choice in
+                if let key = choice.key { StartupValue(title: "\(choice.title) 자동 연결", key: key) }
+            }
+            SettingsNote(DeviceLaunchNote.place)
+            // Opens a window of its own, which no sheet of the editor blocks.
+            ProfileManagerButton().accessibilityIdentifier("startup.profiles")
+            SettingsNote(DeviceLaunchNote.conditions)
+        }
         Section("시작 설정") {
-            ForEach(StartupChoice.allCases) { choice in
+            ForEach(StartupChoice.editable) { choice in
                 if let key = choice.key {
                     StartupValue(title: "\(choice.title) 자동 연결", key: key)
                 } else {
@@ -793,7 +811,7 @@ struct SettingsHub: View {
 
 // MARK: - Rows
 
-/// Shows a stored startup choice. It is changed only in the startup settings.
+/// Shows a stored startup choice without a way to change it here.
 private struct StartupValue: View {
     let title: String
     @AppStorage private var isOn: Bool

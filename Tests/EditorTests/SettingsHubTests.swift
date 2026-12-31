@@ -106,8 +106,8 @@ struct SettingsHubTests {
             #expect(Set(section.facts.map(\.id)).count == section.facts.count)
         }
         #expect(SettingsSection.general.facts.map(\.storage) == [.layout])
-        #expect(SettingsSection.startup.facts.map(\.effect) == [.nextLogin, .nextLaunch])
-        #expect(SettingsSection.startup.facts.map(\.storage) == [.system, .mac])
+        #expect(SettingsSection.startup.facts.map(\.effect) == [.nextLogin, .nextLaunch, .nextLaunch])
+        #expect(SettingsSection.startup.facts.map(\.storage) == [.system, .mac, .mac])
         #expect(SettingsSection.quota.facts.map(\.storage) == [.layout, .mac])
         #expect(SettingsSection.permissions.facts.map(\.storage) == [.layout, .system])
 
@@ -172,11 +172,34 @@ struct SettingsHubTests {
         #expect(D200Notice.modes.contains("저장한 동작을 실행") && !D200Notice.modes.contains("페이지와 폴더만"))
     }
 
-    @Test func fiveStartupChoicesAreIndependent() {
-        #expect(StartupChoice.allCases.count == 5)
+    @Test func startupChoicesAreIndependent() {
+        #expect(StartupChoice.allCases.count == 6)
         let keys = StartupChoice.allCases.compactMap(\.key)
-        #expect(Set(keys) == [StartupPolicy.usbKey, StartupPolicy.haKey, StartupPolicy.discordKey, StartupPolicy.obsKey])
-        #expect(keys.count == 4 && StartupChoice.login.key == nil)
+        #expect(Set(keys) == [StartupPolicy.usbKey, StartupPolicy.d200Key, StartupPolicy.haKey, StartupPolicy.discordKey,
+                              StartupPolicy.obsKey])
+        #expect(keys.count == 5 && StartupChoice.login.key == nil)
+        // Reconnecting after a removal is a choice of its own.
+        #expect(!keys.contains(USBRecovery.enabledKey) && !keys.contains(D200Controller.autoRecoverKey))
+    }
+
+    @Test func devicesHaveTheirChoicesInProfileManagement() {
+        #expect(StartupChoice.devices.map(\.key) == [StartupPolicy.usbKey, StartupPolicy.d200Key])
+        #expect(StartupChoice.devices.map(\.title) == DeckGrid.allCases.map(DeviceSettingsRow.name))
+        #expect(StartupChoice.editable == [.login, .home, .discord, .obs])
+        #expect(DeviceLaunchNote.place == "기기 자동 연결은 프로필 관리에서 설정할 수 있습니다.")
+        for part in ["프로필을 지정한 기기만", "다음에", "잠금이 풀린", "잠긴 상태로", "나중에 기기를 꽂았거나", "두 대", "직접 연결"] {
+            #expect(DeviceLaunchNote.conditions.contains(part), "\(part)")
+        }
+    }
+
+    @Test func d200TextsAllowConnectingAtLaunch() throws {
+        #expect(D200Helper.note(.enabled).contains(DeviceLaunchNote.place))
+        #expect(!D200Helper.note(.enabled).contains("때만"))
+        let connection = try #require(SettingsSection.deck.facts(for: .d200).first)
+        #expect(!connection.note.contains("자동으로 연결하지 않습니다"))
+        // The restart after a change of the permission still leaves the device alone.
+        #expect(connection.note.contains("재시작한 뒤에는 직접 연결"))
+        #expect(D200PermissionNotice.restartNote.contains("직접 연결"))
     }
 
     // MARK: USB

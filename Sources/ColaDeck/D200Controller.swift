@@ -190,6 +190,8 @@ final class D200Controller: ObservableObject {
         weak var owner: D200Controller?
         /// For normal use, as opposed to diagnosis.
         let isNormal: Bool
+        /// Made by the launch of the app instead of the user, so a denial must not open the permission notice.
+        let isAutomatic: Bool
         /// Set only for a recovery, which must not open any other device.
         let expected: DeckIdentity?
         /// Set only if this very device was chosen. Nil stands for the only one attached.
@@ -243,10 +245,11 @@ final class D200Controller: ObservableObject {
         var encoding: Task<Void, Never>?
         var closing: Task<Void, Never>?
 
-        init(owner: D200Controller, isNormal: Bool, expected: DeckIdentity?, parentID: UInt64?,
+        init(owner: D200Controller, isNormal: Bool, isAutomatic: Bool, expected: DeckIdentity?, parentID: UInt64?,
              preflight: D200Preflight?) {
             self.owner = owner
             self.isNormal = isNormal
+            self.isAutomatic = isAutomatic
             self.expected = expected
             self.parentID = parentID
             self.preflight = preflight
@@ -277,7 +280,7 @@ final class D200Controller: ObservableObject {
 
     var onHidden: (() -> Void)?
     /// Called at most once per `connect()`, after the cleanup, if macOS refused to open the keyboard.
-    /// Never called for a recovery or an attempt that something else ended.
+    /// Never called for a launch, a recovery or an attempt that something else ended.
     var onPermissionDenied: (() -> Void)?
     /// Controls a second D200. It is returned together with this one, and always before the helper is removed.
     var companion: D200Controller? {
@@ -320,9 +323,13 @@ final class D200Controller: ObservableObject {
     var connected: Bool { isOwnConnected || companion?.connected == true }
     var busy: Bool { isOwnBusy || companion?.busy == true }
     @Published private(set) var serviceStatus: SMAppService.Status = .notRegistered
-    /// Off at every launch. Switching it off also ends a recovery that is waiting.
+    /// Belongs to this Mac and is not part of a backup. Separate from the MK.2 recovery and from connecting at launch.
+    nonisolated static let autoRecoverKey = "reconnectD200AfterRemoval"
+    /// Off until the user opts in. Kept across launches only with `defaults`. It never opens a device by itself,
+    /// but only allows a recovery after a connection was lost. Switching it off also ends a recovery that is waiting.
     @Published var autoRecover = false {
         didSet {
+            if oldValue != autoRecover { defaults?.set(autoRecover, forKey: Self.autoRecoverKey) }
             guard oldValue, !autoRecover else { return }
             cancelRecovery(showing: "D200 자동 복구를 껐습니다.")
             if let target = connection, target.expected != nil, target.usedSince == nil { stop(target, .user) }
@@ -350,6 +357,8 @@ final class D200Controller: ObservableObject {
     }
 
     private let environment: Environment
+    /// Where `autoRecover` is kept. Nil for every controller but the app's first one.
+    private let defaults: UserDefaults?
     private var editor: EditorModel?
     private var faces: (@MainActor () -> [DeviceFace?])?
     private var token: @MainActor () -> Int = { 0 }
@@ -371,11 +380,15 @@ final class D200Controller: ObservableObject {
     private var stopObserving: (@MainActor () -> Void)?
     private var companionChanges: AnyCancellable?
 
-    convenience init() { self.init(environment: .live()) }
+    /// The app's first controller, the only one that remembers `autoRecover`.
+    convenience init() { self.init(environment: .live(), defaults: .standard) }
 
-    init(environment: Environment, diagnostics: D200Diagnostics = D200Diagnostics()) {
+    init(environment: Environment, diagnostics: D200Diagnostics = D200Diagnostics(), defaults: UserDefaults? = nil) {
         self.environment = environment
         self.diagnostics = diagnostics
+        self.defaults = defaults
+        // Replaces the wrapper, so that reading the choice does not count as changing it.
+        _autoRecover = Published(initialValue: defaults?.object(forKey: Self.autoRecoverKey) as? Bool ?? false)
     }
 
     // MARK: Commands
@@ -436,6 +449,12 @@ final class D200Controller: ObservableObject {
         request(parentID, normal: true, preflight)
     }
 
+    /// Tries the only D200 once for normal use, as the user chose for the launch. A failure only changes the
+    /// status: it shows no notice, registers no helper and is not tried again.
+    func connectAtLaunch() {
+        request(nil, normal: true, nil, automatic: true)
+    }
+
     /// Asks whether the press reported at `started` is still down, alone, on the current page. The answer
     /// follows all reports that reached the Mac before it. Calls `completion` exactly once.
     func confirmHeld(key: Int, started: TimeInterval, _ completion: @escaping @MainActor (Bool) -> Void) {
@@ -450,7 +469,7 @@ final class D200Controller: ObservableObject {
         previous?.completion(false)
     }
 
-    private func request(_ parentID: UInt64?, normal: Bool, _ preflight: D200Preflight?) {
+    private func request(_ parentID: UInt64?, normal: Bool, _ preflight: D200Preflight?, automatic: Bool = false) {
         guard connection == nil, !changingService, !quitting else { return }
         guard companion?.isActive != true else {
             status = "다른 D200을 사용 중입니다. 두 대 연결을 먼저 해제하세요."
@@ -458,9 +477,9 @@ final class D200Controller: ObservableObject {
         }
         cancelRecovery()
         // The user is at the Mac, even if the wake notice went missing.
-        asleep = false
+        if !automatic { asleep = false }
         recoveryOpened = 0
-        begin(expected: nil, parentID: parentID, normal: normal, preflight: preflight)
+        begin(expected: nil, parentID: parentID, normal: normal, automatic: automatic, preflight: preflight)
     }
 
     /// Also cancels an attempt or a recovery that is still on its way.
@@ -593,7 +612,7 @@ final class D200Controller: ObservableObject {
 
     // MARK: Opening
 
-    private func begin(expected: DeckIdentity?, parentID: UInt64? = nil, normal: Bool,
+    private func begin(expected: DeckIdentity?, parentID: UInt64? = nil, normal: Bool, automatic: Bool = false,
                        preflight: D200Preflight? = nil) {
         if let reason = obstacle() {
             diagnostics.record(.rejected)
@@ -604,8 +623,8 @@ final class D200Controller: ObservableObject {
         attempt += 1
         diagnostics.record(.attempt, attempt)
         diagnostics.record(.service, serviceStatus.rawValue)
-        let next = Connection(owner: self, isNormal: normal, expected: expected, parentID: parentID,
-                              preflight: preflight)
+        let next = Connection(owner: self, isNormal: normal, isAutomatic: automatic, expected: expected,
+                              parentID: parentID, preflight: preflight)
         connection = next
         status = expected == nil ? "D200 연결 준비 중…" : "D200 다시 연결 중…"
         refreshFlags()
@@ -1327,7 +1346,7 @@ final class D200Controller: ObservableObject {
     /// The Mac may have been locked, put to sleep or told to quit while the helper was still answering.
     private func mayExplainDenial(of target: Connection) -> Bool {
         (target.end == .helperDenied || target.end == .monitoringRequired) && target.expected == nil && !target.lockedDuringPreparation
-            && !quitting && !changingService && !asleep && connection == nil
+            && !target.isAutomatic && !quitting && !changingService && !asleep && connection == nil
             && console() == .unlocked && environment.serviceStatus() == .enabled
     }
 

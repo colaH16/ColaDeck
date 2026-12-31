@@ -78,6 +78,99 @@ struct StartupPolicyTests {
         #expect(policy().restoreHA)
     }
 
+    // MARK: D200
+
+    private func using(_ check: (UserDefaults) throws -> Void) throws {
+        let name = "ColaDeck.Tests." + UUID().uuidString
+        let store = try #require(UserDefaults(suiteName: name))
+        defer { store.removePersistentDomain(forName: name) }
+        try check(store)
+    }
+
+    @Test func d200IsOffByDefaultAndIndependentOfTheMK2() throws {
+        try using { store in
+            #expect(StartupPolicy.d200Key == "connectD200OnLaunch" && StartupPolicy.usbKey == "connectUSBOnLaunch")
+            func policy(_ session: ConsoleSession = .unlocked, busy: Bool = false) -> StartupPolicy {
+                StartupPolicy(defaults: store, session: session, elgatoRunning: busy)
+            }
+            #expect(!policy().connectD200)
+            store.set(true, forKey: D200Controller.autoRecoverKey)
+            #expect(!policy().connectD200)
+            for d200 in [true, false] {
+                for usb in [true, false] {
+                    store.set(d200, forKey: StartupPolicy.d200Key)
+                    store.set(usb, forKey: StartupPolicy.usbKey)
+                    #expect(policy().connectD200 == d200 && policy().usb == (usb ? .connect : .skip))
+                    // The Elgato app does not use a D200.
+                    #expect(policy(busy: true).connectD200 == d200)
+                    #expect(!policy(.locked).connectD200 && !policy(.unknown).connectD200)
+                    #expect(!policy().restoreHA && !policy().restoreDiscord && !policy().restoreOBS)
+                }
+            }
+        }
+    }
+
+    @Test func relaunchSkipsOnlyTheD200() throws {
+        try using { store in
+            for key in [StartupPolicy.d200Key, StartupPolicy.usbKey, StartupPolicy.haKey, StartupPolicy.discordKey,
+                        StartupPolicy.obsKey] { store.set(true, forKey: key) }
+            let relaunch = StartupPolicy(defaults: store, session: .unlocked, elgatoRunning: false, isRelaunch: true)
+            #expect(!relaunch.connectD200 && relaunch.usb == .connect)
+            #expect(relaunch.restoreHA && relaunch.restoreDiscord && relaunch.restoreOBS)
+            // The choice is kept for the next ordinary launch.
+            #expect(StartupPolicy(defaults: store, session: .unlocked, elgatoRunning: false).connectD200)
+        }
+    }
+
+    @Test func d200ChoiceIsNoPartOfABackup() throws {
+        try using { store in
+            let before = DeckGrid.allCases.map { BackupGeneral(store, grid: $0) }
+            store.set(true, forKey: StartupPolicy.d200Key)
+            #expect(DeckGrid.allCases.map { BackupGeneral(store, grid: $0) } == before)
+        }
+    }
+
+    @Test(arguments: DeckGrid.allCases)
+    func anyPendingRestoreSkipsTheD200(_ grid: DeckGrid) throws {
+        try using { store in
+            store.set(true, forKey: StartupPolicy.d200Key)
+            let key = grid.backupKey("ColaDeck.pendingRestore.v1")
+            store.set(Data("damaged".utf8), forKey: key)
+            #expect(!StartupPolicy(defaults: store, session: .unlocked, elgatoRunning: false).connectD200)
+            store.removeObject(forKey: key)
+            #expect(StartupPolicy(defaults: store, session: .unlocked, elgatoRunning: false).connectD200)
+        }
+    }
+
+    @MainActor
+    @Test func decksNeedAChosenAssignedAndSettledProfile() throws {
+        try using { store in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root.appending(path: "D200"), withIntermediateDirectories: true)
+            try BoardStore(url: root.appending(path: "board.json")).save(Board(first: []))
+            try BoardStore(url: root.appending(path: "D200/board.json"), grid: .d200).save(Board(first: [], grid: .d200))
+            let workspace = EditorWorkspace(root: root, preferences: ProfilePreferences(store))
+            @MainActor func ready() -> [Bool] {
+                [DeckID.mk2, .d200].map { StartupPolicy.hasSettledProfile($0, in: workspace, defaults: store) }
+            }
+            #expect(workspace.needsChoice && ready() == [false, false])
+            #expect(workspace.select(.mk2) && ready() == [true, true])
+
+            // What counts is the profile that a deck uses, not its own kind.
+            let key = DeckGrid.d200.backupKey("ColaDeck.pendingRestore.v1")
+            store.set(Data("damaged".utf8), forKey: key)
+            #expect(ready() == [true, false])
+            #expect(workspace.activate(.d200, on: .mk2) && ready() == [false, false])
+            store.removeObject(forKey: key)
+            #expect(ready() == [true, true])
+
+            let names = Dictionary(uniqueKeysWithValues: workspace.models.map { ($0.grid, $0.profileName) })
+            #expect(workspace.applyManagement(names: names, assignments: [.mk2: .mk2]) && ready() == [true, false])
+            #expect(workspace.applyManagement(names: names, assignments: [.d200: .mk2]) && ready() == [false, true])
+        }
+    }
+
     @Test func damagedOrDualJournalsStartNothingTheyMayHaveChanged() throws {
         let name = "ColaDeck.Tests." + UUID().uuidString
         let store = try #require(UserDefaults(suiteName: name))

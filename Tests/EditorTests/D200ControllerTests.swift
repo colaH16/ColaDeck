@@ -78,11 +78,12 @@ private final class Rig {
         })
     }
 
-    init(brokenBoard: Bool = false) {
+    init(brokenBoard: Bool = false, defaults: UserDefaults? = nil) {
         page[0] = Self.face("A")
         bus.set(Self.found())
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        controller = D200Controller(environment: environment(), diagnostics: D200Diagnostics(base: directory))
+        controller = D200Controller(environment: environment(), diagnostics: D200Diagnostics(base: directory),
+                                    defaults: defaults)
         controller.configure(editor: Self.editor(broken: brokenBoard)) { [weak self] in self?.page ?? [] }
         controller.onPermissionDenied = { [weak self] in
             guard let self else { return }
@@ -527,6 +528,103 @@ struct D200ControllerTests {
         #expect(rig.links == 0 && !rig.log.contains("start"))
     }
 
+    // MARK: Connecting at launch
+
+    @Test func launchConnectsOnceForNormalUse() async {
+        let rig = Rig()
+        rig.controller.connectAtLaunch()
+        rig.controller.connectAtLaunch()
+        await rig.until { rig.links == 1 }
+        #expect(rig.controller.normalMode)
+        await rig.showFirstPage()
+        rig.controller.connectAtLaunch()
+        await rig.settle()
+        #expect(rig.controller.connected && rig.controller.normalInputReady && rig.links == 1)
+        #expect(rig.log == ["acquire", "start"] && rig.denials.isEmpty)
+        await rig.controller.shutdown()
+    }
+
+    @Test func launchNeverExplainsADenialButTheUserStillGetsIt() async {
+        let changes: [(D200Controller.End, @MainActor (Rig) -> Void)] = [
+            (.helperDenied, { $0.refusal = .notPermitted }),
+            (.helperDenied, { $0.keyboardError = D200OpenFailure(status: kIOReturnNotPrivileged) }),
+            (.monitoringRequired, { $0.refusal = .monitoringRequired }),
+            (.monitoringRequired, { $0.guardAccess = .denied }),
+            (.monitoringRequired, { $0.guardAccess = .unknown })
+        ]
+        for (end, change) in changes {
+            let rig = Rig()
+            rig.controller.autoRecover = true
+            change(rig)
+            rig.controller.connectAtLaunch()
+            await rig.ended()
+            let log = rig.log
+            await rig.run(3)
+            #expect(rig.denials.isEmpty && rig.links == 0 && rig.controller.status == end.text)
+            // Not tried again, neither by itself nor in the other mode.
+            #expect(rig.log == log && !rig.controller.isActive)
+
+            rig.controller.connectNormally()
+            await rig.ended()
+            await rig.settle()
+            #expect(rig.denials == [true])
+        }
+    }
+
+    @Test func refusedLaunchDoesNotWaitForBetterConditions() async {
+        let changes: [@MainActor (Rig) -> Void] = [
+            { $0.session = .locked }, { $0.session = .unknown }, { $0.officialApp = true },
+            { $0.service = .requiresApproval }, { $0.service = .notRegistered }, { $0.bus.set(nil) },
+            { $0.controller.isAssigned = false }, { $0.send(.sleeping) }
+        ]
+        for change in changes {
+            let rig = Rig()
+            rig.controller.autoRecover = true
+            change(rig)
+            rig.controller.connectAtLaunch()
+            await rig.ended()
+            rig.session = .unlocked
+            rig.officialApp = false
+            rig.service = .enabled
+            rig.bus.set(Rig.found())
+            rig.controller.isAssigned = true
+            rig.send(.waking)
+            rig.send(.unlocked)
+            await rig.run(3)
+            // No lease, no device and no registration of the helper.
+            #expect(rig.log.isEmpty && rig.links == 0 && rig.denials.isEmpty && !rig.controller.isActive)
+        }
+        let broken = Rig(brokenBoard: true)
+        broken.controller.connectAtLaunch()
+        await broken.settle()
+        #expect(broken.log.isEmpty && broken.controller.status == D200Controller.End.board.text)
+    }
+
+    @Test func launchFailingBeforeTheFirstPageIsNotRecovered() async {
+        let rig = Rig()
+        rig.controller.autoRecover = true
+        rig.controller.connectAtLaunch()
+        await rig.until { rig.links == 1 }
+        rig.emit(.failed(0x1000_0003))
+        await rig.ended()
+        await rig.run(4)
+        #expect(rig.links == 1 && rig.log == ["acquire", "start", "stop", "release"])
+        #expect(!rig.controller.isActive && rig.denials.isEmpty)
+    }
+
+    @Test func launchDoesNotOutliveTheProfile() async {
+        let rig = Rig()
+        rig.whileAcquiring = {
+            rig.controller.isAssigned = false
+            rig.controller.isAssigned = true
+        }
+        rig.controller.connectAtLaunch()
+        await rig.until { rig.log.contains("release") }
+        await rig.ended()
+        await rig.run(2)
+        #expect(rig.links == 0 && rig.log == ["acquire", "release"] && rig.denials.isEmpty)
+    }
+
     // MARK: Without a profile
 
     @Test func deckWithoutAProfileOpensNothing() async {
@@ -922,6 +1020,113 @@ struct D200ControllerTests {
         await rig.run(4)
         await rig.until { rig.links == 2 }
         await rig.controller.shutdown()
+    }
+
+    private func withDefaults(_ check: @MainActor (UserDefaults) async throws -> Void) async throws {
+        let name = "ColaDeck.Tests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        try await check(defaults)
+    }
+
+    @Test func recoveryChoiceIsKeptOnAndOff() async throws {
+        try await withDefaults { defaults in
+            let key = D200Controller.autoRecoverKey
+            let first = Rig(defaults: defaults)
+            #expect(!first.controller.autoRecover)
+            // Only a choice of the user is stored.
+            #expect(defaults.object(forKey: key) == nil)
+            first.controller.autoRecover = true
+
+            let second = Rig(defaults: defaults)
+            #expect(second.controller.autoRecover)
+            second.controller.autoRecover = false
+            #expect(defaults.object(forKey: key) as? Bool == false)
+            #expect(!Rig(defaults: defaults).controller.autoRecover)
+        }
+    }
+
+    @Test func unreadableRecoveryChoiceIsOff() async throws {
+        try await withDefaults { defaults in
+            defaults.set("on", forKey: D200Controller.autoRecoverKey)
+            #expect(!Rig(defaults: defaults).controller.autoRecover)
+        }
+    }
+
+    @Test func keptRecoveryChoiceNeverConnectsByItself() async throws {
+        try await withDefaults { defaults in
+            defaults.set(true, forKey: D200Controller.autoRecoverKey)
+            let rig = Rig(defaults: defaults)
+            await rig.run(4)
+            rig.send(.sleeping)
+            rig.send(.waking)
+            await rig.run(4)
+            rig.controller.autoRecover = false
+            rig.controller.autoRecover = true
+            await rig.run(4)
+            #expect(rig.links == 0 && rig.log.isEmpty)
+            #expect(!rig.controller.isActive && !rig.controller.busy)
+            await rig.controller.shutdown()
+        }
+    }
+
+    @Test func keptRecoveryChoiceReopensOnlyTheSameDevice() async throws {
+        try await withDefaults { defaults in
+            defaults.set(true, forKey: D200Controller.autoRecoverKey)
+            for (serial, links) in [("TEST-D200-A", 2), ("TEST-D200-B", 1)] {
+                let rig = Rig(defaults: defaults)
+                await rig.start()
+                rig.bus.set(Rig.found(parent: 5, consumer: 6, serial: serial))
+                rig.emit(.failed(0x1000_0003))
+                await rig.until { rig.log.last == "release" }
+                await rig.run(4)
+                if links == 2 {
+                    await rig.until { rig.links == 2 }
+                } else {
+                    await rig.ended()
+                    #expect(rig.controller.status == D200Controller.End.replaced.text)
+                }
+                #expect(rig.links == links)
+                await rig.controller.shutdown()
+            }
+        }
+    }
+
+    @Test func switchingOffAKeptRecoveryChoiceEndsTheWait() async throws {
+        try await withDefaults { defaults in
+            defaults.set(true, forKey: D200Controller.autoRecoverKey)
+            let rig = Rig(defaults: defaults)
+            await rig.start()
+            rig.bus.set(nil)
+            rig.emit(.failed(0x1000_0003))
+            await rig.until { rig.controller.status.contains("기다리는 중") }
+            rig.controller.autoRecover = false
+            #expect(!rig.controller.isActive)
+            rig.bus.set(Rig.found())
+            await rig.run(4)
+            #expect(rig.links == 1 && !defaults.bool(forKey: D200Controller.autoRecoverKey))
+        }
+    }
+
+    @Test func recoveryChoiceIsIsolated() async throws {
+        try await withDefaults { defaults in
+            let settings = BackupGeneral(defaults), deckSettings = BackupGeneral(defaults, grid: .d200)
+            let primary = Rig(defaults: defaults), peer = Rig()
+            primary.controller.companion = peer.controller
+            primary.controller.autoRecover = true
+            #expect(!peer.controller.autoRecover && !Rig().controller.autoRecover)
+            peer.controller.autoRecover = true
+            peer.controller.autoRecover = false
+            #expect(primary.controller.autoRecover && defaults.bool(forKey: D200Controller.autoRecoverKey))
+
+            // Neither the MK.2 recovery, nor connecting at launch, nor a backup knows about it.
+            #expect(defaults.object(forKey: USBRecovery.enabledKey) == nil)
+            #expect(defaults.object(forKey: StartupPolicy.usbKey) == nil)
+            #expect(BackupGeneral(defaults) == settings && BackupGeneral(defaults, grid: .d200) == deckSettings)
+            try await withDefaults { other in
+                #expect(!Rig(defaults: other).controller.autoRecover)
+            }
+        }
     }
 
     // MARK: Helper and shutdown

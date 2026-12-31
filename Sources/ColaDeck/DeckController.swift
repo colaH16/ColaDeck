@@ -763,11 +763,15 @@ final class DeckController: NSObject,NSApplicationDelegate, ObservableObject {
         }
 
         let policy = StartupPolicy(defaults: .standard, session: ConsoleSession.current(),
-                                   elgatoRunning: officialAppRunning)
-        switch isAssigned(.mk2) ? policy.usb : .skip {
+                                   elgatoRunning: officialAppRunning,
+                                   isRelaunch: AppRestart.isRelaunch(CommandLine.arguments))
+        switch StartupPolicy.hasSettledProfile(.mk2, in: workspace, defaults: .standard) ? policy.usb : .skip {
         case .skip: break
         case .occupied: if editor.diagnostic == nil { status = StartupPolicy.elgatoNotice }
         case .connect: if worker == nil { toggle(editor: editor) }
+        }
+        if policy.connectD200, StartupPolicy.hasSettledProfile(.d200, in: workspace, defaults: .standard) {
+            d200Controller.connectAtLaunch()
         }
         policy.restoreServices(home: home, discord: discord, obs: obs)
     }

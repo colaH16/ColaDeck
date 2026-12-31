@@ -59,25 +59,47 @@ struct ProfileSnapshot {
     var reserved: Set<String> = []
     /// Their boards cannot be used now, so no other deck may start to use them.
     var unusable: Set<ProfileID> = []
+    /// Decks to connect when ColaDeck opens. Kept while a deck has no profile.
+    var launch: Set<DeckID> = []
 
     /// Whether both lead to the same table. A board that becomes unusable does not make an edit outdated.
     func matches(_ other: ProfileSnapshot) -> Bool {
         profiles == other.profiles && names == other.names && assignments == other.assignments
-            && reserved == other.reserved
+            && reserved == other.reserved && launch == other.launch
+    }
+}
+
+/// The saved choice to connect a kind of deck when ColaDeck opens. Only read then, so storing it never touches
+/// a connection.
+enum ProfileLaunch {
+    static func key(_ kind: DeckGrid) -> String {
+        switch kind {
+        case .mk2: StartupPolicy.usbKey
+        case .d200: StartupPolicy.d200Key
+        }
+    }
+
+    static func read(_ defaults: UserDefaults) -> Set<DeckID> {
+        Set(ProfileManagementDraft.decks.filter { defaults.bool(forKey: key($0.kind)) })
+    }
+
+    static func store(_ changes: [DeckID: Bool], in defaults: UserDefaults) {
+        for (deck, isOn) in changes { defaults.set(isOn, forKey: key(deck.kind)) }
     }
 }
 
 extension ProfileSnapshot {
     /// Reveals no profile and changes nothing.
     @MainActor
-    init(_ workspace: EditorWorkspace) {
+    init(_ workspace: EditorWorkspace, launch: Set<DeckID> = []) {
         let visible = workspace.profiles
         var names: [ProfileID: String] = [:], assignments: [DeckID: ProfileID] = [:]
         for id in visible { names[id] = workspace.model(id).profileName }
         for deck in ProfileManagementDraft.decks { assignments[deck] = workspace.assignment(on: deck) }
         self.init(profiles: visible, names: names, assignments: assignments,
                   reserved: Set(workspace.models.filter { !visible.contains($0.grid) }.map { $0.profileName }),
-                  unusable: Set(workspace.models.filter { $0.isProtected || $0.diagnostic != nil }.map { $0.grid }))
+                  unusable: Set(workspace.models.filter { $0.isProtected || $0.diagnostic != nil }.map { $0.grid }),
+                  launch: launch)
     }
 }
 
@@ -95,18 +117,31 @@ struct ProfileManagementDraft {
     private(set) var latest: ProfileSnapshot
     private(set) var names: [ProfileID: String]
     private(set) var assignments: [DeckID: ProfileID]
+    /// Belongs to the kind of deck, not to its profile, so another assignment leaves it alone.
+    private(set) var launch: Set<DeckID>
 
     init(_ snapshot: ProfileSnapshot) {
         base = snapshot
         latest = snapshot
         names = snapshot.names
         assignments = snapshot.assignments
+        launch = snapshot.launch
     }
 
     var profiles: [ProfileID] { base.profiles }
 
-    var isDirty: Bool {
+    var isDirty: Bool { changesProfiles || launch != base.launch }
+
+    /// Names or assignments. Without these, the workspace has nothing to apply.
+    var changesProfiles: Bool {
         assignments != base.assignments || profiles.contains { cleaned($0) != base.names[$0] }
+    }
+
+    /// Only what the user changed.
+    var launchChanges: [DeckID: Bool] {
+        var result: [DeckID: Bool] = [:]
+        for deck in launch.symmetricDifference(base.launch) { result[deck] = launch.contains(deck) }
+        return result
     }
 
     /// The profiles changed elsewhere during the edit, so applying it could undo that change.
@@ -144,6 +179,19 @@ struct ProfileManagementDraft {
         profiles.contains(id)
             && (assignments[deck] == id || base.assignments[deck] == id || !latest.unusable.contains(id))
     }
+
+    mutating func toggleLaunch(_ deck: DeckID) {
+        guard canToggleLaunch(deck) else { return }
+        launch.formSymmetricDifference([deck])
+    }
+
+    /// Without a profile, the choice can be cleared or restored, but not newly made.
+    func canToggleLaunch(_ deck: DeckID) -> Bool {
+        launch.contains(deck) || base.launch.contains(deck) || assignments[deck] != nil
+    }
+
+    /// Kept, but without effect until the deck has a profile again.
+    func isLaunchPaused(_ deck: DeckID) -> Bool { launch.contains(deck) && assignments[deck] == nil }
 
     // MARK: Names
 
@@ -187,10 +235,34 @@ struct ProfileManagementDraft {
             let name = cleaned(id) ?? base.names[id] ?? ""
             result.append(Effect(text: isLive
                 ? "\(title): 연결을 유지하고 바로 ‘\(name)’ 프로필의 키를 표시하고 실행합니다. 진행 중인 입력은 취소합니다."
-                : "\(title): ‘\(name)’ 프로필을 지정합니다. 자동으로 연결하지 않습니다."))
+                : "\(title): ‘\(name)’ 프로필을 지정합니다. 지금 연결하지는 않습니다."))
         }
+        for deck in Self.decks { result += launchEffects(deck) }
         return result
     }
+
+    private func launchEffects(_ deck: DeckID) -> [Effect] {
+        let title = deck.kind.managedTitle
+        let connected = base.launch.contains(deck) && base.assignments[deck] != nil
+        let connects = launch.contains(deck) && assignments[deck] != nil
+        // Also when a remembered choice takes effect again with a new profile.
+        if connects, !connected {
+            let mode = deck.kind == .d200 ? "일반 연결로 " : ""
+            let effect = Effect(text: "\(title): 다음에 앱을 실행할 때부터 \(mode)자동 연결합니다. 이 설정은 지금 연결을 바꾸지 않습니다.")
+            return deck.kind == .d200 ? [effect, Effect(text: Self.launchWarning, isWarning: true)] : [effect]
+        }
+        if launch.contains(deck) != base.launch.contains(deck) {
+            return [Effect(text: launch.contains(deck)
+                ? "\(title): 자동 연결을 켜 두지만, 프로필을 지정할 때까지 자동 연결하지 않습니다."
+                : "\(title): 앱을 실행할 때 자동 연결하지 않습니다. 이 설정은 지금 연결을 바꾸지 않습니다.")]
+        }
+        return connected && !connects
+            ? [Effect(text: "\(title): 자동 연결 설정은 유지하지만, 프로필을 다시 지정할 때까지 자동 연결하지 않습니다.")] : []
+    }
+
+    /// In the window before and while the choice is made, because nothing asks again at launch.
+    static let launchWarning =
+        "D200은 앱을 실행할 때 다시 묻지 않고 일반 연결합니다. 연결되기 전이나 연결에 실패했을 때, 연결이 끊긴 뒤에는 기본 키보드 매크로가 다른 앱에 입력될 수 있습니다. ‘D200 연결됨’이 나올 때까지 D200의 키를 누르지 마세요."
 
     static let macroWarning =
         "D200 연결을 해제하면 보호가 끝나 기본 키보드 매크로가 다른 앱에 입력될 수 있습니다. 작업을 저장하고, 해제한 뒤에는 D200의 키를 누르지 마세요."
@@ -210,6 +282,7 @@ final class ProfileManagementSession: ObservableObject {
         let link: @MainActor (DeckID) -> ProfileDeckLink
         let console: @MainActor () -> ConsoleSession
         let apply: @MainActor ([ProfileID: String], [DeckID: ProfileID]) -> Bool
+        let storeLaunch: @MainActor ([DeckID: Bool]) -> Void
     }
 
     @Published private(set) var draft: ProfileManagementDraft
@@ -244,6 +317,11 @@ final class ProfileManagementSession: ObservableObject {
     func toggle(_ id: ProfileID, on deck: DeckID) {
         notice = nil
         draft.toggle(id, on: deck)
+    }
+
+    func toggleLaunch(_ deck: DeckID) {
+        notice = nil
+        draft.toggleLaunch(deck)
     }
 
     /// Asks first if a deck in use would be disconnected.
@@ -285,7 +363,7 @@ final class ProfileManagementSession: ObservableObject {
             return false
         }
         guard !draft.isStale else {
-            fail("프로필이 다른 곳에서 바뀌어 적용하지 않았습니다.")
+            fail("프로필이나 자동 연결 설정이 다른 곳에서 바뀌어 적용하지 않았습니다.")
             return false
         }
         guard draft.isValid else {
@@ -296,10 +374,13 @@ final class ProfileManagementSession: ObservableObject {
     }
 
     private func perform(_ ending: Set<DeckID>) {
-        guard host.apply(draft.cleanedNames, draft.assignments) else {
+        let launchChanges = draft.launchChanges
+        // Applying the same profiles again could still interrupt a deck in use, so a launch choice alone never does.
+        guard !draft.changesProfiles || host.apply(draft.cleanedNames, draft.assignments) else {
             refresh()
             return fail("변경을 적용하지 못했습니다. 입력한 내용은 그대로 있습니다.")
         }
+        if !launchChanges.isEmpty { host.storeLaunch(launchChanges) }
         draft = ProfileManagementDraft(host.snapshot())
         // The end of a connection is not known here. The table shows it.
         notice = EditorStatus(kind: .success, text: ending.isEmpty
@@ -316,7 +397,7 @@ final class ProfileManagementSession: ObservableObject {
     }
 
     var questionMessage: String {
-        var parts = ["사용하는 프로필이 없어져 진행 중인 입력을 취소하고 USB를 반납합니다. 자동 복구도 취소하며, 프로필을 다시 지정해도 자동으로 연결하지 않습니다."]
+        var parts = ["사용하는 프로필이 없어져 진행 중인 입력을 취소하고 USB를 반납합니다. 자동 복구도 취소하며, 프로필을 다시 지정해도 바로 연결하지 않습니다."]
         if asked.contains(.d200) { parts.append(ProfileManagementDraft.macroWarning) }
         return parts.joined(separator: "\n\n")
     }
@@ -324,10 +405,11 @@ final class ProfileManagementSession: ObservableObject {
 
 extension ProfileManagementSession.Host {
     static func live(_ device: DeckController) -> Self {
-        Self(snapshot: { ProfileSnapshot(device.workspace) },
+        Self(snapshot: { ProfileSnapshot(device.workspace, launch: ProfileLaunch.read(.standard)) },
              link: { ProfileDeckLink.current($0, of: device) },
              console: { ConsoleSession.current() },
-             apply: { device.workspace.applyManagement(names: $0, assignments: $1) })
+             apply: { device.workspace.applyManagement(names: $0, assignments: $1) },
+             storeLaunch: { ProfileLaunch.store($0, in: .standard) })
     }
 }
 
@@ -353,6 +435,9 @@ struct ProfileManagementWindow: View {
     @ObservedObject private var d200Controller: D200Controller
     @ObservedObject private var d200Together: D200Together
     @StateObject private var session: ProfileManagementSession
+    // Only to notice a change in the startup settings or by a restore. The session reads and stores the choices.
+    @AppStorage(StartupPolicy.usbKey) private var launchesMK2 = false
+    @AppStorage(StartupPolicy.d200Key) private var launchesD200 = false
     @Environment(\.dismissWindow) private var dismissWindow
 
     init(device: DeckController) {
@@ -381,6 +466,7 @@ struct ProfileManagementWindow: View {
         .onAppear { session.reload() }
         .onDisappear { session.reload() }
         .onChange(of: Inputs(ProfileSnapshot(workspace))) { session.refresh() }
+        .onChange(of: [launchesMK2, launchesD200]) { session.refresh() }
         .onChange(of: session.notice) {
             if let notice = session.notice { AccessibilityNotification.Announcement(notice.text).post() }
         }
@@ -416,9 +502,16 @@ struct ProfileManagementWindow: View {
                     }
                     if session.draft.isStale { staleBanner }
                     table
+                    // Always here, so that it can be read before the choice is made.
+                    Label(ProfileManagementDraft.launchWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("profiles.launch.warning")
                     effects
                     VStack(alignment: .leading, spacing: 4) {
-                        SettingsNote("지정과 연결은 별개입니다. 프로필을 지정해도 기기에 자동으로 연결하지 않습니다.")
+                        SettingsNote("지정과 연결은 별개입니다. 프로필을 지정하거나 자동 연결을 켜도 지금 바로 연결하지 않습니다.")
+                        SettingsNote("자동 연결은 이 Mac에서 기기 종류마다 따로 기억하며, 다른 프로필을 지정해도 그대로입니다.")
                         SettingsNote("같은 종류의 기기 두 대는 지정한 프로필을 함께 씁니다. 이름은 32자까지 저장합니다.")
                         if session.draft.profiles.count < ProfileID.allCases.count {
                             SettingsNote("프로필을 추가하려면 편집 창의 프로필 메뉴에서 ‘프로필 추가’를 고르세요.")
@@ -435,7 +528,7 @@ struct ProfileManagementWindow: View {
 
     private var staleBanner: some View {
         HStack(spacing: 12) {
-            Label("편집하는 동안 프로필이 다른 곳에서 바뀌었습니다. 최신 내용을 불러오면 여기서 입력한 내용은 사라집니다.",
+            Label("편집하는 동안 프로필이나 자동 연결 설정이 다른 곳에서 바뀌었습니다. 최신 내용을 불러오면 여기서 입력한 내용은 사라집니다.",
                   systemImage: "exclamationmark.triangle.fill")
                 .font(.callout)
                 .foregroundStyle(.orange)
@@ -466,6 +559,8 @@ struct ProfileManagementWindow: View {
                 row(id)
                 Divider()
             }
+            ForEach(ProfileManagementDraft.decks, id: \.self) { deck in launchRow(deck) }
+            Divider()
             GridRow {
                 Text("지금 연결").foregroundStyle(.secondary)
                 ForEach(ProfileManagementDraft.decks, id: \.self) { deck in
@@ -505,22 +600,56 @@ struct ProfileManagementWindow: View {
     }
 
     private func cell(_ id: ProfileID, _ deck: DeckID) -> some View {
-        let isOn = session.draft.assignments[deck] == id
-        return Toggle("", isOn: Binding(get: { isOn }, set: { if $0 != isOn { session.toggle(id, on: deck) } }))
+        checkbox(session.draft.assignments[deck] == id,
+                 label: "\(session.draft.names[id] ?? ""), \(deck.kind.managedTitle)에서 사용",
+                 identifier: "profiles.use.\(id.rawValue).\(deck.kind.rawValue)") { session.toggle(id, on: deck) }
+            .disabled(!session.draft.canToggle(id, on: deck))
+    }
+
+    /// One row for each kind of deck, with its checkbox in the column of that kind.
+    private func launchRow(_ deck: DeckID) -> some View {
+        let title = deck.kind.managedTitle
+        let note = session.draft.isLaunchPaused(deck) ? "지정한 프로필이 없어 일시 중지됨"
+            : session.draft.canToggleLaunch(deck) ? "" : "먼저 프로필을 지정하세요."
+        return GridRow {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("앱 실행 시 자동 연결")
+                Text(title).font(.caption).foregroundStyle(.secondary)
+                if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.orange) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            // The checkbox says all of this.
+            .accessibilityHidden(true)
+            ForEach(ProfileManagementDraft.decks, id: \.self) { column in
+                if column == deck {
+                    checkbox(session.draft.launch.contains(deck), label: "\(title), 앱 실행 시 자동 연결",
+                             hint: deck.kind == .d200 ? "\(note) \(ProfileManagementDraft.launchWarning)" : note,
+                             identifier: "profiles.launch.\(deck.kind.rawValue)") { session.toggleLaunch(deck) }
+                        .disabled(!session.draft.canToggleLaunch(deck))
+                } else {
+                    Color.clear.frame(width: 130, height: 1).accessibilityHidden(true)
+                }
+            }
+        }
+    }
+
+    private func checkbox(_ isOn: Bool, label: String, hint: String = "", identifier: String,
+                          toggle: @escaping @MainActor () -> Void) -> some View {
+        Toggle("", isOn: Binding(get: { isOn }, set: { if $0 != isOn { toggle() } }))
             .toggleStyle(.checkbox)
             .labelsHidden()
-            .accessibilityLabel("\(session.draft.names[id] ?? ""), \(deck.kind.managedTitle)에서 사용")
-            .accessibilityIdentifier("profiles.use.\(id.rawValue).\(deck.kind.rawValue)")
+            .accessibilityLabel(label)
+            .accessibilityHint(hint)
+            .accessibilityIdentifier(identifier)
             .frame(width: 130, height: 32)
             // Behind the checkbox, so that a click on it counts only once.
             .background {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(Color.accentColor.opacity(isOn ? 0.18 : 0.001))
                     .contentShape(Rectangle())
-                    .onTapGesture { session.toggle(id, on: deck) }
+                    .onTapGesture { toggle() }
                     .accessibilityHidden(true)
             }
-            .disabled(!session.draft.canToggle(id, on: deck))
     }
 
     // MARK: Effects and commands

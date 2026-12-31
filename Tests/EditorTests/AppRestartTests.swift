@@ -198,6 +198,19 @@ struct AppRestartTests {
         #expect(!process.isRunning)
     }
 
+    @Test func aRelaunchIsRecognizedAndStaysAnAppLaunch() {
+        let app = "/Applications/ColaDeck.app/Contents/MacOS/ColaDeck", mark = AppRestart.relaunchArgument
+        #expect(mark == "--coladeck-relaunched")
+        for arguments in [[app, mark], [app, "-psn_0_12345", mark], [app, mark, "-AppleLanguages", "(ko)"]] {
+            #expect(AppRestart.isRelaunch(arguments))
+            #expect(BackupCommand(arguments: arguments) == nil)
+        }
+        // The program's own name never counts, and neither does anything similar.
+        for arguments in [[], [app], [mark], [app, "coladeck-relaunched"], [app, mark + "=1"], [app, "backup"]] {
+            #expect(!AppRestart.isRelaunch(arguments))
+        }
+    }
+
     @Test func scriptWaitsAndOpensOneInstance() throws {
         let script = AppRestart.script
         let wait = try #require(script.range(of: "while kill -0 \"$1\"; do"))
@@ -209,7 +222,7 @@ struct AppRestartTests {
         #expect(script.components(separatedBy: String(script[check])).count == 4)
         #expect(script.contains("[ \"$tries\" -lt 60 ] || exit 1"))
         #expect(script.contains("/usr/bin/codesign --verify --strict --deep -R=\"$3\" \"$app\" || exit 1"))
-        #expect(script.hasSuffix("exec /usr/bin/open -g \"$app\""))
+        #expect(script.hasSuffix("exec /usr/bin/open -g \"$app\" --args \(AppRestart.relaunchArgument)"))
         for word in ["Guard", "sudo", "launchctl", "defaults", "eval", "open -n", "kill -9"] {
             #expect(!script.contains(word), "\(word)")
         }

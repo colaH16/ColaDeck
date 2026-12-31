@@ -89,7 +89,7 @@ extension D200Link {
 
 enum D200Notice {
     /// For the first use guide, before a mode is chosen.
-    static let modes = "일반 연결은 저장한 동작을 실행하고, 진단 연결은 화면 표시와 키 인식만 확인합니다. 연결할 때 직접 고릅니다."
+    static let modes = "일반 연결은 저장한 동작을 실행하고, 진단 연결은 화면 표시와 키 인식만 확인합니다. 버튼으로 연결할 때 방식을 고릅니다."
 
     static func connectTitle(_ mode: D200LinkMode) -> String {
         switch mode {
@@ -162,7 +162,7 @@ enum D200Helper {
 
     static func note(_ status: SMAppService.Status) -> String {
         switch status {
-        case .enabled: "등록하고 승인했습니다. D200은 일반 연결이나 진단 연결을 직접 선택할 때만 연결합니다."
+        case .enabled: "등록하고 승인했습니다. 이제 D200에 연결할 수 있습니다. \(DeviceLaunchNote.place)"
         case .requiresApproval: "시스템 설정의 로그인 항목에서 ColaDeck을 허용한 뒤 돌아오면 상태를 다시 확인합니다."
         case .notRegistered: "D200에 연결하려면 먼저 헬퍼를 등록하세요. 자동으로 등록하지 않습니다."
         case .notFound: "아직 등록하지 않았거나 앱에서 헬퍼를 찾지 못했습니다. 등록되지 않으면 ColaDeck을 응용 프로그램 폴더로 옮긴 뒤 다시 시도하세요."
@@ -352,7 +352,8 @@ struct D200Settings<Facts: View>: View {
         Section("자동 복구") {
             Toggle("끊기면 같은 D200에 다시 연결", isOn: $controller.autoRecover)
                 .accessibilityIdentifier("d200.recovery")
-            SettingsNote("직접 켰을 때만 쓰며, 일련번호가 같다고 확인된 기기에만 다시 연결합니다. 다시 연결하는 동안에도 기본 매크로가 입력될 수 있습니다.")
+            SettingsNote("처음에는 꺼져 있습니다. 선택은 이 Mac에 저장되어 앱을 다시 열어도 유지되며, 백업에는 포함되지 않습니다.")
+            SettingsNote("ColaDeck을 열 때의 자동 연결과 별개입니다. 사용하던 연결이 끊겼을 때만, 일련번호가 같다고 확인된 기기에 다시 연결합니다. 다시 연결하는 동안에도 기본 매크로가 입력될 수 있습니다.")
         }
     }
 }
@@ -417,7 +418,7 @@ private struct D200PairSection: View {
                 case .diagnostic: together.connect()
                 }
             }
-            SettingsNote("두 대는 같은 프로필을 쓰며 같은 방식으로 함께 연결합니다. 끊겨도 자동으로 다시 연결하지 않습니다.")
+            SettingsNote("두 대는 같은 프로필을 쓰며 같은 방식으로 함께 연결합니다. ColaDeck을 열 때나 끊겼을 때 자동으로 연결하지 않으니 직접 연결하세요.")
         }
     }
 }

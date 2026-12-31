@@ -57,13 +57,20 @@ final class LoginItem: ObservableObject {
     }
 }
 
-/// The only place for startup choices. They are read once when ColaDeck opens,
-/// so changing one here never touches a live connection.
+/// What the settings say about connecting devices when ColaDeck opens.
+enum DeviceLaunchNote {
+    static let place = "기기 자동 연결은 프로필 관리에서 설정할 수 있습니다."
+    static let conditions = """
+        프로필을 지정한 기기만 다음에 Mac 잠금이 풀린 상태로 ColaDeck을 열 때 연결합니다. \
+        잠긴 상태로 열었거나 나중에 기기를 꽂았거나 같은 기종이 두 대면 직접 연결하세요.
+        """
+}
+
+/// The login item and the services. The devices have their choices in the profile management window.
+/// All of them are read once when ColaDeck opens, so changing one here never touches a live connection.
 @MainActor
 struct StartupSettings: View {
-    var showsUSB = true
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(StartupPolicy.usbKey) private var connectUSB = false
     @AppStorage(StartupPolicy.haKey) private var connectHA = false
     @AppStorage(StartupPolicy.discordKey) private var connectDiscord = false
     @AppStorage(StartupPolicy.obsKey) private var connectOBS = false
@@ -88,12 +95,13 @@ struct StartupSettings: View {
                 .accessibilityAddTraits(.isHeader)
             Form {
                 loginSection
+                deviceSection
                 launchSection
                 Section("알아 두기") {
                     note("여기서 켜거나 꺼도 지금 연결은 바뀌지 않습니다. 다음에 ColaDeck을 열 때부터 적용됩니다.")
                     note("서비스는 키체인에 저장된 로그인이 있을 때만 연결합니다. macOS가 키체인 접근 허용을 요청할 수 있습니다. 로그인은 ‘설정 > 연결 설정’에서 저장하거나 삭제하세요.")
                     note("Discord PTB나 OBS를 대신 실행하지는 않습니다. 꺼져 있으면 켜질 때까지 연결을 다시 시도합니다.")
-                    note("ColaDeck을 열 때 Mac이 잠겨 있으면 MK.2, Home Assistant, Discord는 자동으로 연결하지 않습니다. OBS는 잠금을 푼 뒤 연결합니다.")
+                    note("ColaDeck을 열 때 Mac이 잠겨 있으면 Home Assistant와 Discord는 자동으로 연결하지 않습니다. OBS는 잠금을 푼 뒤 연결합니다.")
                 }
             }
             .formStyle(.grouped)
@@ -137,13 +145,19 @@ struct StartupSettings: View {
         }
     }
 
+    private var deviceSection: some View {
+        Section("기기") {
+            note(DeviceLaunchNote.place)
+            // Opens a window of its own, which this sheet does not block.
+            ProfileManagerButton().accessibilityIdentifier("startup.sheet.profiles")
+            note(DeviceLaunchNote.conditions)
+            note("Elgato가 실행 중이면 MK.2 연결을 건너뜁니다. Elgato 앱을 종료한 후 ‘MK.2 연결’을 누르세요.")
+        }
+    }
+
     private var launchSection: some View {
         Section("ColaDeck을 열 때") {
-            note("직접 열거나 로그인할 때 실행되면, 켜 둔 항목만 각각 따로 연결합니다.")
-            if showsUSB {
-                Toggle("Stream Deck MK.2 자동 연결", isOn: $connectUSB)
-                note("Elgato가 실행 중이면 USB 연결을 건너뜁니다. Elgato 앱을 종료한 후 ‘MK.2 연결’을 다시 누르세요.")
-            }
+            note("직접 열거나 로그인할 때 실행되면, 켜 둔 서비스만 각각 따로 연결합니다.")
             Toggle("Home Assistant 자동 연결", isOn: $connectHA)
             Label("저장된 주소가 HTTP이면 토큰이 암호화되지 않은 채 전송되어 같은 네트워크에서 노출될 수 있습니다. 가능하면 HTTPS를 사용하세요.",
                   systemImage: "lock.open.trianglebadge.exclamationmark")

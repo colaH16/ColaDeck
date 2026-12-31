@@ -15,6 +15,7 @@ struct ProfileManagementTests {
         var console = ConsoleSession.unlocked
         var accepts = true
         var applied = 0
+        var stored: [[DeckID: Bool]] = []
 
         func open() -> ProfileManagementSession {
             ProfileManagementSession(host: .init(
@@ -25,6 +26,12 @@ struct ProfileManagementTests {
                     self.snapshot.names = names
                     self.snapshot.assignments = assignments
                     return true
+                },
+                storeLaunch: { changes in
+                    self.stored.append(changes)
+                    for (deck, isOn) in changes {
+                        if isOn { self.snapshot.launch.insert(deck) } else { self.snapshot.launch.remove(deck) }
+                    }
                 }))
         }
     }
@@ -214,6 +221,122 @@ struct ProfileManagementTests {
         #expect(effects.count == 1 && effects[0].text.hasPrefix(DeviceSettingsRow.name(.mk2)))
     }
 
+    // MARK: Connecting at launch
+
+    @Test func aLaunchChoiceWaitsForApplyAndLeavesProfilesAlone() {
+        let fake = Fake(), session = fake.open()
+        fake.links = [.mk2: .inUse, .d200: .connected]
+        #expect(session.draft.launch.isEmpty)
+        session.toggleLaunch(.d200)
+        #expect(session.draft.canApply && fake.stored.isEmpty)
+        session.reload()
+        #expect(!session.draft.isDirty && session.draft.launch.isEmpty && fake.stored.isEmpty)
+
+        session.toggleLaunch(.d200)
+        session.apply()
+        // Not even the same profiles are applied again, and nothing is asked.
+        #expect(fake.applied == 0 && fake.stored == [[.d200: true]] && !session.isAsking)
+        #expect(!session.draft.isDirty && session.draft.launch == [.d200] && session.notice?.kind == .success)
+        session.toggleLaunch(.d200)
+        session.apply()
+        #expect(fake.applied == 0 && fake.stored.last == [.d200: false])
+    }
+
+    @Test func onlyAChangedLaunchChoiceIsStored() {
+        let fake = Fake()
+        fake.snapshot.launch = [.mk2]
+        let session = fake.open()
+        session.setName("방송", for: .mk2)
+        session.apply()
+        #expect(fake.applied == 1 && fake.stored.isEmpty)
+        session.toggleLaunch(.d200)
+        session.toggleLaunch(.mk2)
+        session.toggleLaunch(.mk2)
+        session.apply()
+        #expect(fake.applied == 1 && fake.stored == [[.d200: true]] && fake.snapshot.launch == [.mk2, .d200])
+    }
+
+    @Test func aLaunchChoiceStaysWithItsDeck() {
+        let fake = Fake()
+        fake.snapshot.launch = [.d200]
+        let session = fake.open()
+        session.toggle(.mk2, on: .d200)
+        #expect(session.draft.launch == [.d200])
+        session.toggle(.mk2, on: .d200)
+        #expect(session.draft.isLaunchPaused(.d200))
+        session.apply()
+        #expect(fake.snapshot.assignments[.d200] == nil && fake.snapshot.launch == [.d200] && fake.stored.isEmpty)
+
+        // A new profile makes it count again, so the warning does too.
+        session.toggle(.d200, on: .d200)
+        #expect(!session.draft.isLaunchPaused(.d200))
+        #expect(session.draft.effects { _ in .off }.last?.text == ProfileManagementDraft.launchWarning)
+    }
+
+    @Test func withoutAProfileALaunchChoiceCanOnlyBeCleared() {
+        let fake = Fake()
+        fake.snapshot.assignments = [:]
+        fake.snapshot.launch = [.d200]
+        let session = fake.open()
+        session.toggleLaunch(.mk2)
+        #expect(!session.draft.isDirty && !session.draft.canToggleLaunch(.mk2))
+        session.toggleLaunch(.d200)
+        // Restoring the saved choice stays possible.
+        #expect(session.draft.launch.isEmpty && session.draft.canToggleLaunch(.d200))
+        session.apply()
+        #expect(fake.stored == [[.d200: false]] && !session.draft.canToggleLaunch(.d200))
+    }
+
+    @Test func aLaunchChoiceChangedElsewhereMakesTheEditStale() {
+        let fake = Fake(), session = fake.open()
+        fake.snapshot.launch = [.mk2]
+        session.refresh()
+        #expect(session.draft.launch == [.mk2] && !session.draft.isStale)
+        session.toggleLaunch(.d200)
+        fake.snapshot.launch = []
+        session.apply()
+        #expect(session.draft.isStale && fake.stored.isEmpty && session.notice?.kind == .failure)
+    }
+
+    @Test func aRefusedOrLockedChangeStoresNoLaunchChoice() {
+        let fake = Fake(), session = fake.open()
+        fake.accepts = false
+        session.setName("방송", for: .mk2)
+        session.toggleLaunch(.d200)
+        session.apply()
+        #expect(fake.stored.isEmpty && session.draft.launch == [.d200] && session.draft.canApply)
+        fake.accepts = true
+        fake.console = .locked
+        session.apply()
+        #expect(fake.stored.isEmpty && fake.applied == 0 && session.draft.isDirty)
+    }
+
+    @Test func onlyTheD200WarnsAboutConnectingAtLaunch() {
+        var mk2 = ProfileManagementDraft(Fake().snapshot), d200 = mk2
+        mk2.toggleLaunch(.mk2)
+        d200.toggleLaunch(.d200)
+        #expect(mk2.effects { _ in .off }.map(\.isWarning) == [false])
+        let effects = d200.effects { _ in .off }
+        #expect(effects.map(\.isWarning) == [false, true])
+        #expect(effects.last?.text == ProfileManagementDraft.launchWarning)
+        for part in ["일반 연결", "기본 키보드 매크로", "실패"] {
+            #expect(ProfileManagementDraft.launchWarning.contains(part))
+        }
+    }
+
+    @Test func launchChoicesAreSavedApart() throws {
+        let suite = "ColaDeck.Tests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(ProfileLaunch.read(defaults).isEmpty)
+        #expect(ProfileLaunch.key(.mk2) == "connectUSBOnLaunch" && ProfileLaunch.key(.d200) == "connectD200OnLaunch")
+        ProfileLaunch.store([.d200: true], in: defaults)
+        #expect(ProfileLaunch.read(defaults) == [.d200])
+        #expect(defaults.object(forKey: StartupPolicy.usbKey) == nil)
+        ProfileLaunch.store([.mk2: true, .d200: false], in: defaults)
+        #expect(ProfileLaunch.read(defaults) == [.mk2])
+    }
+
     // MARK: Workspace
 
     /// A profile for a D200 only, as after a restart with no device attached.
@@ -228,7 +351,7 @@ struct ProfileManagementTests {
         let workspace = EditorWorkspace(root: root, preferences: ProfilePreferences(defaults))
         let session = ProfileManagementSession(host: .init(
             snapshot: { ProfileSnapshot(workspace) }, link: { _ in .off }, console: { .unlocked },
-            apply: { workspace.applyManagement(names: $0, assignments: $1) }))
+            apply: { workspace.applyManagement(names: $0, assignments: $1) }, storeLaunch: { _ in }))
         // The second click on a checked box.
         session.toggle(.mk2, on: .mk2)
         session.apply()
@@ -253,7 +376,7 @@ struct ProfileManagementTests {
         workspace.onActivation = { changes += 1 }
         let session = ProfileManagementSession(host: .init(
             snapshot: { ProfileSnapshot(workspace) }, link: { _ in .off }, console: { .unlocked },
-            apply: { workspace.applyManagement(names: $0, assignments: $1) }))
+            apply: { workspace.applyManagement(names: $0, assignments: $1) }, storeLaunch: { _ in }))
         session.setName("방송", for: .d200)
         session.toggle(.d200, on: .mk2)
         session.toggle(.d200, on: .d200)

@@ -130,6 +130,15 @@ final class AppRestart {
 
     // MARK: - Opener
 
+    /// Given only to the one process that the opener starts, so any later launch is an ordinary one again.
+    /// The leading dashes keep AppKit from opening it as a file. `BackupCommand` does not know it.
+    nonisolated static let relaunchArgument = "--coladeck-relaunched"
+
+    /// Whether the restart button opened this process.
+    nonisolated static func isRelaunch(_ arguments: [String]) -> Bool {
+        arguments.dropFirst().contains(relaunchArgument)
+    }
+
     /// `$1` is the process to wait for, at most about a minute, and `$2` the app. Nothing is opened if the app
     /// changes meanwhile or if the user has already opened ColaDeck. $3 pins the running app’s team and ID.
     static let script = """
@@ -152,7 +161,7 @@ final class AppRestart {
         /usr/bin/pgrep -x -u "$(/usr/bin/id -u)" ColaDeck && exit 0
         /usr/bin/codesign --verify --strict --deep -R="$3" "$app" || exit 1
         [ "$(mark)" = "$before" ] || exit 1
-        exec /usr/bin/open -g "$app"
+        exec /usr/bin/open -g "$app" --args \(relaunchArgument)
         """
 
     /// Not started yet. Runs as the user and ends by itself.
